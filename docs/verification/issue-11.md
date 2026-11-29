@@ -12,11 +12,13 @@ The corrections start at `4fbf5df0ac5b670e22ac7cf6c003ae15daaf9dba` on `t3/next-
 
 The baseline covers `AGENTS.md`, the published verification, maintainability, code map and issue workflow guides, the implementation plan, the product specification, ADR 0001 and the paper contracts. The recorder reads the market's own committed settlement and attempts, the worker owns opening admission, and the desktop displays the proof and preserves the original Go request. The existing scenario revision identifies the built-in example. It does not independently certify observed provider data.
 
+The settlement follow-up started at `5bfd3623c55a9ec128980088232059da08432bd5` on the same branch. The only untracked path was `.claude/`. A fresh remote lookup found the same published guidance, reconfirmed at 2026-11-29 23:08:43 UTC and 23:11:57 UTC. The follow-up read the published entry, linked engineering guides and triage rules, plus the local code map, implementation plan, product specification, ADR 0001 and paper contracts. GitHub confirmed that all three issue blockers were closed. The recorder's qualification query remains the shared check for the desktop snapshot and transition recording.
+
 ## Acceptance evidence
 
 | Criterion | Local evidence |
 | --- | --- |
-| Confirmed purchase including a partial, resolved accounting, recorded settlement and version isolation. A loss can qualify. | `automatic_transition_records_only_an_authorized_full_opening_after_qualification` contrasts a settled losing partial, no fill and late settlement. `settlement_waits_for_an_uncertain_retry_and_pays_the_final_holding_once` checks unresolved recovery. `schema_seven_paper_receipt_qualifies_its_original_version_after_migration` checks version isolation. `settled_builtin_example_does_not_qualify` and `settled_schema_four_run_does_not_qualify_after_migration` verify the exclusions. `settled_qualification_survives_an_error_in_a_later_market` checks that proof survives an unrelated error and reopen. |
+| Confirmed purchase including a partial, resolved accounting, recorded settlement and version isolation. A loss can qualify. | `automatic_transition_records_only_an_authorized_full_opening_after_qualification` contrasts a settled losing partial, no fill and late settlement. `settlement_waits_for_an_uncertain_retry_and_pays_the_final_holding_once` checks unresolved recovery. `schema_seven_paper_receipt_qualifies_its_original_version_after_migration` checks version isolation. `settled_builtin_example_does_not_qualify` and `settled_schema_four_run_does_not_qualify_after_migration` verify the exclusions. `settled_qualification_survives_an_error_in_a_later_market` checks that proof survives an unrelated error and reopen. `conflicting_settlement_revokes_paper_qualification` and `conflicting_settlement_revokes_qualification_without_daily_limits` check that a contradictory settlement takes away proof immediately and after reopen. |
 | Paper default and explicit authorization for fixed settings. Only a future full eligible opening can be recorded. | The frontend test `qualification follows the selected version and authorization freezes the displayed Go settings` checks quantity, prices, daily limits and the authorized retry label and payload. The headless native check persists paper-only Go and a separate authorization with no opening for the built-in scenario. The engine transition test checks the first eligible opening and rejects a changed authorization on Go replay. |
 | Data gaps, manual control, recovery, daily stops and unsettled exposure take precedence. | The engine transition test covers source gaps, manual stop, pause, daily stop and reopen. It refuses the stopped run's old opening and verifies a fresh Go records only its own opening. `pause_or_stop_admitted_during_an_opening_fences_the_transition`, `earlier_qualification_cannot_override_an_unsettled_holding` and `daily_stop_resumes_only_at_a_full_opening_next_utc_day` cover the in-flight race, earlier exposure and midnight timing. |
 | Tested settings stay visible after edits. Production submission remains unavailable. | The frontend test changes quantity and prices while the original proof stays visible. The engine transition test keeps the run on the paper ledger. Native decode in the bundle rejects a live start and caller-supplied financial facts. |
@@ -33,15 +35,17 @@ The baseline covers `AGENTS.md`, the published verification, maintainability, co
 
 Each mutation was temporary. The synthetic-revision, legacy-model and later-error regression tests also failed when their fixes were reverted individually.
 
+Both settlement-conflict tests failed on `5bfd362` at the assertion that qualification should be absent after the conflict. Each ran separately with `/Users/connormoulton/.cargo/bin/cargo test -p metten-engine --locked --test interruptions <test_name> -- --exact`. The daily-limits case recorded `report_conflict` for the run. The case without daily limits recorded `input_conflict` and retained the rejected settlement in the input receipt, which identifies the disputed market.
+
 ## Local check results
 
-The source checks ran on `9436f275053eca8dda72ec82c7f58701b7ea9f5f`. This evidence record is a separate documentation commit.
+The source checks below ran on `26b9a64e20b5fabdc79490787021e3c1aede888c`. The previous round ran the same suite on `9436f275053eca8dda72ec82c7f58701b7ea9f5f`. This evidence record is a separate documentation commit.
 
 | Command | Result |
 | --- | --- |
 | `/Users/connormoulton/.cargo/bin/cargo fmt --all --check` | Passed. |
 | `/Users/connormoulton/.cargo/bin/cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed. |
-| `/Users/connormoulton/.cargo/bin/cargo test --workspace --locked` | 363 passed, 0 failed, 3 ignored. |
+| `/Users/connormoulton/.cargo/bin/cargo test --workspace --locked` | 365 passed, 0 failed, 3 ignored. |
 | `npm run lint` | Passed. |
 | `npm run check` | 51 passed. |
 | `npm run build` | Passed. |
@@ -53,4 +57,6 @@ The source checks ran on `9436f275053eca8dda72ec82c7f58701b7ea9f5f`. This eviden
 
 ## Proof limits
 
-The bundle check is headless. The frontend tests use a controlled document. The GUI walkthrough, WebView invocation and hosted CI were not run. The observed-data path is represented by controlled engine tests. No live execution occurred. Paper outcomes cannot establish exchange acceptance or future fills. Provider integration and live qualification evidence remain subject to the later release gates and separate owner authorization.
+The bundle check is headless. The frontend tests use a controlled document. The GUI walkthrough, WebView invocation and hosted CI were not run. No live execution occurred. Paper outcomes cannot establish exchange acceptance or future fills. Provider integration and live qualification evidence remain subject to the later release gates and separate owner authorization.
+
+Packaged Paper Start always loads the embedded example, and IPC cannot select another scenario, so no strategy version can gain qualification in the packaged app today. Controlled engine tests are the only qualification evidence, and the current stored-revision denylist for the example must become an explicit provenance allowlist when paper runs can use observed market data. [Native Start](../../src-tauri/src/paper.rs#L189) · [Strict IPC decoder](../../crates/engine/src/paper.rs#L1879) · [Qualification query](../../crates/engine/src/storage.rs#L961)

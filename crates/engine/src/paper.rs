@@ -4,6 +4,7 @@ use crate::strategy::Decimal;
 pub const DOLLAR: i64 = 100_000_000;
 pub const FEE_MODEL: &str = "controlled_general_taker_2026_07_07_m1";
 pub const SIMULATION_MODEL: &str = "controlled_best_ask_finite_ioc_v2";
+pub(crate) const LEARNING_SCENARIO_REVISION: &str = "controlled_learning_v1";
 
 /// Depth assumption for a run's recorded simulation model; runs recorded before finite IOC
 /// retries keep their original model's description.
@@ -524,6 +525,8 @@ pub(crate) struct Fence {
     /// Test-only: stops dispatch after the intent commits, then again inside the marker lock.
     #[cfg(test)]
     pub dispatch_barrier: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    #[cfg(test)]
+    pub transition_barrier: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
 }
 impl Fence {
     /// Every purchase gate and "paused" description reads both blocks.
@@ -1396,6 +1399,16 @@ impl Run {
         };
         if !self.open {
             recorder.paper_finalize_markets(self.id)?;
+        }
+        #[cfg(test)]
+        if transition_market.is_some() {
+            let barrier = fence.lock().unwrap().transition_barrier.take();
+            if let Some((entered, proceed)) = barrier {
+                entered.send(()).unwrap();
+                proceed
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+            }
         }
         // A Stop, Pause, or source loss admitted before this commit wins the boundary.
         let transition_fence = transition_market.map(|_| fence.lock().unwrap());

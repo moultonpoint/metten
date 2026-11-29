@@ -364,13 +364,17 @@ function paperControls() {
     element<HTMLInputElement>('paper-next-day').checked = daily?.resume_next_day ?? false;
   }
   element<HTMLButtonElement>('paper-evidence-more').disabled = paperReadBusy || paperEvidenceCursor === null;
-  element('paper-go').textContent = paperStartRequest ? 'Retry the same Go request' : 'Go';
+  element('paper-go').textContent = paperStartRequest
+    ? paperStartRequest.auto_transition
+      ? 'Retry Go and authorize automatic transition'
+      : 'Retry the same Go request'
+    : 'Go';
   const version = paperVersion.value;
   const proof = paperQualification?.version_id === version ? paperQualification.proof : undefined;
   announce('paper-qualification', proof
     ? testedPaperSettings(proof)
     : proof === null
-      ? `Version ${version} needs a confirmed paper purchase and accounted-for settlement, with any errors resolved.`
+      ? `Version ${version} needs a confirmed paper purchase from observed market data and accounted-for settlement, with any errors resolved. The built-in example cannot qualify.`
       : version ? 'Reading paper qualification…' : '');
 }
 // Rewriting identical text would make a screen reader announce it again.

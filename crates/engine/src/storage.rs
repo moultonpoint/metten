@@ -912,7 +912,7 @@ impl Recorder {
             return Err(crate::paper::Failure::new("unconfirmed"));
         }
         if let Some(market) = transition_market {
-            record_transition_boundary(&tx, run, market, frontier)?;
+            record_transition_boundary(&tx, run, market)?;
         }
         tx.commit().map_err(paper_storage)
     }
@@ -962,6 +962,9 @@ fn paper_qualification(
     db: &Connection,
     version: i64,
 ) -> Result<Option<crate::paper::Qualification>, crate::paper::Failure> {
+    use crate::paper::{LEARNING_SCENARIO_REVISION, SIMULATION_MODEL};
+    // Settlement commits the market's confirmed holding and accounting together.
+    // Later inputs and purchases in other markets cannot undo those facts.
     db.query_row(
         "SELECT r.run_id,m.source_market_id,r.quantity,r.minimum_price,r.maximum_price,s.held_quantity,s.net,
                 r.starting_balance,p.maximum_loss,p.profit_target,coalesce(p.resume_next_day,0)
@@ -969,12 +972,12 @@ fn paper_qualification(
          JOIN paper_settlements s USING(run_id,paper_market_id)
          LEFT JOIN run_risk p ON p.run_id=r.run_id
          WHERE r.strategy_version_id=?1 AND p.scope IS NOT 0
-           AND r.error_code IS NULL AND r.control_state!='unresolved' AND r.pending_ordinal IS NULL
-           AND r.reserved=0 AND s.held_quantity>0
+           AND r.simulation_model=?2 AND r.scenario_revision!=?3 AND s.held_quantity>0
            AND NOT EXISTS(SELECT 1 FROM paper_attempts a
-                          WHERE a.run_id=r.run_id AND a.state IN ('intent','dispatched','unknown'))
+                          WHERE a.paper_market_id=m.paper_market_id
+                            AND a.state IN ('intent','dispatched','unknown'))
          ORDER BY r.run_id,m.paper_market_id LIMIT 1",
-        [version],
+        params![version, SIMULATION_MODEL, LEARNING_SCENARIO_REVISION],
         |r| {
             let amount = |i| r.get::<_, Option<i64>>(i).map(|value| value.map(|n| n.to_string()));
             Ok(crate::paper::Qualification {
@@ -1001,13 +1004,12 @@ fn record_transition_boundary(
     db: &Connection,
     run: i64,
     market: &str,
-    at: i64,
 ) -> Result<(), crate::paper::Failure> {
     let target = db
         .query_row(
             "SELECT r.strategy_version_id,m.paper_market_id,m.open_utc_ms,m.close_day
          FROM paper_runs r JOIN paper_markets m USING(run_id)
-         WHERE r.run_id=?1 AND m.source_market_id=?2 AND m.open_utc_ms=r.go_utc_ms+?3
+         WHERE r.run_id=?1 AND m.source_market_id=?2
            AND r.auto_transition=1 AND r.transition_market_id IS NULL AND r.error_code IS NULL
            AND r.control_state='active'
            AND NOT EXISTS(SELECT 1 FROM paper_attempts a
@@ -1016,7 +1018,7 @@ fn record_transition_boundary(
                           (a.state IN ('intent','dispatched','unknown')
                            OR (a.paper_market_id!=m.paper_market_id
                              AND a.state IN ('full','partial') AND s.settlement_id IS NULL)))",
-            params![run, market, at],
+            params![run, market],
             |r| {
                 Ok((
                     r.get::<_, i64>(0)?,

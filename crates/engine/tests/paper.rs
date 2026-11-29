@@ -106,12 +106,34 @@ mod fixture;
 use fixture::{Driver, saved, scenario};
 
 #[test]
+fn settled_builtin_example_does_not_qualify() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+    let mut driver = Driver::start(&engine);
+    let version = driver.summary.strategy_version_id.parse().unwrap();
+    driver.prepare();
+    driver.input(61000, Payload::Book(driver.book(4_000_000)));
+    driver.input(
+        901000,
+        Payload::Settlement(scenario(version).settlement_manifest.remove(0)),
+    );
+    let history = engine
+        .paper_history(Some(driver.context.run_id), None)
+        .unwrap();
+    assert_eq!(history.markets[0].filled_quantity.as_deref(), Some("4"));
+    assert!(history.markets[0].settled_net.is_some());
+    assert!(engine.paper_qualification(version).unwrap().is_none());
+}
+
+#[test]
 fn schema_seven_paper_receipt_qualifies_its_original_version_after_migration() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("paper.sqlite");
     let engine = Engine::open(&path).unwrap();
-    let mut driver = Driver::start(&engine);
-    let version = driver.summary.strategy_version_id.parse().unwrap();
+    let version = saved(&engine);
+    let mut start = scenario(version);
+    start.scenario_revision = "observed_market_fixture".into();
+    let mut driver = Driver::from_start(&engine, start);
     driver.prepare();
     driver.input(61000, Payload::Book(driver.book(4_000_000)));
     driver.input(

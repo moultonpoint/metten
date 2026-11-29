@@ -41,7 +41,10 @@ pub(super) struct Driver<'a> {
 }
 impl<'a> Driver<'a> {
     pub(super) fn start(engine: &'a Engine) -> Self {
-        let reply = engine.paper_start(scenario(saved(engine))).unwrap();
+        Self::from_start(engine, scenario(saved(engine)))
+    }
+    pub(super) fn from_start(engine: &'a Engine, start: Start) -> Self {
+        let reply = engine.paper_start(start).unwrap();
         Self {
             engine,
             context: reply.context.unwrap(),

@@ -256,6 +256,36 @@ fn schema_four_attempts_migrate_unchanged_and_reconcile() {
 }
 
 #[test]
+fn settled_schema_four_run_does_not_qualify_after_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("paper.sqlite");
+    schema_four_workspace(&path);
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "INSERT INTO paper_settlements(run_id,paper_market_id,outcome_id,outcome_revision,winning_side,effective_virtual_ms,held_quantity,payout,net,close_day)
+         SELECT 1,paper_market_id,'final','synthetic_final_v1','no',901000,10,1000000000,736870000,close_day
+         FROM paper_markets WHERE source_market_id='m1';
+         UPDATE paper_runs SET cash=cash+1000000000 WHERE run_id=1;",
+    )
+    .unwrap();
+    drop(db);
+    let engine = Engine::open(&path).unwrap();
+    let summary = engine.paper_summary(1).unwrap();
+    assert_eq!(
+        summary.simulation_model,
+        "controlled_best_ask_full_or_zero_v1"
+    );
+    let history = engine.paper_history(Some(1), None).unwrap();
+    assert_eq!(history.markets[0].settled_net.as_deref(), Some("736870000"));
+    assert!(
+        engine
+            .paper_qualification(summary.strategy_version_id.parse().unwrap())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn failed_schema_five_migration_keeps_schema_four_records() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("paper.sqlite");

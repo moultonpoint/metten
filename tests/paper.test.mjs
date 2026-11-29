@@ -68,6 +68,7 @@ test('unconfirmed Go retries preserve exact settings and start UUID', async t =>
   assert.match(h.element('paper-status').textContent, /waiting for confirmation/);
   assert.equal(h.element('paper-settings').disabled, true);
   starts[0].reject({ code: 'storage', detail: 'private-marker' }); await h.flush();
+  assert.equal(h.element('paper-go').textContent, 'Retry the same Go request');
   h.element('paper-quantity').value = '999'; h.click('paper-go'); await h.flush();
   assert.equal(JSON.stringify(starts[1].args), JSON.stringify(starts[0].args));
   assert.equal(starts[1].args.settings.starting_balance, '100.00000001');
@@ -89,7 +90,7 @@ test('qualification follows the selected version and authorization freezes the d
     });
     if (args.operation === 'history') return history([]);
     starts.push(args);
-    throw { code: 'range' };
+    throw { code: starts.length === 1 ? 'storage' : 'range' };
   } });
   await open(h);
   const version = h.element('paper-version');
@@ -101,8 +102,11 @@ test('qualification follows the selected version and authorization freezes the d
   assert.equal(starts[0].auto_transition, true);
   assert.deepEqual([starts[0].settings.quantity, starts[0].settings.minimum_price, starts[0].settings.maximum_price, starts[0].settings.maximum_loss, starts[0].settings.profit_target, starts[0].settings.resume_next_day], ['12', '20', '75', '11', '5', true]);
   assert.match(h.element('paper-qualification').textContent, /Bought 4 of 10 contracts.*15–85¢/);
+  assert.equal(h.element('paper-go').textContent, 'Retry Go and authorize automatic transition');
   h.click('paper-go'); await h.flush();
-  assert.equal(starts[1].auto_transition, undefined);
+  assert.deepEqual(starts[1], starts[0]);
+  h.click('paper-go'); await h.flush();
+  assert.equal(starts[2].auto_transition, undefined);
   version.value = '2'; version.handlers.change(); await h.flush();
   assert.match(h.element('paper-qualification').textContent, /Version 2 needs a confirmed paper purchase/);
 });

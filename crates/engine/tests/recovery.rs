@@ -272,7 +272,9 @@ fn settlement_waits_for_an_uncertain_retry_and_pays_the_final_holding_once() {
     let path = dir.path().join("paper.sqlite");
     let probe = Probe::default();
     let engine = probe.open(&path);
-    let mut driver = Driver::start(&engine);
+    let mut start = scenario(saved(&engine));
+    start.scenario_revision = "observed_market_fixture".into();
+    let mut driver = Driver::from_start(&engine, start);
     let run = driver.context.run_id;
     let version = driver.summary.strategy_version_id.parse().unwrap();
     partial_then_uncertain_retry(&mut driver, &probe);

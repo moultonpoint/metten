@@ -839,13 +839,9 @@ fn check(
         engine.clone(),
         &mut state,
         json!({"operation":"snapshot","version_id":version}),
-    )?["qualification"]["proof"]
+    )?["qualification"]
         .clone();
-    if qualification["quantity"] != "10"
-        || qualification["maximum_price"] != "100"
-        || qualification["filled_quantity"] != "10"
-        || qualification["settled_net"] != "736870000"
-    {
+    if qualification != json!({"version_id":version,"proof":null}) {
         return Err(Failure::new("unconfirmed"));
     }
     let second = invoke(
@@ -881,7 +877,7 @@ fn check(
         || engine.paper_latest()?.is_none_or(|r| {
             r.cash != "17368750000"
                 || !r.auto_transition
-                || r.transition_market.as_deref() != Some("KXBTC15M-PAPER-NEXT")
+                || r.transition_market.is_some()
                 || r.daily_risk.is_none_or(|risk| {
                     risk.mode != "paper"
                         || risk.settled_net != "7368750000"
@@ -896,7 +892,7 @@ fn check(
         &mut state,
         json!({"operation":"snapshot","version_id":version}),
     )?;
-    if snapshot["qualification"]["proof"] != qualification
+    if snapshot["qualification"] != qualification
         || snapshot["run"]["quantity"] != "101"
         || snapshot["run"]["maximum_price"] != "90"
     {

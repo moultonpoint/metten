@@ -272,6 +272,7 @@ pub struct SettlementManifestEntry {
 pub struct Start {
     pub start_uuid: String,
     pub strategy_version_id: i64,
+    pub auto_transition: bool,
     pub settings: Settings,
     pub scenario_revision: String,
     pub markets: Vec<crate::strategy::MarketDescriptor>,
@@ -281,7 +282,8 @@ pub struct Start {
 impl Start {
     pub fn validate(&self) -> Result<(), PaperError> {
         self.settings.validate()?;
-        if !valid_uuid(&self.start_uuid)
+        if (self.auto_transition && self.settings.limits.is_none())
+            || !valid_uuid(&self.start_uuid)
             || self.start_uuid.capacity() > 128
             || self.strategy_version_id <= 0
             || self.scenario_revision.is_empty()
@@ -360,6 +362,22 @@ impl From<PaperError> for Failure {
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Qualification {
+    pub strategy_version_id: String,
+    pub run_id: String,
+    pub market_id: String,
+    pub quantity: String,
+    pub minimum_price: String,
+    pub maximum_price: String,
+    pub starting_balance: String,
+    pub maximum_loss: Option<String>,
+    pub profit_target: Option<String>,
+    pub resume_next_day: bool,
+    pub filled_quantity: String,
+    pub settled_net: String,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct RunSummary {
     pub run_id: String,
     pub strategy_version_id: String,
@@ -386,6 +404,8 @@ pub struct RunSummary {
     pub recovery: Option<Recovery>,
     pub daily_risk: Option<DailyRisk>,
     pub current_risk_block: Option<String>,
+    pub auto_transition: bool,
+    pub transition_market: Option<String>,
 }
 
 use crate::{sources, storage::Recorder, strategy};
@@ -1017,6 +1037,7 @@ impl Run {
         reconcile(store, venue, Some(self.id), "no_outcome")?;
         let mut recorder = lock(store)?;
         recorder.paper_apply_deferred(Some(self.id), at)?;
+        let mut transition_market = None;
         if let Payload::Settlement(entry) = &input.payload {
             recorder.paper_settle(self.id, entry, at)?;
             self.live_funds = None;
@@ -1167,6 +1188,9 @@ impl Run {
                                 .is_some_and(|funds| funds.contains(&at)));
                     if recorder.paper_allow_entry(self.id, market, at, safe_to_resume)? {
                         self.participating = true;
+                        if self.start.auto_transition && !self.live && safe_to_resume {
+                            transition_market = Some(market.as_str());
+                        }
                     } else if self
                         .start
                         .settings
@@ -1373,13 +1397,23 @@ impl Run {
         if !self.open {
             recorder.paper_finalize_markets(self.id)?;
         }
+        // A Stop, Pause, or source loss admitted before this commit wins the boundary.
+        let transition_fence = transition_market.map(|_| fence.lock().unwrap());
+        let transition_market = transition_market.filter(|_| {
+            transition_fence.as_ref().is_some_and(|fence| {
+                self.open
+                    && !fence.purchases_blocked()
+                    && !fence.stop_after_market
+                    && !fence.quit
+                    && !fence.input_stopped
+            })
+        });
         recorder.paper_complete_input(
-            self.id,
-            input.ordinal,
+            input,
             &canonical,
-            at,
             self.evaluator.snapshot().evaluated_through_ms as i64,
             state,
+            transition_market,
         )?;
         Ok(())
     }
@@ -1758,6 +1792,7 @@ impl Scenario {
         let start = Start {
             start_uuid: uuid,
             strategy_version_id: version,
+            auto_transition: false,
             settings,
             scenario_revision: self.revision.clone(),
             markets: self
@@ -1785,6 +1820,7 @@ pub enum Request {
         start_uuid: String,
         version_id: i64,
         settings: Settings,
+        auto_transition: bool,
     },
     Pause {
         run_id: i64,
@@ -1796,7 +1832,9 @@ pub enum Request {
     StopAfterMarket {
         run_id: i64,
     },
-    Snapshot,
+    Snapshot {
+        version_id: Option<i64>,
+    },
     History {
         run_id: Option<i64>,
         before_paper_market_id: Option<i64>,
@@ -1818,7 +1856,10 @@ impl Request {
     pub fn is_read(&self) -> bool {
         matches!(
             self,
-            Self::Snapshot | Self::History { .. } | Self::Market { .. } | Self::Evidence { .. }
+            Self::Snapshot { .. }
+                | Self::History { .. }
+                | Self::Market { .. }
+                | Self::Evidence { .. }
         )
     }
 }
@@ -1830,9 +1871,15 @@ pub fn decode_request(value: &serde_json::Value) -> Result<Request, Failure> {
         .and_then(|v| v.as_str())
         .ok_or_else(invalid)?;
     let allowed: &[&str] = match operation {
-        "start" => &["operation", "start_uuid", "version_id", "settings"],
+        "start" => &[
+            "operation",
+            "start_uuid",
+            "version_id",
+            "settings",
+            "auto_transition",
+        ],
         "pause" | "resume" | "stop_after_market" | "check_settlement" => &["operation", "run_id"],
-        "snapshot" => &["operation"],
+        "snapshot" => &["operation", "version_id"],
         "history" => &["operation", "run_id", "before_paper_market_id"],
         "market" => &["operation", "run_id", "paper_market_id"],
         "evidence" => &[
@@ -1921,6 +1968,10 @@ pub fn decode_request(value: &serde_json::Value) -> Result<Request, Failure> {
                 start_uuid: start_uuid.into(),
                 version_id: id("version_id")?,
                 settings,
+                auto_transition: match object.get("auto_transition") {
+                    Some(value) => value.as_bool().ok_or_else(invalid)?,
+                    None => false,
+                },
             }
         }
         "pause" => Request::Pause {
@@ -1936,7 +1987,9 @@ pub fn decode_request(value: &serde_json::Value) -> Result<Request, Failure> {
         "check_settlement" => Request::CheckSettlement {
             run_id: id("run_id")?,
         },
-        "snapshot" => Request::Snapshot,
+        "snapshot" => Request::Snapshot {
+            version_id: optional("version_id")?,
+        },
         "history" => Request::History {
             run_id: optional("run_id")?,
             before_paper_market_id: optional("before_paper_market_id")?,

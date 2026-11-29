@@ -3,7 +3,7 @@ import type { Action, Snapshot, StrategyRequest, StrategyResponse, StrategyDetai
 import { presentation, strategyFailure, sourceFailure, sourcePresentation, paperMoney, paperFailure, paperReason, paperReceipt, paperChecking, paperRecovery } from './view';
 import './style.css';
 import learningExample from '../examples/learning.json?raw';
-import type { PaperRequest, PaperResponse, PaperSnapshot, PaperReceipt } from './contract';
+import type { PaperRequest, PaperResponse, PaperSnapshot, PaperReceipt, PaperQualification } from './contract';
 
 function element<T extends HTMLElement>(id: string): T {
   const value = document.getElementById(id);
@@ -309,6 +309,7 @@ const paperPanel = element<HTMLDetailsElement>('paper-panel');
 const paperVersion = element<HTMLSelectElement>('paper-version');
 const paperSettings = element<HTMLFieldSetElement>('paper-settings');
 let paperSnapshot: PaperSnapshot | null = null;
+let paperQualification: PaperSnapshot['qualification'];
 let paperHistory: PaperReceipt[] = [];
 let paperCursor: string | null = null;
 let paperSelection: { run_id: string; paper_market_id: string } | null = null;
@@ -328,6 +329,14 @@ let paperHistoryKey = '';
 let paperRequestError = '';
 let paperTimer: ReturnType<typeof window.setTimeout> | undefined;
 let paperStartRequest: Extract<PaperRequest, { operation: 'start' }> | null = null;
+function testedPaperSettings(proof: PaperQualification): string {
+  const limits = proof.maximum_loss === null ? 'No daily limits configured' : [
+    `Loss limit ${paperMoney(proof.maximum_loss)}`,
+    proof.profit_target === null ? 'No profit target' : `Profit target ${paperMoney(proof.profit_target)}`,
+    proof.resume_next_day ? 'Next-day resumption enabled' : 'Next-day resumption off',
+  ].join(' · ');
+  return `Version ${proof.strategy_version_id} qualified on paper · Run ${proof.run_id} · Bought ${proof.filled_quantity} of ${proof.quantity} contracts · Tested price range ${proof.minimum_price}–${proof.maximum_price}¢ · Starting balance ${paperMoney(proof.starting_balance)} · ${limits} · Settled net ${paperMoney(proof.settled_net)}`;
+}
 function paperControls() {
   const run = paperSnapshot?.run;
   const active = !!run && run.control_state !== 'stopped';
@@ -335,6 +344,7 @@ function paperControls() {
   const checking = !!run && paperChecking(run.recovery);
   paperSettings.disabled = active || holding || paperStartRequest !== null || paperActionPending || (paperUnavailable && !!run);
   element<HTMLButtonElement>('paper-go').disabled = paperUnavailable || active || holding || paperActionPending || (!paperStartRequest && !paperVersion.value);
+  element<HTMLButtonElement>('paper-authorize').disabled = element<HTMLButtonElement>('paper-go').disabled || paperStartRequest !== null;
   element<HTMLButtonElement>('paper-pause').disabled = !run;
   element<HTMLButtonElement>('paper-resume').disabled = paperUnavailable || !active || !paperSnapshot?.effective_paused || run?.control_state === 'unresolved' || checking || paperActionPending;
   element<HTMLButtonElement>('paper-stop').disabled = paperUnavailable || !active || paperActionPending;
@@ -355,6 +365,13 @@ function paperControls() {
   }
   element<HTMLButtonElement>('paper-evidence-more').disabled = paperReadBusy || paperEvidenceCursor === null;
   element('paper-go').textContent = paperStartRequest ? 'Retry the same Go request' : 'Go';
+  const version = paperVersion.value;
+  const proof = paperQualification?.version_id === version ? paperQualification.proof : undefined;
+  announce('paper-qualification', proof
+    ? testedPaperSettings(proof)
+    : proof === null
+      ? `Version ${version} needs a confirmed paper purchase and accounted-for settlement, with any errors resolved.`
+      : version ? 'Reading paper qualification…' : '');
 }
 // Rewriting identical text would make a screen reader announce it again.
 function announce(id: string, text: string) { const region = element(id); if (region.textContent !== text) region.textContent = text; }
@@ -364,12 +381,18 @@ function renderPaper(snapshot: PaperSnapshot): boolean {
   if (prior?.run && snapshot.run && (BigInt(snapshot.run.run_id) < BigInt(prior.run.run_id) || snapshot.run.run_id === prior.run.run_id && BigInt(snapshot.run.revision) < BigInt(prior.run.revision))) return false;
   if (prior && BigInt(snapshot.effective_generation) < BigInt(prior.effective_generation)) return false;
   paperSnapshot = snapshot; paperUnavailable = false;
+  if (snapshot.qualification?.version_id === paperVersion.value) paperQualification = snapshot.qualification;
   const run = snapshot.run;
   if (run && run.run_id !== prior?.run?.run_id) element<HTMLDetailsElement>('paper-settings-details').open = false;
   if (run && paperStartRequest?.start_uuid === run.start_uuid) paperStartRequest = null;
   const states: Record<string, string> = { collecting: 'Collecting required evidence', waiting: 'Waiting for the next full market boundary', active: 'Monitoring the current paper market', paused: 'Purchases paused · monitoring continues', stopped: 'Stopped · purchases remain stopped', unresolved: 'Stopped · an operation remains unconfirmed' };
   element('paper-status').textContent = run && paperChecking(run.recovery) ? 'Trading paused — checking a purchase' : run ? (snapshot.effective_paused && run.control_state !== 'stopped' && run.control_state !== 'unresolved' ? 'Purchases paused · monitoring continues' : states[run.control_state]) : 'Ready for a controlled paper example';
   element('paper-fixed').textContent = run ? `Run ${run.run_id} · Version ${run.strategy_version_id} · ${run.quantity} contracts per market · ${run.minimum_price}–${run.maximum_price}¢ · starting balance ${paperMoney(run.starting_balance)} · cash ${paperMoney(run.cash)} · reserved ${paperMoney(run.reserved)}\nSynthetic clock ${run.virtual_frontier_ms} ms · ${snapshot.stop_after_market ? 'Stop after market requested · ' : ''}${run.pending_ordinal === null ? 'Displayed accounting is committed.' : 'An input remains unconfirmed; inspect details.'}` : 'Choose a saved version and fixed settings. Go waits for an eligible full boundary.';
+  announce('paper-authorization', run?.auto_transition
+    ? run.transition_market
+      ? `Run ${run.run_id} authorized an automatic transition. Full opening recorded for ${run.transition_market}. Trading remains in paper mode.`
+      : `Run ${run.run_id} authorized an automatic transition. Trading remains in paper mode.`
+    : run ? 'Paper-only run.' : 'Paper-only by default.');
   element('paper-recovery').textContent = run?.recovery ? paperRecovery(run.recovery) : '';
   const daily = run?.daily_risk;
   let risk = run ? 'Daily limits were not configured for this run.' : '';
@@ -447,7 +470,8 @@ async function readPaper(kind: 'summary' | 'detail' | 'more' | 'evidence_more') 
   const current = () => responseEpoch === paperResponseEpoch && action === paperActionGeneration && visibility === paperVisibilityGeneration && paperPanel.open && !document.hidden;
   try {
     if (kind === 'summary') {
-      const response = await invoke<PaperResponse>('paper', { operation: 'snapshot' });
+      const version = paperVersion.value;
+      const response = await invoke<PaperResponse>('paper', version ? { operation: 'snapshot', version_id: version } : { operation: 'snapshot' });
       if (!current()) return;
       if (response.kind !== 'snapshot') throw new Error('Unexpected paper response');
       if (!renderPaper(response)) return;
@@ -548,14 +572,18 @@ async function paperAction(request: PaperRequest) {
     if (generation === paperActionGeneration) { paperActionPending = false; paperHistoryKey = ''; paperControls(); requestPaperRead('summary'); }
   }
 }
-element('paper-go').addEventListener('click', () => {
+function startPaper(autoTransition: boolean) {
   if (element<HTMLButtonElement>('paper-go').disabled) return;
-  paperStartRequest ??= { operation: 'start', start_uuid: crypto.randomUUID(), version_id: paperVersion.value, settings: { quantity: element<HTMLInputElement>('paper-quantity').value, minimum_price: element<HTMLInputElement>('paper-minimum').value, maximum_price: element<HTMLInputElement>('paper-maximum').value, starting_balance: element<HTMLInputElement>('paper-balance').value,
+  paperStartRequest ??= { operation: 'start', start_uuid: crypto.randomUUID(), version_id: paperVersion.value, ...(autoTransition ? { auto_transition: true } : {}), settings: { quantity: element<HTMLInputElement>('paper-quantity').value, minimum_price: element<HTMLInputElement>('paper-minimum').value, maximum_price: element<HTMLInputElement>('paper-maximum').value, starting_balance: element<HTMLInputElement>('paper-balance').value,
     maximum_loss: element<HTMLInputElement>('paper-loss-limit').value,
     profit_target: element<HTMLInputElement>('paper-profit-target').value || null,
     resume_next_day: element<HTMLInputElement>('paper-next-day').checked,
   } };
   void paperAction(paperStartRequest);
+}
+element('paper-go').addEventListener('click', () => startPaper(false));
+element('paper-authorize').addEventListener('click', () => {
+  if (!element<HTMLButtonElement>('paper-authorize').disabled) startPaper(true);
 });
 for (const [id, operation] of [['pause', 'pause'], ['resume', 'resume'], ['stop', 'stop_after_market'], ['settle', 'check_settlement']] as const) {
   element(`paper-${id}`).addEventListener('click', () => { const run = paperSnapshot?.run; if (run) void paperAction({ operation, run_id: run.run_id }); });
@@ -563,7 +591,7 @@ for (const [id, operation] of [['pause', 'pause'], ['resume', 'resume'], ['stop'
 element('paper-refresh').addEventListener('click', () => { paperHistoryKey = ''; requestPaperRead('summary'); });
 element('paper-evidence-more').addEventListener('click', () => requestPaperRead('evidence_more'));
 element('paper-more').addEventListener('click', () => requestPaperRead('more'));
-paperVersion.addEventListener('change', paperControls);
+paperVersion.addEventListener('change', () => { paperControls(); requestPaperRead('summary'); });
 element('paper-example').addEventListener('click', () => { editor.value = learningExample; changedText(); strategyStatus.textContent = 'Learning example loaded. Preview and save it, then choose its saved version for paper.'; editor.focus(); });
 paperPanel.addEventListener('toggle', () => { ++paperVisibilityGeneration; if (paperPanel.open) requestPaperRead('summary'); else if (paperTimer !== undefined) window.clearTimeout(paperTimer); });
 element('paper-details').addEventListener('toggle', () => { if (element<HTMLDetailsElement>('paper-details').open) requestPaperRead('detail'); });

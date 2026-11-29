@@ -106,6 +106,56 @@ mod fixture;
 use fixture::{Driver, saved, scenario};
 
 #[test]
+fn schema_seven_paper_receipt_qualifies_its_original_version_after_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("paper.sqlite");
+    let engine = Engine::open(&path).unwrap();
+    let mut driver = Driver::start(&engine);
+    let version = driver.summary.strategy_version_id.parse().unwrap();
+    driver.prepare();
+    driver.input(61000, Payload::Book(driver.book(4_000_000)));
+    driver.input(
+        901000,
+        Payload::Settlement(scenario(version).settlement_manifest.remove(0)),
+    );
+    let run = driver.context.run_id;
+    let proof = engine.paper_qualification(version).unwrap().unwrap();
+    assert_eq!(proof.quantity, "10");
+    assert_eq!(proof.filled_quantity, "4");
+    drop(engine);
+
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "DROP TRIGGER paper_transition_fixed; DROP INDEX paper_runs_by_strategy;
+        ALTER TABLE paper_runs DROP COLUMN transition_market_id;
+        ALTER TABLE paper_runs DROP COLUMN auto_transition; PRAGMA user_version=7;",
+    )
+    .unwrap();
+    drop(db);
+    let engine = Engine::open(&path).unwrap();
+    assert_eq!(engine.paper_qualification(version).unwrap(), Some(proof));
+    let old = engine.paper_summary(run).unwrap();
+    assert!(!old.auto_transition);
+    assert!(old.transition_market.is_none());
+
+    let edited = include_str!("../../../examples/learning.json")
+        .replace(r#""value": "40""#, r#""value": "41""#);
+    let StrategyResponse::Saved { version: edited } = engine
+        .strategies(StrategyRequest::Save {
+            reviewed_json: edited.clone(),
+            json: edited,
+        })
+        .unwrap()
+    else {
+        panic!("save failed");
+    };
+    let edited = edited.id.parse().unwrap();
+    assert_ne!(edited, version);
+    assert!(engine.paper_qualification(edited).unwrap().is_none());
+    assert!(engine.paper_qualification(version).unwrap().is_some());
+}
+
+#[test]
 fn checkpoint_latches_survive_witness_cap_and_stopped_reopen() {
     for preceding in [11, 31] {
         let directory = tempfile::tempdir().unwrap();

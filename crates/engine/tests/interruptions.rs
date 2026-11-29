@@ -234,6 +234,169 @@ fn book_a(driver: &Driver, number: u64, at: u64) -> Book {
 }
 
 #[test]
+fn automatic_transition_records_only_an_authorized_full_opening_after_qualification() {
+    for (case, expected) in [
+        ("authorized", true),
+        ("paper_only", false),
+        ("no_fill", false),
+        ("settlement_late", false),
+        ("source_gap", false),
+        ("manual_stop", false),
+        ("paused", false),
+        ("daily_stop", false),
+        ("reopen", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paper.sqlite");
+        let engine = Engine::open(&path).unwrap();
+        let mut start = two_windows(&engine);
+        let version = start.strategy_version_id;
+        start.auto_transition = case != "paper_only";
+        start.settings.limits = Some(DailyLimits {
+            maximum_loss: if case == "daily_stop" {
+                11 * DOLLAR
+            } else {
+                100 * DOLLAR
+            },
+            profit_target: (case == "daily_stop").then_some(DOLLAR),
+            resume_next_day: true,
+        });
+        let settlement_at = if case == "settlement_late" {
+            901001
+        } else {
+            901000
+        };
+        start.settlement_manifest.push(SettlementManifestEntry {
+            source_market_id: "KXBTC15M-PAPER-A".into(),
+            source_contract_id: "paper-a".into(),
+            close_ms: 901000,
+            outcome_id: "a-final".into(),
+            winning_side: if case == "daily_stop" { No } else { Yes },
+            available_ms: settlement_at,
+        });
+        let settlement = start.settlement_manifest[0].clone();
+        let mut driver = driver_for(&engine, start.clone());
+        enter_a(&mut driver);
+        assert!(driver.summary.transition_market.is_none(), "{case}");
+        send(
+            &mut driver,
+            61000,
+            update(
+                "KXBTC15M-PAPER-A",
+                "paper-a",
+                1,
+                "80",
+                "25",
+                Some(1),
+                2000000,
+            ),
+        );
+        let mut book = book_a(&driver, 1, 61000);
+        book.available_millionths = if case == "no_fill" { 0 } else { 4_000_000 };
+        driver.input(61000, Payload::Book(book));
+        assert!(
+            engine.paper_qualification(version).unwrap().is_none(),
+            "{case}"
+        );
+        if case == "manual_stop" {
+            engine
+                .paper_control(driver.context.run_id, Control::StopAfterMarket)
+                .unwrap();
+        }
+        if case == "paused" {
+            engine
+                .paper_control(driver.context.run_id, Control::Pause)
+                .unwrap();
+        }
+        if case == "reopen" {
+            let run = driver.context.run_id;
+            drop(engine);
+            let engine = Engine::open(&path).unwrap();
+            assert!(
+                engine
+                    .paper_check_settlement(run)
+                    .unwrap()
+                    .summary
+                    .transition_market
+                    .is_none()
+            );
+            assert!(engine.paper_qualification(version).unwrap().is_some());
+            assert!(engine.paper_start(start).unwrap().context.is_none());
+            continue;
+        }
+        if case == "source_gap" {
+            kalshi(&mut driver, 900999, src::Connection::Disconnected);
+        }
+        if settlement_at == 901000 {
+            driver.input(settlement_at, Payload::Settlement(settlement.clone()));
+        }
+        assert!(driver.summary.transition_market.is_none(), "{case}");
+        driver.source(
+            901000,
+            src::SourceEvent::Boundary {
+                market_id: "KXBTC15M-PAPER-B".into(),
+            },
+        );
+        if case == "settlement_late" {
+            driver.input(settlement_at, Payload::Settlement(settlement));
+        }
+        if case == "source_gap" {
+            kalshi(&mut driver, 901002, src::Connection::Open);
+            send(
+                &mut driver,
+                901002,
+                update("KXBTC15M-PAPER-B", "paper-b", 3, "50", "70", None, 2000000),
+            );
+            verify(&mut driver, 901002, "KXBTC15M-PAPER-B");
+            driver.source(
+                901003,
+                src::SourceEvent::Boundary {
+                    market_id: "KXBTC15M-PAPER-B".into(),
+                },
+            );
+        }
+        assert_eq!(
+            driver.summary.transition_market.as_deref(),
+            expected.then_some("KXBTC15M-PAPER-B"),
+            "{case}"
+        );
+        let proof = engine.paper_qualification(version).unwrap();
+        assert_eq!(proof.is_some(), case != "no_fill", "{case}");
+        if let Some(proof) = proof {
+            assert_eq!(proof.filled_quantity, "4");
+            assert_eq!(
+                proof.settled_net,
+                if case == "daily_stop" {
+                    "294750000"
+                } else {
+                    "-105250000"
+                }
+            );
+        }
+        assert_eq!(driver.summary.daily_risk.unwrap().mode, "paper");
+        if case == "authorized" {
+            let run = driver.context.run_id;
+            drop(engine);
+            let engine = Engine::open(&path).unwrap();
+            let history = engine.paper_summary(run).unwrap();
+            assert!(history.auto_transition);
+            assert_eq!(
+                history.transition_market.as_deref(),
+                Some("KXBTC15M-PAPER-B")
+            );
+            assert_eq!(history.control_state, "stopped");
+            let mut changed = start.clone();
+            changed.auto_transition = false;
+            assert_eq!(
+                engine.paper_start(changed).unwrap_err().code,
+                "input_conflict"
+            );
+            assert!(engine.paper_start(start).unwrap().context.is_none());
+        }
+    }
+}
+
+#[test]
 fn revocation_rejected_before_it_is_applied_keeps_purchases_blocked_until_resume() {
     for code in ["range", "stale_input"] {
         let dir = tempfile::tempdir().unwrap();

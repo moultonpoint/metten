@@ -78,6 +78,35 @@ test('unconfirmed Go retries preserve exact settings and start UUID', async t =>
   assert.doesNotMatch(h.element('paper-error').textContent, /private-marker/);
 });
 
+test('qualification follows the selected version and authorization freezes the displayed Go settings', async t => {
+  const proof = { strategy_version_id: '1', run_id: '1', market_id: 'example', quantity: '10',
+    filled_quantity: '4', minimum_price: '15', maximum_price: '85', starting_balance: '10000000000',
+    maximum_loss: '1200000000', profit_target: null, resume_next_day: false, settled_net: '-105250000' };
+  const starts = [];
+  const h = await harness(t, { paper(args) {
+    if (args.operation === 'snapshot') return snapshot(null, {
+      qualification: args.version_id ? { version_id: args.version_id, proof: args.version_id === '1' ? proof : null } : null,
+    });
+    if (args.operation === 'history') return history([]);
+    starts.push(args);
+    throw { code: 'range' };
+  } });
+  await open(h);
+  const version = h.element('paper-version');
+  version.value = '1'; version.handlers.change(); await h.flush();
+  assert.match(h.element('paper-qualification').textContent, /Bought 4 of 10 contracts.*15–85¢.*Loss limit \$12.*−\$1.0525/);
+  h.element('paper-quantity').value = '12'; h.element('paper-minimum').value = '20'; h.element('paper-maximum').value = '75';
+  h.element('paper-loss-limit').value = '11'; h.element('paper-profit-target').value = '5'; h.element('paper-next-day').checked = true;
+  h.click('paper-authorize'); await h.flush();
+  assert.equal(starts[0].auto_transition, true);
+  assert.deepEqual([starts[0].settings.quantity, starts[0].settings.minimum_price, starts[0].settings.maximum_price, starts[0].settings.maximum_loss, starts[0].settings.profit_target, starts[0].settings.resume_next_day], ['12', '20', '75', '11', '5', true]);
+  assert.match(h.element('paper-qualification').textContent, /Bought 4 of 10 contracts.*15–85¢/);
+  h.click('paper-go'); await h.flush();
+  assert.equal(starts[1].auto_transition, undefined);
+  version.value = '2'; version.handlers.change(); await h.flush();
+  assert.match(h.element('paper-qualification').textContent, /Version 2 needs a confirmed paper purchase/);
+});
+
 test('an empty snapshot begun during Go cannot erase its confirmed run or disable Pause', async t => {
   let readCount = 0, stale, start;
   let current = snapshot(null);

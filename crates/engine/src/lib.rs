@@ -723,6 +723,15 @@ impl Engine {
             .paper_summary
             .clone())
     }
+    pub fn paper_qualification(
+        &self,
+        version: i64,
+    ) -> Result<Option<paper::Qualification>, paper::Failure> {
+        self.recorder
+            .lock()
+            .map_err(|_| paper::Failure::new("storage"))?
+            .paper_qualification(version)
+    }
     pub fn paper_history(
         &self,
         run: Option<i64>,
@@ -1105,6 +1114,7 @@ mod tests {
             });
             start.settlement_manifest[0].winning_side = rules::Side::Yes;
             start.settlement_manifest[0].available_ms = 1_201_000;
+            let live_version = start.strategy_version_id;
             let reply = engine.fixture_live_start(start.clone()).unwrap();
             let mut old = Driver {
                 engine: &engine,
@@ -1276,6 +1286,36 @@ mod tests {
                     .settled_net,
                 "-263130000"
             );
+            assert!(
+                reopened
+                    .paper_qualification(live_version)
+                    .unwrap()
+                    .is_none()
+            );
+
+            // A qualified paper run can still enter on paper when the workspace live ledger
+            // would refuse automatic entry on the loss day. The paper ledger stays independent.
+            if !resume && !pause {
+                let mut authorized = paper_start.clone();
+                authorized.settlement_manifest =
+                    fixture::scenario(authorized.strategy_version_id).settlement_manifest;
+                authorized.start_uuid.replace_range(35.., "5");
+                authorized.go_utc_ms = MIDNIGHT - 900_000;
+                authorized.auto_transition = true;
+                let reply = reopened.paper_start(authorized).unwrap();
+                let mut paper = Driver {
+                    engine: &reopened,
+                    context: reply.context.unwrap(),
+                    ordinal: 0,
+                    summary: reply.summary,
+                };
+                paper.enter();
+                assert_eq!(paper.summary.control_state, "active");
+                assert!(paper.summary.transition_market.is_none());
+                let risk = paper.summary.daily_risk.unwrap();
+                assert_eq!(risk.mode, "paper");
+                assert_eq!(risk.stop_reason, None);
+            }
         }
     }
 

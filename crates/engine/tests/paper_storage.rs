@@ -39,7 +39,7 @@ fn schema_three_migration_preserves_original_rows_and_is_transactional() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        7
+        8
     );
     assert_eq!(
         db.query_row("SELECT json FROM strategy_versions WHERE id=1", [], |r| {
@@ -148,7 +148,7 @@ fn failed_schema_four_migration_rolls_back_and_newer_workspace_refuses() {
         1
     );
     assert_eq!(db.query_row("SELECT count(*) FROM sqlite_schema WHERE name IN ('paper_runs','paper_markets','paper_attempts','paper_settlements')", [], |r|r.get::<_,i64>(0)).unwrap(),0);
-    db.execute_batch("PRAGMA user_version=8").unwrap();
+    db.execute_batch("PRAGMA user_version=9").unwrap();
     drop(db);
     assert!(Engine::open(&path).err().unwrap().contains("newer Metten"));
 }
@@ -214,7 +214,9 @@ fn schema_four_workspace(path: &std::path::Path) -> Vec<(i64, String, i64, i64, 
     db.execute_batch("INSERT INTO paper_attempts(run_id,paper_market_id,proposal_ordinal,side,quantity,price,available_millionths,evidence_identity,intent_virtual_ms,reserved,dispatched_virtual_ms,state,outcome_id,filled_quantity,cost,fee) SELECT 1,paper_market_id,1,'no',10,25000000,100000000,'{}',61000,263130000,61000,'full','paper-attempt-1',10,250000000,13130000 FROM paper_markets WHERE source_market_id='m1';
         INSERT INTO paper_attempts(run_id,paper_market_id,proposal_ordinal,side,quantity,price,available_millionths,evidence_identity,intent_virtual_ms,reserved,dispatched_virtual_ms,state,outcome_id) SELECT 2,paper_market_id,1,'no',101,25000000,100000000,'{}',61000,0,61000,'zero','paper-attempt-2' FROM paper_markets WHERE source_market_id='m2';
         UPDATE paper_runs SET cash=cash-263130000 WHERE run_id=1;
-        DROP TABLE current_attempts; PRAGMA user_version=4; COMMIT;").unwrap();
+        DROP TABLE current_attempts; DROP TRIGGER paper_transition_fixed; DROP INDEX paper_runs_by_strategy;
+        ALTER TABLE paper_runs DROP COLUMN transition_market_id; ALTER TABLE paper_runs DROP COLUMN auto_transition;
+        PRAGMA user_version=4; COMMIT;").unwrap();
     attempt_rows(&db)
 }
 fn attempt_rows(db: &Connection) -> Vec<(i64, String, i64, i64, i64)> {
@@ -246,7 +248,7 @@ fn schema_four_attempts_migrate_unchanged_and_reconcile() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        7
+        8
     );
     assert_eq!(db.query_row("SELECT count(*) FROM sqlite_schema WHERE name IN ('paper_attempts_v4','paper_one_dispatch')", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     // The migrated table enforces the finite objective: nothing beyond the filled 10.
@@ -325,6 +327,8 @@ fn schema_five_workspace(path: &std::path::Path) -> Vec<(i64, String, i64, i64, 
         INSERT INTO paper_markets(run_id,source_market_id,source_contract_id,series_id,open_utc_ms,close_utc_ms,close_day,participated,reason,summary) VALUES(1,'m1','c1','btc15m',0,900000,0,1,'confirmed_partial_fill_pending_settlement','{{}}');
         INSERT INTO paper_attempts(run_id,paper_market_id,proposal_ordinal,side,quantity,price,available_millionths,evidence_identity,intent_virtual_ms,reserved,dispatched_virtual_ms,state,outcome_id,filled_quantity,cost,fee) VALUES(1,1,1,'no',10,25000000,4000000,'{{}}',61000,263130000,61000,'partial','paper-attempt-1',4,100000000,5250000);
         INSERT INTO paper_attempts(run_id,paper_market_id,proposal_ordinal,side,quantity,price,available_millionths,evidence_identity,intent_virtual_ms,reserved,state) VALUES(1,1,2,'no',6,25000000,3500000,'{{}}',62000,157880000,'intent');
+        DROP TRIGGER paper_transition_fixed; DROP INDEX paper_runs_by_strategy;
+        ALTER TABLE paper_runs DROP COLUMN transition_market_id; ALTER TABLE paper_runs DROP COLUMN auto_transition;
         PRAGMA user_version=5; COMMIT;"),
     )
     .unwrap();
@@ -363,7 +367,7 @@ fn schema_five_unmarked_intent_stays_uncertain_and_keeps_the_confirmed_partial()
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        7
+        8
     );
     let mut after = before.clone();
     after[1].1 = "unknown".into();

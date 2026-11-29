@@ -219,6 +219,25 @@ pub(super) fn reserve(db: &Connection, purchase: PurchaseRisk) -> Result<Option<
     Ok(Some(bound))
 }
 
+// Evaluate the recorded authorization against live thresholds without changing either ledger.
+pub(super) fn transition_allows_entry(
+    db: &Connection,
+    run: i64,
+    open: i64,
+    close_day: i64,
+) -> Result<bool, Failure> {
+    let mut policy = Policy::read(db, run)?.ok_or_else(|| Failure::new("storage"))?;
+    policy.scope = 0;
+    for day in [open.div_euclid(DAY_MS), close_day] {
+        if policy.stop(db, day)?.is_some()
+            || policy.limits.reached(policy.settled(db, day)?).is_some()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub(super) fn settlement_frontier(db: &Connection, run: i64) -> Result<Option<i64>, Failure> {
     db.query_row(
         "SELECT max(r.go_utc_ms+r.virtual_frontier_ms)-target.go_utc_ms

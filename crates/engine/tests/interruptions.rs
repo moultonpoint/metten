@@ -308,6 +308,57 @@ fn earlier_qualification_cannot_override_an_unsettled_holding() {
 }
 
 #[test]
+fn conflicting_settlement_revokes_paper_qualification() {
+    assert_conflicting_settlement_revokes_qualification(Some(DailyLimits {
+        maximum_loss: 100 * DOLLAR,
+        profit_target: None,
+        resume_next_day: false,
+    }));
+}
+
+#[test]
+fn conflicting_settlement_revokes_qualification_without_daily_limits() {
+    assert_conflicting_settlement_revokes_qualification(None);
+}
+
+fn assert_conflicting_settlement_revokes_qualification(limits: Option<DailyLimits>) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("paper.sqlite");
+    let engine = Engine::open(&path).unwrap();
+    let mut start = two_windows(&engine);
+    let version = start.strategy_version_id;
+    start.settings.limits = limits;
+    let settlement = a_settlement(Yes, 901000);
+    start.settlement_manifest.push(settlement.clone());
+    let mut driver = Driver::from_start(&engine, start);
+    enter_a(&mut driver);
+    buy_a(&mut driver, 4_000_000);
+    driver.input(901000, Payload::Settlement(settlement.clone()));
+    let proof = engine.paper_qualification(version).unwrap().unwrap();
+    assert_eq!(proof.market_id, settlement.source_market_id);
+
+    let conflict = SettlementManifestEntry {
+        winning_side: No,
+        ..settlement
+    };
+    let input = next(&driver, 901000, Payload::Settlement(conflict));
+    let (code, state) = if limits.is_some() {
+        ("report_conflict", "unresolved")
+    } else {
+        ("input_conflict", "stopped")
+    };
+    assert_eq!(engine.paper_input(input).unwrap_err().code, code);
+    let summary = engine.paper_summary(driver.context.run_id).unwrap();
+    assert_eq!(summary.control_state, state);
+    assert_eq!(summary.error_code.as_deref(), Some(code));
+    assert!(engine.paper_qualification(version).unwrap().is_none());
+
+    drop(engine);
+    let engine = Engine::open(&path).unwrap();
+    assert!(engine.paper_qualification(version).unwrap().is_none());
+}
+
+#[test]
 fn settled_qualification_survives_an_error_in_a_later_market() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("paper.sqlite");

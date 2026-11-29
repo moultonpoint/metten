@@ -963,8 +963,8 @@ fn paper_qualification(
     version: i64,
 ) -> Result<Option<crate::paper::Qualification>, crate::paper::Failure> {
     use crate::paper::{LEARNING_SCENARIO_REVISION, SIMULATION_MODEL};
-    // Settlement commits the market's confirmed holding and accounting together.
-    // Later inputs and purchases in other markets cannot undo those facts.
+    // The run's report_conflict has no market identity. Without daily limits the recorder
+    // instead keeps input_conflict and the offending settlement in the interrupted receipt.
     db.query_row(
         "SELECT r.run_id,m.source_market_id,r.quantity,r.minimum_price,r.maximum_price,s.held_quantity,s.net,
                 r.starting_balance,p.maximum_loss,p.profit_target,coalesce(p.resume_next_day,0)
@@ -973,6 +973,14 @@ fn paper_qualification(
          LEFT JOIN run_risk p ON p.run_id=r.run_id
          WHERE r.strategy_version_id=?1 AND p.scope IS NOT 0
            AND r.simulation_model=?2 AND r.scenario_revision!=?3 AND s.held_quantity>0
+           AND r.error_code IS NOT 'report_conflict'
+           AND NOT (p.scope IS NULL AND r.error_code IS 'input_conflict'
+                    AND json_extract(coalesce(r.pending_receipt,
+                              CASE WHEN r.completed_result='interrupted' THEN r.completed_receipt END),
+                             '$[5][0]') IS 'settlement'
+                    AND json_extract(coalesce(r.pending_receipt,
+                              CASE WHEN r.completed_result='interrupted' THEN r.completed_receipt END),
+                             '$[5][1].source_market_id') IS m.source_market_id)
            AND NOT EXISTS(SELECT 1 FROM paper_attempts a
                           WHERE a.paper_market_id=m.paper_market_id
                             AND a.state IN ('intent','dispatched','unknown'))

@@ -1,0 +1,56 @@
+# Issue #11 verification
+
+## Current evidence index
+
+- [Acceptance evidence](#acceptance-evidence) covers qualification, authorization, transition timing and tested settings.
+- [Gate-removal checks](#gate-removal-checks) record which regressions the new tests caught.
+- [Local check results](#local-check-results) and [proof limits](#proof-limits) identify the tested source and remaining evidence.
+
+## Baseline
+
+The corrections start at `4fbf5df0ac5b670e22ac7cf6c003ae15daaf9dba` on `t3/next-github-issue`. The worktree had only the untracked local `.claude/` directory. The published instructions came from `origin/main` at `b1fe73c16957f62b90e833e9f6d691691736535b`, resolved at 2026-11-29 22:54:41 UTC and reconfirmed at 22:58:15 UTC with `git ls-remote --symref origin HEAD`. No nested agent instructions apply to these paths. [Issue #11](https://github.com/moultonpoint/metten/issues/11) · [Published baseline](https://github.com/moultonpoint/metten/tree/b1fe73c16957f62b90e833e9f6d691691736535b)
+
+The baseline covers `AGENTS.md`, the published verification, maintainability, code map and issue workflow guides, the implementation plan, the product specification, ADR 0001 and the paper contracts. The recorder reads the market's own committed settlement and attempts, the worker owns opening admission, and the desktop displays the proof and preserves the original Go request. The existing scenario revision identifies the built-in example. It does not independently certify observed provider data.
+
+## Acceptance evidence
+
+| Criterion | Local evidence |
+| --- | --- |
+| Confirmed purchase including a partial, resolved accounting, recorded settlement and version isolation. A loss can qualify. | `automatic_transition_records_only_an_authorized_full_opening_after_qualification` contrasts a settled losing partial, no fill and late settlement. `settlement_waits_for_an_uncertain_retry_and_pays_the_final_holding_once` checks unresolved recovery. `schema_seven_paper_receipt_qualifies_its_original_version_after_migration` checks version isolation. `settled_builtin_example_does_not_qualify` and `settled_schema_four_run_does_not_qualify_after_migration` verify the exclusions. `settled_qualification_survives_an_error_in_a_later_market` checks that proof survives an unrelated error and reopen. |
+| Paper default and explicit authorization for fixed settings. Only a future full eligible opening can be recorded. | The frontend test `qualification follows the selected version and authorization freezes the displayed Go settings` checks quantity, prices, daily limits and the authorized retry label and payload. The headless native check persists paper-only Go and a separate authorization with no opening for the built-in scenario. The engine transition test checks the first eligible opening and rejects a changed authorization on Go replay. |
+| Data gaps, manual control, recovery, daily stops and unsettled exposure take precedence. | The engine transition test covers source gaps, manual stop, pause, daily stop and reopen. It refuses the stopped run's old opening and verifies a fresh Go records only its own opening. `pause_or_stop_admitted_during_an_opening_fences_the_transition`, `earlier_qualification_cannot_override_an_unsettled_holding` and `daily_stop_resumes_only_at_a_full_opening_next_utc_day` cover the in-flight race, earlier exposure and midnight timing. |
+| Tested settings stay visible after edits. Production submission remains unavailable. | The frontend test changes quantity and prices while the original proof stays visible. The engine transition test keeps the run on the paper ledger. Native decode in the bundle rejects a live start and caller-supplied financial facts. |
+
+[Engine paper contract](../../crates/engine/src/README.md#paper-qualification-and-transition-authorization-issue-11) · [Paper guide](../strategies/paper.md)
+
+## Gate-removal checks
+
+| Gate | Observed failure with gate removed |
+| --- | --- |
+| Final opening fence | The barrier test recorded a transition after Pause. Removing only the Stop check also recorded one after Stop. |
+| Exact opening | The worker receives a boundary only from source state at the scheduled open, binds the source clock to the input clock and validates the boundary in the evaluator. The duplicate recorder predicate was removed. Removing input-clock equality let the midnight test record a late opening. Removing the source's exact-opening check caused the late input to fail in the evaluator instead of continuing safely. |
+| Earlier holding | The prior-qualification test recorded B while A's settlement was still pending. |
+
+Each mutation was temporary. The synthetic-revision, legacy-model and later-error regression tests also failed when their fixes were reverted individually.
+
+## Local check results
+
+The source checks ran on `9436f275053eca8dda72ec82c7f58701b7ea9f5f`. This evidence record is a separate documentation commit.
+
+| Command | Result |
+| --- | --- |
+| `/Users/connormoulton/.cargo/bin/cargo fmt --all --check` | Passed. |
+| `/Users/connormoulton/.cargo/bin/cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed. |
+| `/Users/connormoulton/.cargo/bin/cargo test --workspace --locked` | 363 passed, 0 failed, 3 ignored. |
+| `npm run lint` | Passed. |
+| `npm run check` | 51 passed. |
+| `npm run build` | Passed. |
+| `python3 tests/check-staged.test.py` | 5 passed. |
+| `python3 tests/credential-runner.test.py` | 1 passed, with 8 self-check assertions reported. |
+| `python3 tests/paper-runner.test.py` | 7 passed. |
+| `PATH=/Users/connormoulton/.cargo/bin:$PATH npm run tauri build -- --bundles app --no-sign -- --locked` | Passed. Built one unsigned `Metten.app`. |
+| `python3 scripts/verify-paper.py target/release/bundle/macos/Metten.app` | Passed. Returned 9 native check markers and verified persisted SQLite after exit. |
+
+## Proof limits
+
+The bundle check is headless. The frontend tests use a controlled document. The GUI walkthrough, WebView invocation and hosted CI were not run. The observed-data path is represented by controlled engine tests. No live execution occurred. Paper outcomes cannot establish exchange acceptance or future fills. Provider integration and live qualification evidence remain subject to the later release gates and separate owner authorization.

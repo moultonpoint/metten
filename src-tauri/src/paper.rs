@@ -712,14 +712,40 @@ impl Observed {
         self.epochs = frame.epochs;
         // Markets as the source owner discovers and verifies them; at most two at a time.
         self.markets.retain(|(_, open)| open + WINDOW_MS > at);
+        let markets = &self.markets;
+        self.verified
+            .retain(|t| markets.iter().any(|(m, _)| m == t));
+        let catalog = &self.catalog;
+        self.sent.retain(|(id, ..)| {
+            catalog.iter().any(|b| {
+                b.binding_id == *id
+                    && match &b.scope {
+                        strategy::BindingScope::Contract { market_id, .. } => {
+                            markets.iter().any(|(m, _)| m == market_id)
+                        }
+                        _ => true,
+                    }
+            })
+        });
         for m in &frame.markets {
             let Ok(open) = u64::try_from(m.open_utc - self.go_utc) else {
                 continue;
             };
             let known = self.markets.iter().any(|(t, _)| *t == m.ticker);
-            if !m.verified || !self.open[0] || open + WINDOW_MS <= at {
-                if known && !m.verified && self.verified.contains(&m.ticker) {
+            // A replaced schedule never re-verifies the registered one: purchases stay blocked.
+            let replaced = self
+                .markets
+                .iter()
+                .any(|(t, o)| *t == m.ticker && *o != open);
+            if !m.verified || replaced || !self.open[0] || open + WINDOW_MS <= at {
+                if known && (!m.verified || replaced) && self.verified.contains(&m.ticker) {
                     self.verified.retain(|t| *t != m.ticker);
+                    // Revoked metadata revokes the market's prices too: restart them from scratch.
+                    let catalog = &self.catalog;
+                    self.sent.retain(|(id, ..)| {
+                        !catalog.iter().any(|b| b.binding_id == *id && matches!(&b.scope,
+                            strategy::BindingScope::Contract { market_id, .. } if *market_id == m.ticker))
+                    });
                     let token = driver.context.metadata_token;
                     driver.event(
                         at,
@@ -815,10 +841,7 @@ impl Observed {
         let mut books = Vec::new();
         for v in &frame.values {
             let p = provider(v.source);
-            let retained = v
-                .market
-                .as_ref()
-                .is_none_or(|m| self.markets.iter().any(|(t, _)| t == m));
+            let retained = v.market.as_ref().is_none_or(|m| self.verified.contains(m));
             if !heard(p, at) || !retained {
                 continue;
             }
@@ -931,6 +954,7 @@ impl Observed {
         // Holdings settle only from each market's final result, read after close.
         let pending = pending_markets(&driver.engine, run)?;
         self.wanted = pending.iter().map(|m| m.0.clone()).collect();
+        self.settled.retain(|t| self.wanted.contains(t));
         for entry in settlements(&pending, &frame.results, at) {
             if !self.settled.contains(&entry.source_market_id) {
                 self.settled.push(entry.source_market_id.clone());
@@ -1747,6 +1771,11 @@ mod tests {
         // A quantity change at the same ask is a new observation: the remainder fills.
         step(frame(65000, 2, ("80", "100"), ("25", "8")), 65000);
         assert_eq!(bought(&engine, run), ("10".into(), "2".into()));
+        // A replaced schedule for the market blocks it; the restated quote buys nothing.
+        let mut replaced = frame(66000, 2, ("80", "100"), ("20", "50"));
+        replaced.markets[0].open_utc += 1000;
+        step(replaced, 66000);
+        assert_eq!(bought(&engine, run).1, "2");
         // After close the holding waits for its result, then settles from it once.
         let wanted = step(frame(902000, 2, ("50", "1"), ("50", "1")), 902000);
         assert!(engine.paper_summary(run).unwrap().pending_holdings);

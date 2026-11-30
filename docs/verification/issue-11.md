@@ -16,6 +16,8 @@ The settlement follow-up started at `5bfd3623c55a9ec128980088232059da08432bd5` o
 
 The four review corrections started at `19777b4` on `t3/next-github-issue`, with only the untracked `.claude/` directory. A fresh `git ls-remote --symref origin HEAD` query confirmed the same published baseline by 2026-11-30 03:10:09 UTC. The delivery query at 03:19:38 UTC returned the same commit. The round consulted the published root instructions, verification, maintainability, code map, issue workflow and triage rules, plus the local engine and paper contracts, product specification, ADR 0001, implementation plan, and issue #11 body and comments. No nested instructions apply to the changed paths. Issues #7, #8 and #10 were closed. The SQLite recorder owns the shared qualification and transition queries, and both forms of daily entry use the same stored stop policy.
 
+The fill-dispute and live-threshold follow-up started at `2c3bdb8` with only the untracked `.claude/` directory. The 2026-11-30 03:25:16 UTC remote lookup confirmed the same `origin/main` baseline, and the 03:33:51 UTC delivery lookup returned the same commit. This round read the same published instructions and local contracts, plus the code and tests from `178c732`. Both fixes use existing records in the recorder's qualification and daily-risk queries. No nested instructions applied.
+
 ## Acceptance evidence
 
 | Criterion | Local evidence |
@@ -48,15 +50,25 @@ The four review regressions used the same exact-test command. Each failed at the
 | S3. Opening time | `fresh_go_cannot_record_an_opening_before_the_qualifying_settlement` | Recorded A one millisecond before the prior run's settlement. The query now compares the settlement's saved effective time on its run's UTC clock to the destination opening time. Equality passes when SQLite already has the committed settlement. A later eligible opening still records. The reopen case now skips A and records B at the qualifying settlement time. |
 | S4. Daily-stop resumption | `transition_after_a_live_daily_stop_requires_next_day_resumption` | Recorded B with resumption off. The test seeds a workspace live daily stop and drives both openings through the public paper engine. The existing daily-stop policy now applies to stops during the authorized Go. Both settings block the same-day opening, and only opt-in allows the opening at midnight UTC. |
 
+The fill-dispute and stricter-limit tests failed on `2c3bdb8` with only the test changes applied. Each failed again when only its fix was removed from the corrected source.
+
+| Finding | Test | Observed failure without the fix |
+| --- | --- | --- |
+| S1. Later fill dispute | `later_fill_conflict_preserves_earlier_paper_qualification` | The run correctly stopped, but A's proof was absent after the disputed fill on B. A's proof now survives immediately and after reopen. Removing only the fallback for an unattributable conflict let the proof survive when the disputed attempt was removed from the fixture. |
+| S1. Same-market fill dispute | `conflicting_fill_revokes_qualification_for_its_own_market` | Removing only the same-market attempt check preserved A's proof after a disputed retry on A. The test seeds a retry alongside the settlement to exercise that inconsistent evidence through public stop, qualification and reopen calls. Ordinary settlement waits for a pending retry. |
+| S4. Stricter authorized limit | `transition_after_reaching_authorized_live_limits_requires_next_day_resumption` | A prior settled loss exceeded the new Go's limit and blocked the first opening. The next opening at midnight was recorded with resumption off. The recorder now derives the prior stop from settled live results, using the saved limits and the same resumption check as a recorded workspace stop. Both tests share the opening and resumption assertions. |
+
+An in-memory check of the history query confirmed that a crossing followed by recovery during this Go is retained, a crossing recovered before Go is excluded, and a fresh Go on the next trading day excludes the older day. Admission checks the stop and net result once when the opening and closing share a UTC day.
+
 ## Local check results
 
-The source checks below ran on `178c7327e299f776e1e24947b70b208a4881e6fa`. Earlier rounds ran the same suite on `26b9a64e20b5fabdc79490787021e3c1aede888c` and `9436f275053eca8dda72ec82c7f58701b7ea9f5f`. This evidence record is a separate documentation commit.
+The source checks below ran on `4d2d5af3ae1689e00422a0e6cb98cb0a823be93a`. Earlier rounds ran the same suite on `178c7327e299f776e1e24947b70b208a4881e6fa`, `26b9a64e20b5fabdc79490787021e3c1aede888c` and `9436f275053eca8dda72ec82c7f58701b7ea9f5f`. This evidence record is a separate documentation commit.
 
 | Command | Result |
 | --- | --- |
 | `/Users/connormoulton/.cargo/bin/cargo fmt --all --check` | Passed. |
 | `/Users/connormoulton/.cargo/bin/cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed. |
-| `/Users/connormoulton/.cargo/bin/cargo test --workspace --locked` | 369 passed, 0 failed, 3 ignored. |
+| `/Users/connormoulton/.cargo/bin/cargo test --workspace --locked` | 372 passed, 0 failed, 3 ignored. |
 | `npm run lint` | Passed. |
 | `npm run check` | 51 passed. |
 | `npm run build` | Passed. |
@@ -72,4 +84,4 @@ The bundle check is headless. The frontend tests use a controlled document. The 
 
 Packaged Paper Start always loads the embedded example, and IPC cannot select another scenario, so no strategy version can gain qualification in the packaged app today. Controlled engine tests are the only qualification evidence, and the current stored-revision denylist for the example must become an explicit provenance allowlist when paper runs can use observed market data. [Native Start](../../src-tauri/src/paper.rs#L189) · [Strict IPC decoder](../../crates/engine/src/paper.rs#L1879) · [Qualification query](../../crates/engine/src/storage.rs#L961)
 
-S1 uses existing receipts and keeps a run-wide qualification block when `report_conflict` lacks an attributable settlement receipt. An unresolved purchase also keeps that block because reconciliation can fail before the engine processes the pending settlement. The correction changes the qualification query without a schema migration. Previously recorded transition openings are immutable. The new transition checks apply when the engine considers recording an opening.
+The recorder checks both the outstanding sent attempt and the retained settlement input because reconciliation can fail before processing that input. It excludes both candidate markets when both records could explain the conflict. A report conflict without either source of attribution still blocks qualification for the run. The daily-risk query uses prior trading-day results from the current Go's start day forward, including the settled net already present on that day. Both corrections use existing records. Previously recorded transition openings are immutable.

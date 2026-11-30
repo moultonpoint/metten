@@ -1811,6 +1811,8 @@ impl Input {
 pub struct MarketReceipt {
     pub run_id: String,
     pub strategy_version_id: String,
+    /// The run's immutable data origin (`OBSERVED_REVISION` or a synthetic scenario).
+    pub scenario_revision: String,
     pub paper_market_id: String,
     pub source_market_id: String,
     pub source_contract_id: String,

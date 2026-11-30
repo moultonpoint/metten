@@ -406,3 +406,27 @@ test('Now distinguishes daily settlement, holdings, reservations and the entry s
   assert.match(Object.fromEntries(settled.facts)['Risk decision'], /remaining daily loss allowance/);
   assert.equal(Object.fromEntries(settled.facts)['Settled net'], '$7.3687');
 });
+
+test('Go names the observed-data blocker, and Now and History label each run origin and clock', async t => {
+  const starts = [];
+  let current = null;
+  const observed = run({ scenario_revision: 'observed_kalshi_btc15m_v1' });
+  const h = await harness(t, { paper(args) {
+    if (args.operation === 'snapshot') return current ? snapshot(current, { origin: 'observed_kalshi', clock_multiplier: '1' }) : snapshot(null);
+    if (args.operation === 'history') return history(current ? [receipt({ scenario_revision: 'observed_kalshi_btc15m_v1' }), receipt({ run_id: '0', paper_market_id: '1', scenario_revision: 'controlled_learning_v1' })] : []);
+    starts.push(args);
+    throw { code: 'coinbase_disconnected' };
+  } });
+  await open(h); h.element('paper-version').value = '1'; h.element('paper-version').handlers.change();
+  h.element('paper-origin').value = 'observed';
+  h.click('paper-go'); await h.flush();
+  assert.equal(starts[0].origin, 'observed');
+  assert.match(h.element('paper-error').textContent, /reads Coinbase\. Connect Coinbase/);
+  current = observed;
+  h.click('paper-refresh'); await h.flush();
+  assert.match(h.element('paper-fixed').textContent, /Observed Kalshi market data · real-time clock 61000 ms after Go/);
+  assert.equal(h.element('paper-origin').value, 'observed');
+  const entries = h.element('paper-history').children.map(item => item.children[0].textContent);
+  assert.match(entries[0], /Run 1 · Observed Kalshi market data · real-time clock/);
+  assert.match(entries[1], /Run 0 · Built-in synthetic example · 20× clock/);
+});

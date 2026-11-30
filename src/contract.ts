@@ -69,7 +69,7 @@ export interface PaperReceipt {
   participated: boolean;
   risk_block: string | null;
   run_id: string; strategy_version_id: string; paper_market_id: string; source_market_id: string; source_contract_id: string; series_id: string;
-  open_utc_ms: string; close_utc_ms: string; close_day: string; reason: string; primary_witness: PaperWitness | null; purchase_check: { evaluated_at_ms: string; offered_price: string | null; minimum_price: string; maximum_price: string; available_funds: string; required_debit: string | null } | null; more_evidence: boolean; requested_quantity: string;
+  scenario_revision: string; open_utc_ms: string; close_utc_ms: string; close_day: string; reason: string; primary_witness: PaperWitness | null; purchase_check: { evaluated_at_ms: string; offered_price: string | null; minimum_price: string; maximum_price: string; available_funds: string; required_debit: string | null } | null; more_evidence: boolean; requested_quantity: string;
   attempt_state: 'intent' | 'dispatched' | 'full' | 'partial' | 'zero' | 'canceled' | 'unknown' | null; attempt_count: string;
   side: string | null; price: string | null; available_millionths: string | null; attempt_virtual_ms: string | null;
   filled_quantity: string | null; cost: string | null; fee: string | null; debit: string | null; payout: string | null;
@@ -84,7 +84,7 @@ export interface PaperQualification {
 }
 export interface PaperSettings { quantity: string; minimum_price: string; maximum_price: string; starting_balance: string; maximum_loss: string; profit_target: string | null; resume_next_day: boolean }
 export type PaperRequest =
-  | { operation: 'start'; start_uuid: string; version_id: string; settings: PaperSettings; auto_transition?: true }
+  | { operation: 'start'; start_uuid: string; version_id: string; settings: PaperSettings; auto_transition?: true; origin: 'observed' | 'example' }
   | { operation: 'pause' | 'resume' | 'stop_after_market' | 'check_settlement'; run_id: string }
   | { operation: 'snapshot'; version_id?: string }
   | { operation: 'history'; run_id?: string; before_paper_market_id?: string }
@@ -93,8 +93,9 @@ export type PaperRequest =
 export interface PaperSnapshot {
   kind: 'snapshot'; run: PaperRun | null; qualification?: { version_id: string; proof: PaperQualification | null } | null; effective_paused: boolean; stop_after_market?: boolean;
   effective_generation: string; playback_error?: string | null; completion_revision?: string | null;
-  origin: 'synthetic_controlled'; clock_multiplier: '20';
+  origin: PaperOrigin; clock_multiplier: '20' | '1';
 }
+export type PaperOrigin = 'synthetic_controlled' | 'observed_kalshi';
 export type PaperResponse = PaperSnapshot
   | { kind: 'history'; page: { markets: PaperReceipt[]; next_cursor: string | null } }
   | { kind: 'market'; run: PaperRun; receipt: PaperReceipt; assumptions: { [key: string]: string } }

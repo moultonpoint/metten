@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { Action, Snapshot, StrategyRequest, StrategyResponse, StrategyDetail, SourceName, SourceRequest, SourceResponse, SourceSnapshot, ProviderCredentialResponse } from './contract';
-import { presentation, strategyFailure, sourceFailure, sourcePresentation, paperMoney, paperFailure, paperReason, paperReceipt, paperChecking, paperRecovery } from './view';
+import { presentation, strategyFailure, sourceFailure, sourcePresentation, paperMoney, paperFailure, paperOrigin, paperReason, paperReceipt, paperChecking, paperRecovery } from './view';
 import './style.css';
 import learningExample from '../examples/learning.json?raw';
 import type { PaperRequest, PaperResponse, PaperSnapshot, PaperReceipt, PaperQualification } from './contract';
@@ -354,6 +354,7 @@ function paperControls() {
   if (run && paperSettings.disabled && !paperStartRequest) {
     paperVersion.value = run.strategy_version_id;
     if (paperVersion.value !== run.strategy_version_id) { const option = document.createElement('option'); option.value = run.strategy_version_id; option.textContent = `Version ${run.strategy_version_id} · current run`; paperVersion.append(option); paperVersion.value = run.strategy_version_id; }
+    element<HTMLSelectElement>('paper-origin').value = run.scenario_revision === 'observed_kalshi_btc15m_v1' ? 'observed' : 'example';
     element<HTMLInputElement>('paper-quantity').value = run.quantity;
     element<HTMLInputElement>('paper-minimum').value = run.minimum_price;
     element<HTMLInputElement>('paper-maximum').value = run.maximum_price;
@@ -391,7 +392,7 @@ function renderPaper(snapshot: PaperSnapshot): boolean {
   if (run && paperStartRequest?.start_uuid === run.start_uuid) paperStartRequest = null;
   const states: Record<string, string> = { collecting: 'Collecting required evidence', waiting: 'Waiting for the next full market boundary', active: 'Monitoring the current paper market', paused: 'Purchases paused · monitoring continues', stopped: 'Stopped · purchases remain stopped', unresolved: 'Stopped · an operation remains unconfirmed' };
   element('paper-status').textContent = run && paperChecking(run.recovery) ? 'Trading paused — checking a purchase' : run ? (snapshot.effective_paused && run.control_state !== 'stopped' && run.control_state !== 'unresolved' ? 'Purchases paused · monitoring continues' : states[run.control_state]) : 'Ready for a controlled paper example';
-  element('paper-fixed').textContent = run ? `Run ${run.run_id} · Version ${run.strategy_version_id} · ${run.quantity} contracts per market · ${run.minimum_price}–${run.maximum_price}¢ · starting balance ${paperMoney(run.starting_balance)} · cash ${paperMoney(run.cash)} · reserved ${paperMoney(run.reserved)}\nSynthetic clock ${run.virtual_frontier_ms} ms · ${snapshot.stop_after_market ? 'Stop after market requested · ' : ''}${run.pending_ordinal === null ? 'Displayed accounting is committed.' : 'An input remains unconfirmed; inspect details.'}` : 'Choose a saved version and fixed settings. Go waits for an eligible full boundary.';
+  element('paper-fixed').textContent = run ? `Run ${run.run_id} · Version ${run.strategy_version_id} · ${run.quantity} contracts per market · ${run.minimum_price}–${run.maximum_price}¢ · starting balance ${paperMoney(run.starting_balance)} · cash ${paperMoney(run.cash)} · reserved ${paperMoney(run.reserved)}\n${paperOrigin(snapshot.origin)} ${run.virtual_frontier_ms} ms after Go · ${snapshot.stop_after_market ? 'Stop after market requested · ' : ''}${run.pending_ordinal === null ? 'Displayed accounting is committed.' : 'An input remains unconfirmed; inspect details.'}` : 'Choose a saved version and fixed settings. Go waits for an eligible full boundary.';
   announce('paper-authorization', run?.auto_transition
     ? run.transition_market
       ? `Run ${run.run_id} authorized an automatic transition. Full opening recorded for ${run.transition_market}. Trading remains in paper mode.`
@@ -448,7 +449,7 @@ function renderPaperHistory() {
     }
     node.receipt = receipt;
     const view = paperReceipt(receipt);
-    node.button.textContent = `Run ${receipt.run_id} · ${receipt.source_market_id}\n${view.title}${receipt.settled_net === null ? '' : '\nNet ' + paperMoney(receipt.settled_net)}`;
+    node.button.textContent = `Run ${receipt.run_id} · ${paperOrigin(receipt.scenario_revision === 'observed_kalshi_btc15m_v1' ? 'observed_kalshi' : 'synthetic_controlled')} · ${receipt.source_market_id}\n${view.title}${receipt.settled_net === null ? '' : '\nNet ' + paperMoney(receipt.settled_net)}`;
     node.button.ariaPressed = String(paperSelection?.run_id === receipt.run_id && paperSelection.paper_market_id === receipt.paper_market_id);
     nodes.set(key, node);
   }
@@ -578,7 +579,7 @@ async function paperAction(request: PaperRequest) {
 }
 function startPaper(autoTransition: boolean) {
   if (element<HTMLButtonElement>('paper-go').disabled) return;
-  paperStartRequest ??= { operation: 'start', start_uuid: crypto.randomUUID(), version_id: paperVersion.value, ...(autoTransition ? { auto_transition: true } : {}), settings: { quantity: element<HTMLInputElement>('paper-quantity').value, minimum_price: element<HTMLInputElement>('paper-minimum').value, maximum_price: element<HTMLInputElement>('paper-maximum').value, starting_balance: element<HTMLInputElement>('paper-balance').value,
+  paperStartRequest ??= { operation: 'start', start_uuid: crypto.randomUUID(), version_id: paperVersion.value, origin: element<HTMLSelectElement>('paper-origin').value === 'observed' ? 'observed' : 'example', ...(autoTransition ? { auto_transition: true } : {}), settings: { quantity: element<HTMLInputElement>('paper-quantity').value, minimum_price: element<HTMLInputElement>('paper-minimum').value, maximum_price: element<HTMLInputElement>('paper-maximum').value, starting_balance: element<HTMLInputElement>('paper-balance').value,
     maximum_loss: element<HTMLInputElement>('paper-loss-limit').value,
     profit_target: element<HTMLInputElement>('paper-profit-target').value || null,
     resume_next_day: element<HTMLInputElement>('paper-next-day').checked,

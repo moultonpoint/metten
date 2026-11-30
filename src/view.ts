@@ -54,6 +54,10 @@ export function paperMoney(amount: string): string {
   const fraction = (magnitude % 100000000n).toString().padStart(8, '0').replace(/0+$/, '').padEnd(2, '0');
   return `${value < 0n ? '−' : ''}$${magnitude / 100000000n}.${fraction}`;
 }
+/** A run's recorded data origin and clock, as Now and History label them. */
+export function paperOrigin(origin: string): string {
+  return origin === 'observed_kalshi' ? 'Observed Kalshi market data · real-time clock' : 'Built-in synthetic example · 20× clock';
+}
 export function paperFailure(failure: unknown): string {
   const code = failure && typeof failure === 'object' && 'code' in failure && typeof failure.code === 'string' ? failure.code : '';
   const messages: Record<string, string> = {
@@ -65,6 +69,11 @@ export function paperFailure(failure: unknown): string {
     report_conflict: 'The venue report contradicts recorded purchase or settlement facts. Confirmed accounting is kept and purchases remain blocked.',
     storage: 'Recording could not be confirmed. Purchases are fenced. Inspect retained history and retry Quit after fixing storage.',
     unconfirmed: 'This action is not confirmed. Inspect paper status before retrying.', resource_limit: 'The controlled input or response exceeds its supported bound. Purchases remain blocked.',
+    kalshi_disconnected: 'Connect Kalshi in Sources before starting a run on observed market data.', brti_disconnected: 'This strategy reads BRTI. Connect BRTI in Sources first.',
+    coinbase_disconnected: 'This strategy reads Coinbase. Connect Coinbase in Sources first.', kraken_disconnected: 'This strategy reads Kraken. Connect Kraken in Sources first.',
+    settlement_reference_unavailable: 'Observed paper cannot supply the market settlement reference. Choose a version that does not read it.',
+    kraken_history_unavailable: 'Kraken supplies only its latest price, not history. Choose a version without a Kraken lookback.',
+    sources_unavailable: 'Observed market data is unavailable in this workspace.',
     input_conflict: 'Conflicting paper input was refused. Purchases are stopped.', input_gap: 'A required paper input is missing. Purchases are stopped.', quitting: 'The application is stopping.',
   };
   return Object.hasOwn(messages, code) ? messages[code] : 'Paper state is unavailable. Pause purchases and refresh status.';
@@ -72,10 +81,10 @@ export function paperFailure(failure: unknown): string {
 export function paperReason(reason: string): string {
   const messages: Record<string, string> = {
     prepared: 'Prepared for a future boundary; this market has not participated.',
-    confirmed_full_fill_pending_settlement: 'Simulated fills for the whole requested quantity are confirmed. The holding awaits its identified synthetic outcome.',
-    confirmed_partial_fill_pending_settlement: 'Part of the requested quantity is confirmed and locked to its side. Later attempts may only complete the unfilled remainder; the holding awaits its identified synthetic outcome.',
+    confirmed_full_fill_pending_settlement: 'Simulated fills for the whole requested quantity are confirmed. The holding awaits the final market outcome.',
+    confirmed_partial_fill_pending_settlement: 'Part of the requested quantity is confirmed and locked to its side. Later attempts may only complete the unfilled remainder; the holding awaits the final market outcome.',
     insufficient_quantity: 'No contracts filled from the finite observed quantity. A zero fill is confirmed; no fee was charged.',
-    settled: 'The identified synthetic outcome is recorded and the account reconciles after fees.',
+    settled: 'The final market outcome is recorded and the account reconciles after fees.',
     canceled_before_dispatch: 'The proposal was canceled before dispatch. No purchase was confirmed.',
     checking_purchase: 'A purchase may have been sent and its outcome is being checked. Its reserved funds stay held; confirmed contracts are kept.',
     daily_budget: 'The whole purchase would exceed the remaining daily loss allowance.',
@@ -95,7 +104,7 @@ export function paperReason(reason: string): string {
 }
 export function paperWitness(witness: PaperWitness): string {
   const name = `${witness.option_id ? 'Option ' + witness.option_id : 'Checkpoint ' + (witness.checkpoint_id ?? 'check')} · ${witness.path}`;
-  const when = `At ${witness.evaluated_at_ms} ms on the synthetic clock`;
+  const when = `At ${witness.evaluated_at_ms} ms after Go`;
   if (witness.blocked_by_checkpoint) return `${when}, ${name} could not select a side: checkpoint ${witness.blocked_by_checkpoint} was not latched.`;
   if (witness.interval_state !== 'within') return `${when}, ${name} was outside its ${witness.interval_start_seconds}–${witness.interval_end_seconds} second interval (${witness.interval_state}).`;
   if (witness.status === 'unavailable') return `${when}, could not evaluate ${name}: ${witness.left_reference ?? witness.right_reference ?? witness.kind.replaceAll('_', ' ')} was unavailable.`;
@@ -126,7 +135,7 @@ export function paperReceipt(receipt: PaperReceipt) {
   if (receipt.recovery) facts.push(['Purchase check', paperRecovery(receipt.recovery)]);
   if (receipt.side !== null) facts.push(['Side', receipt.side.toUpperCase()]);
   if (receipt.price !== null) facts.push([several ? 'Latest attempt price per contract' : 'Requested price per contract', paperMoney(receipt.price)]);
-  if (receipt.attempt_virtual_ms !== null) facts.push([several ? 'Latest attempt time' : 'Attempt time', `${receipt.attempt_virtual_ms} ms on the synthetic clock`]);
+  if (receipt.attempt_virtual_ms !== null) facts.push([several ? 'Latest attempt time' : 'Attempt time', `${receipt.attempt_virtual_ms} ms after Go`]);
   if (receipt.available_millionths !== null) facts.push([several ? 'Latest attempt observed available quantity' : 'Observed available quantity', paperQuantity(receipt.available_millionths)]);
   if (held && receipt.debit !== null) facts.push(['Confirmed total debit', paperMoney(receipt.debit)]);
   if (held && receipt.cost !== null) facts.push(['Confirmed cost', paperMoney(receipt.cost)]);

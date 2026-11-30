@@ -1,6 +1,6 @@
 # Controlled paper learning example
 
-The Paper workspace uses synthetic inputs and a 20× clock. It runs a saved format-2 strategy through the same Rust evaluator and financial engine used by the paper API. It does not connect Sources, submit orders or qualify live trading. Only one paper run may be active; unresolved holdings/outcomes block the next run.
+The Paper workspace uses synthetic inputs and a 20× clock. It runs a saved format-2 strategy through the same Rust evaluator and financial engine used by the paper API. The workspace uses its built-in synthetic source and paper venue. Live trading is unavailable. Only one paper run may be active; unresolved holdings/outcomes block the next run.
 
 ## Run the example
 
@@ -9,6 +9,10 @@ The Paper workspace uses synthetic inputs and a 20× clock. It runs a saved form
 3. Press Go. It waits for the next full eligible synthetic market, rather than buying the partly elapsed market. The learning strategy remembers the early side, then can buy the opposite NO side at 25¢ in the fixture.
 4. Select the participating market in the journal. Read confirmed quantity/cost/fee/debit and pending settlement. “View details” contains fixed settings, model assumptions and retained rule observations; older evidence is a bounded page, not a full tick trace.
 5. Let the synthetic outcome arrive, or stop/quit and reopen. Reopening always stays stopped. “Resolve remaining synthetic outcome” explicitly advances only settlement from the persisted manifest; it never replays source data or strategy decisions.
+
+A saved version qualifies on a paper run using observed market data and the current finite-depth IOC simulation model. The market needs a confirmed full or partial purchase, resolved purchase and accounting outcomes, and a recorded settlement. A losing settlement qualifies. The built-in synthetic example and earlier full-or-zero simulation runs are ineligible, including after migration. The desktop paper workspace currently runs the synthetic example. The qualification display keeps the qualifying market's tested settings when you change quantity or price or a later market has an error. An edited strategy version starts with its own qualification status.
+
+Go defaults to paper-only. To record permission for a future automatic transition, review the quantity, price range and daily limits, then choose **Go and authorize automatic transition**. This applies to that run's fixed settings. After qualification, the engine can record a future full eligible opening. The workspace continues on paper even when it records an opening.
 
 With 10 contracts and $100 starting balance, the controlled NO purchase costs $2.50, its fee is $0.1313 and debit is $2.6313. Cash after purchase is $97.3687. The fixture's final NO outcome pays $10, producing $7.3687 settled net and $107.3687 cash. Those are synthetic receipt facts, not predicted returns.
 
@@ -34,7 +38,7 @@ The main explanation prioritizes unresolved facts, confirmed full, partial and z
 
 ## Workspace and verification limits
 
-This implementation migrates SQLite to schema 7, preserving session, strategy and earlier paper records; older binaries refuse the migrated workspace. Never point verification at real financial records. The headless check uses a new owned disposable workspace and no Keychain, provider, GUI or network setup:
+The schema 8 migration preserves session, strategy and earlier paper records. Older binaries refuse the migrated workspace. Never point verification at real financial records. The headless check uses a new owned disposable workspace and no Keychain, provider, GUI or network setup:
 
 ```sh
 npm run tauri build -- --bundles app

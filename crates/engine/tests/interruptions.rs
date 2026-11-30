@@ -176,6 +176,7 @@ fn reconnect(driver: &mut Driver, lost: u64, back: u64, market: &str, contract: 
 /// Two consecutive windows that both open after Go, so a run can enter the first one.
 fn two_windows(engine: &Engine) -> Start {
     let mut start = scenario(saved(engine));
+    start.scenario_revision = "observed_market_fixture".into();
     start.markets = ["A", "B"]
         .iter()
         .enumerate()
@@ -189,15 +190,6 @@ fn two_windows(engine: &Engine) -> Start {
         .collect();
     start.settlement_manifest.clear();
     start
-}
-fn driver_for(engine: &Engine, start: Start) -> Driver<'_> {
-    let reply = engine.paper_start(start).unwrap();
-    Driver {
-        engine,
-        context: reply.context.unwrap(),
-        ordinal: 0,
-        summary: reply.summary,
-    }
 }
 fn enter_a(driver: &mut Driver) {
     kalshi(driver, 0, src::Connection::Open);
@@ -230,6 +222,772 @@ fn book_a(driver: &Driver, number: u64, at: u64) -> Book {
         accepted_ms: at,
         valid_until_ms: 2000000,
         ..driver.side_book(No, "25", number, at, 10_000_000)
+    }
+}
+
+fn buy_a(driver: &mut Driver, available: u64) {
+    send(
+        driver,
+        61000,
+        update(
+            "KXBTC15M-PAPER-A",
+            "paper-a",
+            1,
+            "80",
+            "25",
+            Some(1),
+            2000000,
+        ),
+    );
+    let mut book = book_a(driver, 1, 61000);
+    book.available_millionths = available;
+    driver.input(61000, Payload::Book(book));
+}
+
+fn a_settlement(winner: rules::Side, available_ms: u64) -> SettlementManifestEntry {
+    SettlementManifestEntry {
+        source_market_id: "KXBTC15M-PAPER-A".into(),
+        source_contract_id: "paper-a".into(),
+        close_ms: 901000,
+        outcome_id: "a-final".into(),
+        winning_side: winner,
+        available_ms,
+    }
+}
+
+#[test]
+fn earlier_qualification_cannot_override_an_unsettled_holding() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+    let mut start = two_windows(&engine);
+    let mut prior = scenario(start.strategy_version_id);
+    prior.scenario_revision = start.scenario_revision.clone();
+    let prior_settlement = prior.settlement_manifest[0].clone();
+    let mut driver = Driver::from_start(&engine, prior);
+    driver.prepare();
+    driver.input(61000, Payload::Book(driver.book(4_000_000)));
+    driver.input(901000, Payload::Settlement(prior_settlement));
+    let proof = engine
+        .paper_qualification(start.strategy_version_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(proof.run_id, driver.summary.run_id);
+
+    start.start_uuid.replace_range(35.., "2");
+    start.go_utc_ms += 900000;
+    start.auto_transition = true;
+    start.settings.limits = Some(DailyLimits {
+        maximum_loss: 100 * DOLLAR,
+        profit_target: None,
+        resume_next_day: false,
+    });
+    let late = a_settlement(Yes, 901001);
+    start.settlement_manifest.push(late.clone());
+    let mut driver = Driver::from_start(&engine, start);
+    let run = driver.context.run_id;
+    engine.paper_control(run, Control::Pause).unwrap();
+    enter_a(&mut driver);
+    assert!(driver.summary.transition_market.is_none());
+    driver.context = engine
+        .paper_control(run, Control::Resume)
+        .unwrap()
+        .context
+        .unwrap();
+    buy_a(&mut driver, 4_000_000);
+    assert!(driver.summary.pending_holdings);
+    driver.source(
+        901000,
+        src::SourceEvent::Boundary {
+            market_id: "KXBTC15M-PAPER-B".into(),
+        },
+    );
+    assert_eq!(driver.summary.control_state, "active");
+    assert!(driver.summary.transition_market.is_none());
+    driver.input(901001, Payload::Settlement(late));
+    assert!(!driver.summary.pending_holdings);
+    assert!(driver.summary.transition_market.is_none());
+}
+
+#[test]
+fn conflicting_settlement_revokes_paper_qualification() {
+    assert_settlement_conflict(
+        Some(DailyLimits {
+            maximum_loss: 100 * DOLLAR,
+            profit_target: None,
+            resume_next_day: false,
+        }),
+        false,
+    );
+}
+
+#[test]
+fn conflicting_settlement_revokes_qualification_without_daily_limits() {
+    assert_settlement_conflict(None, false);
+}
+
+#[test]
+fn later_settlement_conflict_preserves_earlier_paper_qualification() {
+    assert_settlement_conflict(
+        Some(DailyLimits {
+            maximum_loss: 100 * DOLLAR,
+            profit_target: None,
+            resume_next_day: false,
+        }),
+        true,
+    );
+}
+
+fn assert_settlement_conflict(limits: Option<DailyLimits>, dispute_later: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("paper.sqlite");
+    let engine = Engine::open(&path).unwrap();
+    let mut start = two_windows(&engine);
+    let version = start.strategy_version_id;
+    start.settings.limits = limits;
+    let settlement = a_settlement(Yes, 901000);
+    let disputed = if dispute_later {
+        SettlementManifestEntry {
+            source_market_id: "KXBTC15M-PAPER-B".into(),
+            source_contract_id: "paper-b".into(),
+            close_ms: 1801000,
+            outcome_id: "b-final".into(),
+            available_ms: 1801000,
+            ..settlement.clone()
+        }
+    } else {
+        settlement.clone()
+    };
+    start.settlement_manifest.push(settlement.clone());
+    if dispute_later {
+        start.settlement_manifest.push(disputed.clone());
+    }
+    let mut driver = Driver::from_start(&engine, start);
+    enter_a(&mut driver);
+    buy_a(&mut driver, 4_000_000);
+    driver.input(901000, Payload::Settlement(settlement));
+    let proof = engine.paper_qualification(version).unwrap().unwrap();
+    assert_eq!(proof.market_id, "KXBTC15M-PAPER-A");
+
+    let conflict = SettlementManifestEntry {
+        winning_side: No,
+        ..disputed
+    };
+    let input = next(
+        &driver,
+        conflict.available_ms,
+        Payload::Settlement(conflict),
+    );
+    let (code, state) = if limits.is_some() {
+        ("report_conflict", "unresolved")
+    } else {
+        ("input_conflict", "stopped")
+    };
+    assert_eq!(engine.paper_input(input).unwrap_err().code, code);
+    let summary = engine.paper_summary(driver.context.run_id).unwrap();
+    assert_eq!(summary.control_state, state);
+    assert_eq!(summary.error_code.as_deref(), Some(code));
+    let expected = dispute_later.then_some(proof);
+    assert_eq!(engine.paper_qualification(version).unwrap(), expected);
+
+    drop(engine);
+    let engine = Engine::open(&path).unwrap();
+    assert_eq!(engine.paper_qualification(version).unwrap(), expected);
+}
+
+struct ConflictingFill(Box<dyn Venue>);
+
+impl Venue for ConflictingFill {
+    fn submit(&mut self, order: &Order) -> Option<Fill> {
+        if order.source_market_id == "KXBTC15M-PAPER-B" {
+            Some(Fill::Zero {
+                available_millionths: order.available_millionths,
+            })
+        } else {
+            self.0.submit(order)
+        }
+    }
+
+    fn lookup(&mut self, id: &str) -> Option<(Order, Fill)> {
+        if let Some(first) = id.strip_suffix("-2") {
+            // For the seeded retry, the venue contradicts its request with the first order.
+            return self.0.lookup(&format!("{first}-1"));
+        }
+        self.0.lookup(id)
+    }
+}
+
+#[test]
+fn later_fill_conflict_preserves_earlier_paper_qualification() {
+    assert_fill_conflict(true);
+}
+
+#[test]
+fn conflicting_fill_revokes_qualification_for_its_own_market() {
+    assert_fill_conflict(false);
+}
+
+fn assert_fill_conflict(dispute_later: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("paper.sqlite");
+    let engine = Engine::open_with_venue(&path, |venue| Box::new(ConflictingFill(venue))).unwrap();
+    let mut start = two_windows(&engine);
+    let version = start.strategy_version_id;
+    let settlement = a_settlement(Yes, 901000);
+    start.settlement_manifest.push(settlement.clone());
+    let mut driver = Driver::from_start(&engine, start);
+    let run = driver.context.run_id;
+    enter_a(&mut driver);
+    buy_a(&mut driver, 4_000_000);
+    driver.input(901000, Payload::Settlement(settlement));
+    let proof = engine.paper_qualification(version).unwrap().unwrap();
+    assert_eq!(proof.market_id, "KXBTC15M-PAPER-A");
+
+    if dispute_later {
+        let market = "KXBTC15M-PAPER-B";
+        send(
+            &mut driver,
+            901000,
+            update(market, "paper-b", 3, "35", "70", Some(1), 2000000),
+        );
+        driver.source(
+            901000,
+            src::SourceEvent::Boundary {
+                market_id: market.into(),
+            },
+        );
+        send(
+            &mut driver,
+            961000,
+            update(market, "paper-b", 3, "80", "25", Some(2), 2000000),
+        );
+        let error = engine
+            .paper_input(next(
+                &driver,
+                961000,
+                Payload::Book(Book {
+                    source_market_id: market.into(),
+                    source_contract_id: "paper-b".into(),
+                    binding_id: 4,
+                    valid_until_ms: 2000000,
+                    ..driver.side_book(No, "25", 2, 961000, 10_000_000)
+                }),
+            ))
+            .unwrap_err();
+        assert_eq!(error.code, "report_conflict");
+    } else {
+        // Normal settlement waits for a retry. Seed one against the settled market to exercise
+        // qualification's fail-closed behavior when the retained facts contradict each other.
+        rusqlite::Connection::open(&path).unwrap().execute_batch(
+            "INSERT INTO paper_attempts(run_id,paper_market_id,proposal_ordinal,side,quantity,price,
+               available_millionths,evidence_identity,intent_virtual_ms,reserved,dispatched_virtual_ms,state)
+             SELECT run_id,paper_market_id,2,side,quantity-filled_quantity,price,
+               available_millionths,evidence_identity,62000,150000000,62000,'dispatched'
+             FROM paper_attempts;
+             UPDATE paper_runs SET reserved=150000000;"
+        ).unwrap();
+        engine.stop_and_save().unwrap();
+    }
+    let summary = engine.paper_summary(run).unwrap();
+    assert_eq!(summary.control_state, "unresolved");
+    assert_eq!(summary.error_code.as_deref(), Some("report_conflict"));
+    let expected = dispute_later.then_some(proof);
+    assert_eq!(engine.paper_qualification(version).unwrap(), expected);
+    drop(engine);
+    let engine = Engine::open_with_venue(&path, |venue| Box::new(ConflictingFill(venue))).unwrap();
+    assert_eq!(engine.paper_qualification(version).unwrap(), expected);
+    if dispute_later {
+        // Without the disputed attempt's identity the same report conflict blocks the run.
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "DELETE FROM paper_attempts WHERE state='dispatched';
+                 UPDATE paper_runs SET reserved=0;",
+            )
+            .unwrap();
+        assert!(engine.paper_qualification(version).unwrap().is_none());
+    }
+}
+
+#[test]
+fn settled_qualification_survives_an_error_in_a_later_market() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("paper.sqlite");
+    let engine = Engine::open(&path).unwrap();
+    let mut start = two_windows(&engine);
+    let version = start.strategy_version_id;
+    let settlement = a_settlement(Yes, 901000);
+    start.settlement_manifest.push(settlement.clone());
+    let mut driver = Driver::from_start(&engine, start);
+    enter_a(&mut driver);
+    buy_a(&mut driver, 4_000_000);
+    driver.input(901000, Payload::Settlement(settlement));
+    let proof = engine.paper_qualification(version).unwrap().unwrap();
+    assert_eq!(proof.market_id, "KXBTC15M-PAPER-A");
+    driver.source(
+        901000,
+        src::SourceEvent::Boundary {
+            market_id: "KXBTC15M-PAPER-B".into(),
+        },
+    );
+    let invalid_book = Book {
+        binding_id: 999,
+        ..book_a(&driver, 1, 901001)
+    };
+    let input = next(&driver, 901001, Payload::Book(invalid_book));
+    assert_eq!(
+        engine.paper_input(input).unwrap_err().code,
+        "unavailable_evidence"
+    );
+    let stopped = engine.paper_summary(driver.context.run_id).unwrap();
+    assert_eq!(stopped.control_state, "stopped");
+    assert_eq!(stopped.error_code.as_deref(), Some("unavailable_evidence"));
+    assert_eq!(
+        engine.paper_qualification(version).unwrap(),
+        Some(proof.clone())
+    );
+    drop(engine);
+    let engine = Engine::open(&path).unwrap();
+    assert_eq!(engine.paper_qualification(version).unwrap(), Some(proof));
+}
+
+#[test]
+fn daily_stop_resumes_only_at_a_full_opening_next_utc_day() {
+    const MIDNIGHT: i64 = 20_779 * 86_400_000;
+    for exact in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+        let mut start = two_windows(&engine);
+        let version = start.strategy_version_id;
+        // In the exact case B opens at midnight. Otherwise B opens a second earlier.
+        start.go_utc_ms = MIDNIGHT - 902_000;
+        if exact {
+            start.markets[1].open_ms += 1000;
+            start.markets[1].close_ms += 1000;
+        }
+        start.auto_transition = true;
+        start.settings.limits = Some(DailyLimits {
+            maximum_loss: 100 * DOLLAR,
+            profit_target: Some(DOLLAR),
+            resume_next_day: true,
+        });
+        let settlement = a_settlement(No, 901000);
+        start.settlement_manifest.push(settlement.clone());
+        let mut driver = Driver::from_start(&engine, start);
+        enter_a(&mut driver);
+        buy_a(&mut driver, 4_000_000);
+        driver.input(901000, Payload::Settlement(settlement));
+        assert!(engine.paper_qualification(version).unwrap().is_some());
+        assert!(
+            driver
+                .summary
+                .daily_risk
+                .as_ref()
+                .unwrap()
+                .stop_reason
+                .is_some()
+        );
+        let boundary = || src::SourceEvent::Boundary {
+            market_id: "KXBTC15M-PAPER-B".into(),
+        };
+        if !exact {
+            // A source timestamp at the opening cannot disguise a later input as that opening.
+            let mistimed = next(
+                &driver,
+                902000,
+                envelope(901000, frontier(&driver), boundary()),
+            );
+            assert_eq!(engine.paper_input(mistimed).unwrap_err().code, "range");
+        }
+        driver.source(902000, boundary());
+        assert_eq!(
+            driver.summary.transition_market.as_deref(),
+            exact.then_some("KXBTC15M-PAPER-B")
+        );
+        assert_eq!(
+            participated(&engine, driver.context.run_id).contains(&"KXBTC15M-PAPER-B".into()),
+            exact
+        );
+    }
+}
+
+fn authorize_after_a_purchase(engine: &Engine) -> Start {
+    let mut start = two_windows(engine);
+    let settlement = a_settlement(Yes, 901000);
+    start.settlement_manifest.push(settlement.clone());
+    let mut prior = Driver::from_start(engine, start.clone());
+    enter_a(&mut prior);
+    buy_a(&mut prior, 4_000_000);
+    engine
+        .paper_control(prior.context.run_id, Control::StopAfterMarket)
+        .unwrap();
+    prior.input(901000, Payload::Settlement(settlement));
+    prior.input(901000, Payload::Advance);
+    assert_eq!(prior.summary.control_state, "stopped");
+    assert_eq!(
+        engine
+            .paper_qualification(start.strategy_version_id)
+            .unwrap()
+            .unwrap()
+            .run_id,
+        prior.summary.run_id
+    );
+    start.start_uuid.replace_range(35.., "2");
+    start.go_utc_ms += 900000;
+    start.settlement_manifest.clear();
+    start.auto_transition = true;
+    start.settings.limits = Some(DailyLimits {
+        maximum_loss: 100 * DOLLAR,
+        profit_target: None,
+        resume_next_day: false,
+    });
+    start
+}
+
+#[test]
+fn qualified_version_cannot_transition_on_the_builtin_example() {
+    for builtin in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+        let mut start = authorize_after_a_purchase(&engine);
+        if builtin {
+            let example = scenario(start.strategy_version_id);
+            start.scenario_revision = example.scenario_revision;
+            start.markets = example.markets;
+            start.settlement_manifest = example.settlement_manifest;
+        }
+        let mut driver = Driver::from_start(&engine, start);
+        if builtin {
+            driver.enter();
+        } else {
+            enter_a(&mut driver);
+        }
+        assert_eq!(driver.summary.control_state, "active");
+        assert_eq!(
+            driver.summary.transition_market.as_deref(),
+            (!builtin).then_some("KXBTC15M-PAPER-A")
+        );
+    }
+}
+
+#[test]
+fn fresh_go_cannot_record_an_opening_before_the_qualifying_settlement() {
+    for offset in [-1, 0, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+        let mut start = authorize_after_a_purchase(&engine);
+        // At offset zero, the new opening and the already committed settlement share a UTC time.
+        start.go_utc_ms += offset;
+        let mut driver = Driver::from_start(&engine, start);
+        enter_a(&mut driver);
+        assert_eq!(driver.summary.control_state, "active");
+        assert_eq!(
+            driver.summary.transition_market.as_deref(),
+            (offset >= 0).then_some("KXBTC15M-PAPER-A")
+        );
+        if offset < 0 {
+            driver.source(
+                901000,
+                src::SourceEvent::Boundary {
+                    market_id: "KXBTC15M-PAPER-B".into(),
+                },
+            );
+            assert_eq!(
+                driver.summary.transition_market.as_deref(),
+                Some("KXBTC15M-PAPER-B")
+            );
+        }
+    }
+}
+
+#[test]
+fn transition_after_a_live_daily_stop_requires_next_day_resumption() {
+    assert_live_stop_resumption(&[]);
+}
+
+#[test]
+fn transition_after_reaching_authorized_live_limits_requires_next_day_resumption() {
+    assert_live_stop_resumption(&[Yes]);
+    assert_live_stop_resumption(&[Yes, No]);
+    assert_live_stop_resumption(&[No, Yes]);
+}
+
+fn assert_live_stop_resumption(winners: &[rules::Side]) {
+    const DAY_MS: i64 = 86_400_000;
+    const MIDNIGHT: i64 = 20_779 * DAY_MS;
+    for resume_next_day in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paper.sqlite");
+        let engine = Engine::open(&path).unwrap();
+        let mut start = authorize_after_a_purchase(&engine);
+        start.go_utc_ms = MIDNIGHT - 902000;
+        start.markets[1].open_ms += 1000;
+        start.markets[1].close_ms += 1000;
+        let limits = start.settings.limits.as_mut().unwrap();
+        limits.resume_next_day = resume_next_day;
+        let db = rusqlite::Connection::open(&path).unwrap();
+        if winners.is_empty() {
+            db.execute(
+                "INSERT INTO daily_stops(scope,utc_day,reason) VALUES(0,?1,'daily_loss')",
+                [MIDNIGHT / DAY_MS - 1],
+            )
+            .unwrap();
+        } else if winners[0] == Yes {
+            limits.maximum_loss = 10 * DOLLAR;
+        } else {
+            limits.profit_target = Some(10 * DOLLAR);
+        }
+        let mut settled_net = 0;
+        for (index, &winner) in winners.iter().enumerate() {
+            let mut earlier = two_windows(&engine);
+            earlier
+                .start_uuid
+                .replace_range(35.., if index == 0 { "3" } else { "4" });
+            let go_lead = 902_000 + 900_000 * (winners.len() - index - 1) as i64;
+            earlier.go_utc_ms = start.go_utc_ms - go_lead;
+            let quantity = if winner == Yes { 80 } else { 30 };
+            earlier.settings.quantity = quantity;
+            earlier.settings.limits = Some(DailyLimits {
+                maximum_loss: 100 * DOLLAR,
+                profit_target: None,
+                resume_next_day: false,
+            });
+            // For the recovery cases, both delayed results arrive after Go and before A opens.
+            let settled_at = if winners.len() == 1 {
+                901_000
+            } else {
+                go_lead as u64 + 250 * (index as u64 + 1)
+            };
+            let settlement = a_settlement(winner, settled_at);
+            earlier.settlement_manifest.push(settlement.clone());
+            let mut live = Driver::from_start(&engine, earlier);
+            enter_a(&mut live);
+            buy_a(&mut live, quantity * 1_000_000);
+            let run = live.context.run_id;
+            engine.paper_control(run, Control::StopAfterMarket).unwrap();
+            live.input(settled_at, Payload::Settlement(settlement));
+            if live.summary.control_state != "stopped" {
+                live.input(settled_at, Payload::Advance);
+            }
+            let net: i64 = live
+                .summary
+                .daily_risk
+                .unwrap()
+                .settled_net
+                .parse()
+                .unwrap();
+            let magnitude = if winner == Yes { -net } else { net };
+            assert!(magnitude > 10 * DOLLAR && magnitude < 100 * DOLLAR);
+            settled_net += net;
+            // Seed the workspace live ledger with the controlled settlement.
+            db.execute("UPDATE run_risk SET scope=0 WHERE run_id=?1", [run])
+                .unwrap();
+        }
+        if winners.len() > 1 {
+            assert!(settled_net.abs() < 10 * DOLLAR);
+        }
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM daily_stops WHERE scope=0", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap(),
+            i64::from(winners.is_empty())
+        );
+        let mut driver = Driver::from_start(&engine, start);
+        enter_a(&mut driver);
+        assert_eq!(driver.summary.control_state, "active");
+        assert_eq!(
+            driver.summary.transition_market, None,
+            "same-day opening after {winners:?}, resumption: {resume_next_day}"
+        );
+        driver.source(
+            902000,
+            src::SourceEvent::Boundary {
+                market_id: "KXBTC15M-PAPER-B".into(),
+            },
+        );
+        assert_eq!(driver.summary.control_state, "active");
+        assert_eq!(
+            driver.summary.transition_market.as_deref(),
+            resume_next_day.then_some("KXBTC15M-PAPER-B"),
+            "next-day opening after {winners:?}, resumption: {resume_next_day}"
+        );
+    }
+}
+
+#[test]
+fn automatic_transition_records_only_an_authorized_full_opening_after_qualification() {
+    for (case, expected) in [
+        ("authorized", true),
+        ("paper_only", false),
+        ("no_fill", false),
+        ("settlement_late", false),
+        ("source_gap", false),
+        ("manual_stop", false),
+        ("paused", false),
+        ("daily_stop", false),
+        ("reopen", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paper.sqlite");
+        let engine = Engine::open(&path).unwrap();
+        let mut start = two_windows(&engine);
+        let version = start.strategy_version_id;
+        start.auto_transition = case != "paper_only";
+        start.settings.limits = Some(DailyLimits {
+            maximum_loss: if case == "daily_stop" {
+                11 * DOLLAR
+            } else {
+                100 * DOLLAR
+            },
+            profit_target: (case == "daily_stop").then_some(DOLLAR),
+            resume_next_day: true,
+        });
+        let settlement_at = if case == "settlement_late" {
+            901001
+        } else {
+            901000
+        };
+        let settlement = a_settlement(if case == "daily_stop" { No } else { Yes }, settlement_at);
+        start.settlement_manifest.push(settlement.clone());
+        let mut driver = Driver::from_start(&engine, start.clone());
+        enter_a(&mut driver);
+        assert!(driver.summary.transition_market.is_none(), "{case}");
+        buy_a(&mut driver, if case == "no_fill" { 0 } else { 4_000_000 });
+        assert!(
+            engine.paper_qualification(version).unwrap().is_none(),
+            "{case}"
+        );
+        if case == "manual_stop" {
+            engine
+                .paper_control(driver.context.run_id, Control::StopAfterMarket)
+                .unwrap();
+        }
+        if case == "paused" {
+            engine
+                .paper_control(driver.context.run_id, Control::Pause)
+                .unwrap();
+        }
+        if case == "reopen" {
+            let run = driver.context.run_id;
+            let old_opening = next(
+                &driver,
+                901000,
+                envelope(
+                    901000,
+                    frontier(&driver),
+                    src::SourceEvent::Boundary {
+                        market_id: "KXBTC15M-PAPER-B".into(),
+                    },
+                ),
+            );
+            drop(engine);
+            let engine = Engine::open(&path).unwrap();
+            assert!(
+                engine
+                    .paper_check_settlement(run)
+                    .unwrap()
+                    .summary
+                    .transition_market
+                    .is_none()
+            );
+            assert!(engine.paper_qualification(version).unwrap().is_some());
+            assert!(engine.paper_start(start.clone()).unwrap().context.is_none());
+            assert_eq!(
+                engine.paper_input(old_opening).unwrap_err().code,
+                "stopped_context"
+            );
+            start.start_uuid.replace_range(35.., "2");
+            let mut fresh = Driver::from_start(&engine, start);
+            enter_a(&mut fresh);
+            assert!(fresh.summary.transition_market.is_none());
+            fresh.source(
+                901000,
+                src::SourceEvent::Boundary {
+                    market_id: "KXBTC15M-PAPER-B".into(),
+                },
+            );
+            assert_eq!(
+                fresh.summary.transition_market.as_deref(),
+                Some("KXBTC15M-PAPER-B")
+            );
+            assert!(
+                engine
+                    .paper_summary(run)
+                    .unwrap()
+                    .transition_market
+                    .is_none()
+            );
+            continue;
+        }
+        if case == "source_gap" {
+            kalshi(&mut driver, 900999, src::Connection::Disconnected);
+        }
+        if settlement_at == 901000 {
+            driver.input(settlement_at, Payload::Settlement(settlement.clone()));
+        }
+        assert!(driver.summary.transition_market.is_none(), "{case}");
+        driver.source(
+            901000,
+            src::SourceEvent::Boundary {
+                market_id: "KXBTC15M-PAPER-B".into(),
+            },
+        );
+        if case == "settlement_late" {
+            driver.input(settlement_at, Payload::Settlement(settlement));
+        }
+        if case == "source_gap" {
+            kalshi(&mut driver, 901002, src::Connection::Open);
+            send(
+                &mut driver,
+                901002,
+                update("KXBTC15M-PAPER-B", "paper-b", 3, "50", "70", None, 2000000),
+            );
+            verify(&mut driver, 901002, "KXBTC15M-PAPER-B");
+            driver.source(
+                901003,
+                src::SourceEvent::Boundary {
+                    market_id: "KXBTC15M-PAPER-B".into(),
+                },
+            );
+        }
+        assert_eq!(
+            driver.summary.transition_market.as_deref(),
+            expected.then_some("KXBTC15M-PAPER-B"),
+            "{case}"
+        );
+        let proof = engine.paper_qualification(version).unwrap();
+        assert_eq!(proof.is_some(), case != "no_fill", "{case}");
+        if let Some(proof) = proof {
+            assert_eq!(proof.filled_quantity, "4");
+            assert_eq!(
+                proof.settled_net,
+                if case == "daily_stop" {
+                    "294750000"
+                } else {
+                    "-105250000"
+                }
+            );
+        }
+        assert_eq!(driver.summary.daily_risk.unwrap().mode, "paper");
+        if case == "authorized" {
+            let run = driver.context.run_id;
+            drop(engine);
+            let engine = Engine::open(&path).unwrap();
+            let history = engine.paper_summary(run).unwrap();
+            assert!(history.auto_transition);
+            assert_eq!(
+                history.transition_market.as_deref(),
+                Some("KXBTC15M-PAPER-B")
+            );
+            assert_eq!(history.control_state, "stopped");
+            let mut changed = start.clone();
+            changed.auto_transition = false;
+            assert_eq!(
+                engine.paper_start(changed).unwrap_err().code,
+                "input_conflict"
+            );
+            assert!(engine.paper_start(start).unwrap().context.is_none());
+        }
     }
 }
 
@@ -388,7 +1146,7 @@ fn checkpoints_reset_when_the_next_market_is_entered_at_its_opening() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("paper.sqlite");
         let engine = Engine::open(&path).unwrap();
-        let mut driver = driver_for(&engine, two_windows(&engine));
+        let mut driver = Driver::from_start(&engine, two_windows(&engine));
         let run = driver.context.run_id;
         // A latches YES at its opening; B is prepared with YES 50, which never qualifies.
         enter_a(&mut driver);
@@ -509,7 +1267,7 @@ fn reconnect_across_a_market_boundary_never_enters_the_late_window() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("paper.sqlite");
     let engine = Engine::open(&path).unwrap();
-    let mut driver = driver_for(&engine, two_windows(&engine));
+    let mut driver = Driver::from_start(&engine, two_windows(&engine));
     let run = driver.context.run_id;
     enter_a(&mut driver);
     kalshi(&mut driver, 850000, src::Connection::Disconnected);
@@ -589,7 +1347,7 @@ fn user_pause_stop_and_quit_win_over_source_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("paper.sqlite");
     let engine = Engine::open(&path).unwrap();
-    let mut driver = driver_for(&engine, two_windows(&engine));
+    let mut driver = Driver::from_start(&engine, two_windows(&engine));
     let run = driver.context.run_id;
     enter_a(&mut driver);
     engine.paper_control(run, Control::StopAfterMarket).unwrap();
@@ -958,7 +1716,7 @@ fn delayed_settlement_releases_pending_risk_but_keeps_the_market_close_day() {
         available_ms: 902000,
     };
     start.settlement_manifest.push(final_result.clone());
-    let mut driver = driver_for(&engine, start);
+    let mut driver = Driver::from_start(&engine, start);
     enter_a(&mut driver);
     send(
         &mut driver,

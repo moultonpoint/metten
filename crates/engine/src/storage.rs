@@ -74,7 +74,7 @@ impl Recorder {
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
-        if version > 7 {
+        if version > 8 {
             return Err(
                 "This workspace was created by a newer Metten. Open it with that version.".into(),
             );
@@ -147,6 +147,22 @@ impl Recorder {
             connection.execute_batch(risk::SCHEMA).map_err(|_| {
                 "Daily risk migration failed; original records are preserved.".to_string()
             })?;
+        }
+        if version < 8 {
+            connection.execute_batch(
+                "ALTER TABLE paper_runs ADD COLUMN auto_transition INTEGER NOT NULL DEFAULT 0
+                   CHECK(auto_transition IN (0,1));
+                 ALTER TABLE paper_runs ADD COLUMN transition_market_id INTEGER REFERENCES paper_markets(paper_market_id)
+                   CHECK(transition_market_id IS NULL OR auto_transition=1);
+                 CREATE TRIGGER paper_transition_fixed BEFORE UPDATE OF auto_transition,transition_market_id ON paper_runs
+                 WHEN NEW.auto_transition IS NOT OLD.auto_transition
+                   OR (OLD.transition_market_id IS NOT NULL AND NEW.transition_market_id IS NOT OLD.transition_market_id)
+                   OR (NEW.transition_market_id IS NOT NULL AND NOT EXISTS(
+                     SELECT 1 FROM paper_markets m WHERE m.paper_market_id=NEW.transition_market_id AND m.run_id=NEW.run_id))
+                 BEGIN SELECT RAISE(ABORT,'Paper transition records are immutable and scoped to their run'); END;
+                 CREATE INDEX IF NOT EXISTS paper_runs_by_strategy ON paper_runs(strategy_version_id);
+                 PRAGMA user_version=8;"
+            ).map_err(|_| "Paper qualification migration failed; original records are preserved.".to_string())?;
         }
         connection
             .execute_batch("COMMIT")
@@ -681,12 +697,19 @@ impl Recorder {
         Ok(())
     }
 
+    pub(crate) fn paper_qualification(
+        &self,
+        version: i64,
+    ) -> Result<Option<crate::paper::Qualification>, crate::paper::Failure> {
+        paper_qualification(&self.connection, version, None)
+    }
+
     pub(crate) fn paper_summary(
         &self,
         run_id: i64,
     ) -> Result<crate::paper::RunSummary, crate::paper::Failure> {
-        self.connection.query_row("SELECT run_id,strategy_version_id,revision,control_state,cash,reserved,virtual_frontier_ms,last_evaluated_through_ms,completed_ordinal,pending_ordinal,error_code,quantity,minimum_price,maximum_price,starting_balance,fee_model,simulation_model,scenario_revision,go_utc_ms,(SELECT coalesce(sum(evidence_revision),0) FROM paper_markets m WHERE m.run_id=paper_runs.run_id)+(SELECT count(*) FROM paper_attempts a WHERE a.run_id=paper_runs.run_id)+(SELECT count(*) FROM paper_settlements s WHERE s.run_id=paper_runs.run_id),start_uuid,EXISTS(SELECT 1 FROM paper_attempts a LEFT JOIN paper_settlements s USING(run_id,paper_market_id) WHERE a.run_id=paper_runs.run_id AND a.state IN ('full','partial') AND s.settlement_id IS NULL) FROM paper_runs WHERE run_id=?1",[run_id],|r|Ok(crate::paper::RunSummary {
-            run_id:r.get::<_,i64>(0)?.to_string(),strategy_version_id:r.get::<_,i64>(1)?.to_string(),revision:r.get::<_,i64>(2)?.to_string(),control_state:r.get(3)?,cash:r.get::<_,i64>(4)?.to_string(),reserved:r.get::<_,i64>(5)?.to_string(),virtual_frontier_ms:r.get::<_,i64>(6)?.to_string(),last_evaluated_through_ms:r.get::<_,i64>(7)?.to_string(),completed_ordinal:r.get::<_,i64>(8)?.to_string(),pending_ordinal:r.get::<_,Option<i64>>(9)?.map(|n|n.to_string()),error_code:r.get(10)?,quantity:r.get::<_,i64>(11)?.to_string(),minimum_price:crate::paper::contract_cents(r.get::<_,i64>(12)?),maximum_price:crate::paper::contract_cents(r.get::<_,i64>(13)?),starting_balance:r.get::<_,i64>(14)?.to_string(),fee_model:r.get(15)?,simulation_model:r.get(16)?,scenario_revision:r.get(17)?,go_utc_ms:r.get::<_,i64>(18)?.to_string(),history_revision:r.get::<_,i64>(19)?.to_string(),start_uuid:r.get(20)?,pending_holdings:r.get(21)?,recovery:None,daily_risk:None,current_risk_block:None
+        self.connection.query_row("SELECT run_id,strategy_version_id,revision,control_state,cash,reserved,virtual_frontier_ms,last_evaluated_through_ms,completed_ordinal,pending_ordinal,error_code,quantity,minimum_price,maximum_price,starting_balance,fee_model,simulation_model,scenario_revision,go_utc_ms,(SELECT coalesce(sum(evidence_revision),0) FROM paper_markets m WHERE m.run_id=paper_runs.run_id)+(SELECT count(*) FROM paper_attempts a WHERE a.run_id=paper_runs.run_id)+(SELECT count(*) FROM paper_settlements s WHERE s.run_id=paper_runs.run_id),start_uuid,EXISTS(SELECT 1 FROM paper_attempts a LEFT JOIN paper_settlements s USING(run_id,paper_market_id) WHERE a.run_id=paper_runs.run_id AND a.state IN ('full','partial') AND s.settlement_id IS NULL),auto_transition,(SELECT source_market_id FROM paper_markets WHERE paper_market_id=transition_market_id) FROM paper_runs WHERE run_id=?1",[run_id],|r|Ok(crate::paper::RunSummary {
+            run_id:r.get::<_,i64>(0)?.to_string(),strategy_version_id:r.get::<_,i64>(1)?.to_string(),revision:r.get::<_,i64>(2)?.to_string(),control_state:r.get(3)?,cash:r.get::<_,i64>(4)?.to_string(),reserved:r.get::<_,i64>(5)?.to_string(),virtual_frontier_ms:r.get::<_,i64>(6)?.to_string(),last_evaluated_through_ms:r.get::<_,i64>(7)?.to_string(),completed_ordinal:r.get::<_,i64>(8)?.to_string(),pending_ordinal:r.get::<_,Option<i64>>(9)?.map(|n|n.to_string()),error_code:r.get(10)?,quantity:r.get::<_,i64>(11)?.to_string(),minimum_price:crate::paper::contract_cents(r.get::<_,i64>(12)?),maximum_price:crate::paper::contract_cents(r.get::<_,i64>(13)?),starting_balance:r.get::<_,i64>(14)?.to_string(),fee_model:r.get(15)?,simulation_model:r.get(16)?,scenario_revision:r.get(17)?,go_utc_ms:r.get::<_,i64>(18)?.to_string(),history_revision:r.get::<_,i64>(19)?.to_string(),start_uuid:r.get(20)?,pending_holdings:r.get(21)?,recovery:None,daily_risk:None,current_risk_block:None,auto_transition:r.get(22)?,transition_market:r.get(23)?
         })).map_err(paper_storage).and_then(|mut summary| {
             summary.recovery = self.paper_recovery(run_id, None)?;
             let utc = summary.go_utc_ms.parse::<i64>().ok().zip(summary.virtual_frontier_ms.parse::<i64>().ok())
@@ -726,9 +749,19 @@ impl Recorder {
         start.validate()?;
         let manifest =
             serde_json::to_string(&start.settlement_manifest).map_err(|_| Failure::new("range"))?;
-        let existing=self.connection.query_row("SELECT run_id,strategy_version_id,quantity,minimum_price,maximum_price,starting_balance,scenario_revision,settlement_manifest FROM paper_runs WHERE start_uuid=?1",[&start.start_uuid],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?)));
+        let existing=self.connection.query_row("SELECT run_id,strategy_version_id,quantity,minimum_price,maximum_price,starting_balance,scenario_revision,settlement_manifest,auto_transition FROM paper_runs WHERE start_uuid=?1",[&start.start_uuid],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?,r.get::<_,bool>(8)?)));
         match existing {
-            Ok((id, version, quantity, min, max, balance, scenario, saved_manifest)) => {
+            Ok((
+                id,
+                version,
+                quantity,
+                min,
+                max,
+                balance,
+                scenario,
+                saved_manifest,
+                auto_transition,
+            )) => {
                 if version != start.strategy_version_id
                     || quantity != start.settings.quantity as i64
                     || i128::from(min) != start.settings.minimum_price.millionths()
@@ -736,6 +769,7 @@ impl Recorder {
                     || balance != start.settings.starting_balance
                     || scenario != start.scenario_revision
                     || saved_manifest != manifest
+                    || auto_transition != start.auto_transition
                     || !risk::matches_settings(&self.connection, id, live, start.settings.limits)?
                 {
                     return Err(Failure::new("input_conflict"));
@@ -794,7 +828,7 @@ impl Recorder {
         if blocked {
             return Err(Failure::new("run_active"));
         }
-        tx.execute("INSERT INTO paper_runs(run_id,start_uuid,strategy_version_id,format_revision,meaning_id,quantity,minimum_price,maximum_price,starting_balance,fee_model,simulation_model,scenario_revision,settlement_manifest,go_utc_ms,control_state,cash) VALUES(?12,?1,?2,2,'metten_rules_2',?3,?4,?5,?6,?7,?8,?9,?10,?11,'collecting',?6)",params![start.start_uuid,start.strategy_version_id,start.settings.quantity as i64,start.settings.minimum_price.millionths() as i64,start.settings.maximum_price.millionths() as i64,start.settings.starting_balance,FEE_MODEL,SIMULATION_MODEL,start.scenario_revision,manifest,start.go_utc_ms,prepared_id]).map_err(paper_storage)?;
+        tx.execute("INSERT INTO paper_runs(run_id,start_uuid,strategy_version_id,format_revision,meaning_id,quantity,minimum_price,maximum_price,starting_balance,fee_model,simulation_model,scenario_revision,settlement_manifest,go_utc_ms,control_state,cash,auto_transition) VALUES(?12,?1,?2,2,'metten_rules_2',?3,?4,?5,?6,?7,?8,?9,?10,?11,'collecting',?6,?13)",params![start.start_uuid,start.strategy_version_id,start.settings.quantity as i64,start.settings.minimum_price.millionths() as i64,start.settings.maximum_price.millionths() as i64,start.settings.starting_balance,FEE_MODEL,SIMULATION_MODEL,start.scenario_revision,manifest,start.go_utc_ms,prepared_id,start.auto_transition]).map_err(paper_storage)?;
         let id = tx.last_insert_rowid();
         risk::save_settings(&tx, id, live, start.settings.limits, start.go_utc_ms)?;
         for market in &start.markets {
@@ -862,20 +896,25 @@ impl Recorder {
 
     pub(crate) fn paper_complete_input(
         &mut self,
-        run: i64,
-        ordinal: i64,
+        input: &crate::paper::Input,
         receipt: &str,
-        frontier: i64,
         evaluated: i64,
         state: &str,
-    ) -> Result<crate::paper::RunSummary, crate::paper::Failure> {
+        transition_market: Option<&str>,
+    ) -> Result<(), crate::paper::Failure> {
+        let run = input.context.run_id;
+        let ordinal = input.ordinal;
+        let frontier =
+            i64::try_from(input.virtual_ms).map_err(|_| crate::paper::Failure::new("range"))?;
         let tx = self.connection.transaction().map_err(paper_storage)?;
         let changed=tx.execute("UPDATE paper_runs SET completed_ordinal=pending_ordinal,completed_receipt=pending_receipt,completed_result='complete',completed_revision=revision+1,pending_ordinal=NULL,pending_receipt=NULL,virtual_frontier_ms=?4,last_evaluated_through_ms=?5,control_state=CASE WHEN ?6='stopped' AND EXISTS(SELECT 1 FROM paper_attempts WHERE run_id=?1 AND state IN ('intent','dispatched','unknown')) THEN 'unresolved' ELSE ?6 END,revision=revision+1 WHERE run_id=?1 AND pending_ordinal=?2 AND pending_receipt=?3 AND virtual_frontier_ms<=?4 AND last_evaluated_through_ms<=?5 AND ?5<=?4",params![run,ordinal,receipt,frontier,evaluated,state]).map_err(paper_storage)?;
         if changed != 1 {
             return Err(crate::paper::Failure::new("unconfirmed"));
         }
-        tx.commit().map_err(paper_storage)?;
-        self.paper_summary(run)
+        if let Some(market) = transition_market {
+            record_transition_boundary(&tx, run, market)?;
+        }
+        tx.commit().map_err(paper_storage)
     }
 
     pub(crate) fn paper_control(
@@ -917,6 +956,104 @@ impl Recorder {
         self.connection.execute("UPDATE paper_runs SET control_state=CASE WHEN EXISTS(SELECT 1 FROM paper_attempts a WHERE a.run_id=paper_runs.run_id AND a.state IN ('intent','dispatched','unknown')) THEN 'unresolved' ELSE 'stopped' END,completed_ordinal=coalesce(pending_ordinal,completed_ordinal),completed_receipt=coalesce(pending_receipt,completed_receipt),completed_result=CASE WHEN pending_ordinal IS NULL THEN completed_result ELSE 'interrupted' END,completed_revision=CASE WHEN pending_ordinal IS NULL THEN completed_revision ELSE revision+1 END,pending_ordinal=NULL,pending_receipt=NULL,revision=revision+1 WHERE control_state!='stopped' OR pending_ordinal IS NOT NULL",[]).map_err(paper_storage)?;
         Ok(())
     }
+}
+
+fn paper_qualification(
+    db: &Connection,
+    version: i64,
+    opening_utc_ms: Option<i64>,
+) -> Result<Option<crate::paper::Qualification>, crate::paper::Failure> {
+    use crate::paper::{LEARNING_SCENARIO_REVISION, SIMULATION_MODEL};
+    // Reconciliation can dispute the dispatched attempt before the settlement input runs.
+    // If both records could explain the conflict, exclude both markets.
+    db.query_row(
+        "SELECT r.run_id,m.source_market_id,r.quantity,r.minimum_price,r.maximum_price,s.held_quantity,s.net,
+                r.starting_balance,p.maximum_loss,p.profit_target,coalesce(p.resume_next_day,0)
+         FROM paper_runs r JOIN paper_markets m USING(run_id)
+         JOIN paper_settlements s USING(run_id,paper_market_id)
+         LEFT JOIN run_risk p ON p.run_id=r.run_id
+         LEFT JOIN paper_markets disputed ON disputed.run_id=r.run_id
+           AND (r.error_code='report_conflict' OR (p.scope IS NULL AND r.error_code='input_conflict'))
+           AND disputed.source_market_id=json_extract(coalesce(r.pending_receipt,
+                 CASE WHEN r.completed_result='interrupted' THEN r.completed_receipt END),
+                 '$[5][1].source_market_id')
+         WHERE r.strategy_version_id=?1 AND p.scope IS NOT 0
+           AND r.simulation_model=?2 AND r.scenario_revision!=?3 AND s.held_quantity>0
+           AND (?4 IS NULL OR s.effective_virtual_ms<=?4-r.go_utc_ms)
+           AND disputed.paper_market_id IS NOT m.paper_market_id
+           AND (r.error_code IS NOT 'report_conflict' OR disputed.paper_market_id IS NOT NULL
+                OR EXISTS(SELECT 1 FROM paper_attempts a
+                          WHERE a.run_id=r.run_id AND a.state IN ('dispatched','unknown')))
+           AND NOT EXISTS(SELECT 1 FROM paper_attempts a
+                          WHERE a.paper_market_id=m.paper_market_id
+                            AND a.state IN ('intent','dispatched','unknown'))
+         ORDER BY r.run_id,m.paper_market_id LIMIT 1",
+        params![version, SIMULATION_MODEL, LEARNING_SCENARIO_REVISION, opening_utc_ms],
+        |r| {
+            let amount = |i| r.get::<_, Option<i64>>(i).map(|value| value.map(|n| n.to_string()));
+            Ok(crate::paper::Qualification {
+                strategy_version_id: version.to_string(),
+                run_id: r.get::<_, i64>(0)?.to_string(),
+                market_id: r.get(1)?,
+                quantity: r.get::<_, i64>(2)?.to_string(),
+                minimum_price: crate::paper::contract_cents(r.get(3)?),
+                maximum_price: crate::paper::contract_cents(r.get(4)?),
+                filled_quantity: r.get::<_, i64>(5)?.to_string(),
+                settled_net: r.get::<_, i64>(6)?.to_string(),
+                starting_balance: r.get::<_, i64>(7)?.to_string(),
+                maximum_loss: amount(8)?,
+                profit_target: amount(9)?,
+                resume_next_day: r.get(10)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(paper_storage)
+}
+
+fn record_transition_boundary(
+    db: &Connection,
+    run: i64,
+    market: &str,
+) -> Result<(), crate::paper::Failure> {
+    use crate::paper::{LEARNING_SCENARIO_REVISION, SIMULATION_MODEL};
+    let target = db
+        .query_row(
+            "SELECT r.strategy_version_id,m.paper_market_id,m.open_utc_ms,m.close_day
+         FROM paper_runs r JOIN paper_markets m USING(run_id)
+         WHERE r.run_id=?1 AND m.source_market_id=?2
+           AND r.simulation_model=?3 AND r.scenario_revision!=?4
+           AND r.auto_transition=1 AND r.transition_market_id IS NULL AND r.error_code IS NULL
+           AND r.control_state='active'
+           AND NOT EXISTS(SELECT 1 FROM paper_attempts a
+                          LEFT JOIN paper_settlements s USING(run_id,paper_market_id)
+                          WHERE a.run_id=r.run_id AND
+                          (a.state IN ('intent','dispatched','unknown')
+                           OR (a.paper_market_id!=m.paper_market_id
+                             AND a.state IN ('full','partial') AND s.settlement_id IS NULL)))",
+            params![run, market, SIMULATION_MODEL, LEARNING_SCENARIO_REVISION],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(paper_storage)?;
+    if let Some((version, market, open, close_day)) = target
+        && paper_qualification(db, version, Some(open))?.is_some()
+        && risk::transition_allows_entry(db, run, open, close_day)?
+    {
+        db.execute(
+            "UPDATE paper_runs SET transition_market_id=?2 WHERE run_id=?1",
+            params![run, market],
+        )
+        .map_err(paper_storage)?;
+    }
+    Ok(())
 }
 
 fn paper_storage(_: rusqlite::Error) -> crate::paper::Failure {

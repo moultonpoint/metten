@@ -272,8 +272,11 @@ fn settlement_waits_for_an_uncertain_retry_and_pays_the_final_holding_once() {
     let path = dir.path().join("paper.sqlite");
     let probe = Probe::default();
     let engine = probe.open(&path);
-    let mut driver = Driver::start(&engine);
+    let mut start = scenario(saved(&engine));
+    start.scenario_revision = "observed_market_fixture".into();
+    let mut driver = Driver::from_start(&engine, start);
     let run = driver.context.run_id;
+    let version = driver.summary.strategy_version_id.parse().unwrap();
     partial_then_uncertain_retry(&mut driver, &probe);
     // The confirmed partial holding stays visible while the 6-contract retry is checked.
     assert_eq!(driver.summary.cash, "9894750000");
@@ -292,6 +295,7 @@ fn settlement_waits_for_an_uncertain_retry_and_pays_the_final_holding_once() {
     assert_eq!(driver.summary.cash, "9894750000");
     assert!(driver.summary.pending_holdings);
     assert_eq!(count(&path, "SELECT count(*) FROM paper_settlements"), 0);
+    assert!(engine.paper_qualification(version).unwrap().is_none());
     // The explicit check retries the lookup; a miss refuses settlement and changes nothing.
     let before = engine.paper_summary(run).unwrap();
     assert_eq!(
@@ -313,6 +317,9 @@ fn settlement_waits_for_an_uncertain_retry_and_pays_the_final_holding_once() {
         71
     );
     assert_eq!(engine.paper_check_settlement(run).unwrap().summary, settled);
+    let proof = engine.paper_qualification(version).unwrap().unwrap();
+    assert_eq!(proof.filled_quantity, "7");
+    assert_eq!(proof.settled_net, "515810000");
     assert_eq!(probe.sends(), 2);
     drop(engine);
     let engine = probe.open(&path);

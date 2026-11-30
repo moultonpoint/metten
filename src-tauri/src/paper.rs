@@ -190,6 +190,7 @@ pub fn dispatch(
             start_uuid,
             version_id,
             settings,
+            auto_transition,
         } => {
             let scenario = Scenario::parse(SCENARIO)?;
             let utc = i64::try_from(
@@ -199,7 +200,8 @@ pub fn dispatch(
                     .as_millis(),
             )
             .map_err(|_| Failure::new("range"))?;
-            let start = scenario.start(start_uuid, version_id, settings, utc)?;
+            let mut start = scenario.start(start_uuid, version_id, settings, utc)?;
+            start.auto_transition = auto_transition;
             if state
                 .playback
                 .as_mut()
@@ -250,8 +252,15 @@ pub fn dispatch(
             }
             reply_value(engine.paper_check_settlement(run_id)?)
         }
-        Request::Snapshot => {
+        Request::Snapshot { version_id } => {
             let run = engine.paper_latest()?;
+            let qualification = version_id
+                .map(|id| {
+                    engine
+                        .paper_qualification(id)
+                        .map(|proof| json!({"version_id":id.to_string(),"proof":proof}))
+                })
+                .transpose()?;
             let (paused, stop_after, generation) = engine.paper_effective();
             let error = state
                 .playback
@@ -261,7 +270,7 @@ pub fn dispatch(
                         .is_some_and(|r| r.run_id == p.run_id.to_string())
                 })
                 .and_then(|p| *p.error.lock().unwrap());
-            json!({"kind":"snapshot","run":run,"effective_paused":paused,"stop_after_market":stop_after,"effective_generation":generation.to_string(),"playback_error":error,"origin":"synthetic_controlled","clock_multiplier":"20"})
+            json!({"kind":"snapshot","run":run,"qualification":qualification,"effective_paused":paused,"stop_after_market":stop_after,"effective_generation":generation.to_string(),"playback_error":error,"origin":"synthetic_controlled","clock_multiplier":"20"})
         }
         Request::History {
             run_id,
@@ -706,6 +715,8 @@ fn check(
     for refused in [
         json!({"operation":"start_live","balance":"100"}),
         json!({"operation":"snapshot","settlement":{"amount":"100"}}),
+        json!({"operation":"snapshot","version_id":"01"}),
+        json!({"operation":"start","start_uuid":"00000000-0000-4000-8000-000000000001","version_id":version,"auto_transition":"true","settings":{"quantity":"10","minimum_price":"0","maximum_price":"100","starting_balance":"100","maximum_loss":"100","profit_target":null,"resume_next_day":false}}),
     ] {
         if decode(&tauri::ipc::InvokeBody::Json(refused))
             .err()
@@ -719,6 +730,9 @@ fn check(
         &mut state,
         json!({"operation":"start","start_uuid":"00000000-0000-4000-8000-000000000001","version_id":version,"settings":{"quantity":"10","minimum_price":"0","maximum_price":"100","starting_balance":"100","maximum_loss":"100","profit_target":null,"resume_next_day":false}}),
     )?;
+    if first["run"]["auto_transition"] != false || !first["run"]["transition_market"].is_null() {
+        return Err(Failure::new("unconfirmed"));
+    }
     let run = first["run"]["run_id"]
         .as_str()
         .ok_or_else(|| Failure::new("unconfirmed"))?
@@ -821,10 +835,19 @@ fn check(
     {
         return Err(Failure::new("unconfirmed"));
     }
+    let qualification = invoke(
+        engine.clone(),
+        &mut state,
+        json!({"operation":"snapshot","version_id":version}),
+    )?["qualification"]
+        .clone();
+    if qualification != json!({"version_id":version,"proof":null}) {
+        return Err(Failure::new("unconfirmed"));
+    }
     let second = invoke(
         engine.clone(),
         &mut state,
-        json!({"operation":"start","start_uuid":"00000000-0000-4000-8000-000000000002","version_id":version,"settings":{"quantity":"101","minimum_price":"0","maximum_price":"90","starting_balance":"100","maximum_loss":"100","profit_target":null,"resume_next_day":false}}),
+        json!({"operation":"start","start_uuid":"00000000-0000-4000-8000-000000000002","version_id":version,"auto_transition":true,"settings":{"quantity":"101","minimum_price":"0","maximum_price":"90","starting_balance":"100","maximum_loss":"100","profit_target":null,"resume_next_day":false}}),
     )?;
     let second_run = second["run"]["run_id"]
         .as_str()
@@ -853,10 +876,25 @@ fn check(
         || rows[0]["paper_market_id"] == market
         || engine.paper_latest()?.is_none_or(|r| {
             r.cash != "17368750000"
+                || !r.auto_transition
+                || r.transition_market.is_some()
                 || r.daily_risk.is_none_or(|risk| {
-                    risk.settled_net != "7368750000" || risk.pending_holdings != "0"
+                    risk.mode != "paper"
+                        || risk.settled_net != "7368750000"
+                        || risk.pending_holdings != "0"
                 })
         })
+    {
+        return Err(Failure::new("unconfirmed"));
+    }
+    let snapshot = invoke(
+        engine.clone(),
+        &mut state,
+        json!({"operation":"snapshot","version_id":version}),
+    )?;
+    if snapshot["qualification"] != qualification
+        || snapshot["run"]["quantity"] != "101"
+        || snapshot["run"]["maximum_price"] != "90"
     {
         return Err(Failure::new("unconfirmed"));
     }
@@ -865,7 +903,7 @@ fn check(
         .stop_and_save()
         .map_err(|_| Failure::new("storage"))?;
     Ok(
-        json!({"protocol":"metten-paper-check-v1","kind":"paper_check","origin":"synthetic_controlled","pending_debit":"263200000","settled_cash":"10736870000","settled_net":"736870000","partial_fill_quantity":"100","recovered_attempt_state":"full","checks":["native_decode_dispatch","shared_learning_evaluator","finite_full_partial","exact_fee_settlement","numeric_identity_history","stopped_reopen","settlement_idempotency","lost_reply_reconciliation"]}),
+        json!({"protocol":"metten-paper-check-v1","kind":"paper_check","origin":"synthetic_controlled","pending_debit":"263200000","settled_cash":"10736870000","settled_net":"736870000","partial_fill_quantity":"100","recovered_attempt_state":"full","checks":["native_decode_dispatch","shared_learning_evaluator","finite_full_partial","exact_fee_settlement","numeric_identity_history","stopped_reopen","settlement_idempotency","lost_reply_reconciliation","paper_qualification_and_transition_authorization"]}),
     )
 }
 
@@ -876,13 +914,15 @@ mod tests {
     struct Workspace(std::path::PathBuf);
     impl Workspace {
         fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let path = std::env::temp_dir().join(format!(
-                "metten-paper-{}-{}",
+                "metten-paper-{}-{}-{}",
                 std::process::id(),
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap()
-                    .as_nanos()
+                    .as_nanos(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
             ));
             std::fs::DirBuilder::new()
                 .mode(0o700)

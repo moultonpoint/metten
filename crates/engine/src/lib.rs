@@ -723,6 +723,15 @@ impl Engine {
             .paper_summary
             .clone())
     }
+    pub fn paper_qualification(
+        &self,
+        version: i64,
+    ) -> Result<Option<paper::Qualification>, paper::Failure> {
+        self.recorder
+            .lock()
+            .map_err(|_| paper::Failure::new("storage"))?
+            .paper_qualification(version)
+    }
     pub fn paper_history(
         &self,
         run: Option<i64>,
@@ -1105,6 +1114,7 @@ mod tests {
             });
             start.settlement_manifest[0].winning_side = rules::Side::Yes;
             start.settlement_manifest[0].available_ms = 1_201_000;
+            let live_version = start.strategy_version_id;
             let reply = engine.fixture_live_start(start.clone()).unwrap();
             let mut old = Driver {
                 engine: &engine,
@@ -1276,6 +1286,36 @@ mod tests {
                     .settled_net,
                 "-263130000"
             );
+            assert!(
+                reopened
+                    .paper_qualification(live_version)
+                    .unwrap()
+                    .is_none()
+            );
+
+            // A qualified paper run can still enter on paper when the workspace live ledger
+            // would refuse automatic entry on the loss day. The paper ledger stays independent.
+            if !resume && !pause {
+                let mut authorized = paper_start.clone();
+                authorized.settlement_manifest =
+                    fixture::scenario(authorized.strategy_version_id).settlement_manifest;
+                authorized.start_uuid.replace_range(35.., "5");
+                authorized.go_utc_ms = MIDNIGHT - 900_000;
+                authorized.auto_transition = true;
+                let reply = reopened.paper_start(authorized).unwrap();
+                let mut paper = Driver {
+                    engine: &reopened,
+                    context: reply.context.unwrap(),
+                    ordinal: 0,
+                    summary: reply.summary,
+                };
+                paper.enter();
+                assert_eq!(paper.summary.control_state, "active");
+                assert!(paper.summary.transition_market.is_none());
+                let risk = paper.summary.daily_risk.unwrap();
+                assert_eq!(risk.mode, "paper");
+                assert_eq!(risk.stop_reason, None);
+            }
         }
     }
 
@@ -1637,6 +1677,93 @@ mod tests {
             }),
         }
     }
+
+    #[test]
+    fn pause_or_stop_admitted_during_an_opening_fences_the_transition() {
+        for control in [Control::Pause, Control::StopAfterMarket] {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = Arc::new(Engine::open(dir.path().join("paper.sqlite")).unwrap());
+            let mut start = learning_paper_start(&engine);
+            start.scenario_revision = "observed_market_fixture".into();
+            let mut prior = Driver::from_start(&engine, start.clone());
+            prior.prepare();
+            prior.input(61000, Payload::Book(prior.book(4_000_000)));
+            prior.input(
+                901000,
+                Payload::Settlement(start.settlement_manifest[0].clone()),
+            );
+            assert!(
+                engine
+                    .paper_qualification(start.strategy_version_id)
+                    .unwrap()
+                    .is_some()
+            );
+
+            start.start_uuid.replace_range(35.., "2");
+            start.go_utc_ms += 900000;
+            start.auto_transition = true;
+            start.settings.limits = Some(DailyLimits {
+                maximum_loss: 100 * DOLLAR,
+                profit_target: None,
+                resume_next_day: false,
+            });
+            let mut driver = Driver::from_start(&engine, start);
+            driver.source(
+                0,
+                src::SourceEvent::Connection {
+                    provider: src::Provider::Kalshi,
+                    token: driver.context.book_token,
+                    state: src::Connection::Open,
+                },
+            );
+            let market = "KXBTC15M-PAPER-NEXT";
+            driver.source(
+                0,
+                src::SourceEvent::Metadata {
+                    token: driver.context.metadata_token,
+                    market_id: market.into(),
+                    verified: true,
+                },
+            );
+            driver.update(0, true);
+            let opening = source_input(
+                driver.context,
+                driver.ordinal + 1,
+                1000,
+                src::SourceEvent::Boundary {
+                    market_id: market.into(),
+                },
+            );
+            let (entered, at_opening) = mpsc::channel();
+            let (resume, proceed) = mpsc::channel();
+            engine.paper_fence.lock().unwrap().transition_barrier = Some((entered, proceed));
+            let worker = engine.clone();
+            let opening = thread::spawn(move || worker.paper_input(opening));
+            at_opening.recv_timeout(Duration::from_secs(5)).unwrap();
+            engine
+                .fence_paper_control(driver.context.run_id, control)
+                .unwrap();
+            resume.send(()).unwrap();
+            assert!(
+                opening
+                    .join()
+                    .unwrap()
+                    .unwrap()
+                    .summary
+                    .transition_market
+                    .is_none(),
+                "{control:?}"
+            );
+            assert!(
+                engine
+                    .paper_summary(driver.context.run_id)
+                    .unwrap()
+                    .transition_market
+                    .is_none()
+            );
+        }
+    }
+
     #[test]
     fn pause_or_loss_during_a_long_jump_and_a_slow_dispatch_marker_is_serialized_with_dispatch() {
         for arm in ["pause", "loss", "marker"] {

@@ -86,6 +86,23 @@ impl Policy {
         .map_err(paper_storage)
     }
 
+    fn blocked_day(
+        self,
+        db: &Connection,
+        today: i64,
+        close_day: i64,
+        safe_to_resume: bool,
+    ) -> Result<Option<i64>, Failure> {
+        Ok(if self.stop(db, today)?.is_some() {
+            Some(today)
+        } else if close_day != today && self.stop(db, close_day)?.is_some() {
+            Some(close_day)
+        } else {
+            self.stopped_day
+                .filter(|day| today <= *day || !self.limits.resume_next_day || !safe_to_resume)
+        })
+    }
+
     fn latch(self, db: &Connection, day: i64) -> Result<bool, Failure> {
         if let Some(reason) = self.limits.reached(self.settled(db, day)?) {
             db.execute(
@@ -219,6 +236,56 @@ pub(super) fn reserve(db: &Connection, purchase: PurchaseRisk) -> Result<Option<
     Ok(Some(bound))
 }
 
+// Evaluate the recorded authorization against live thresholds without changing either ledger.
+pub(super) fn transition_allows_entry(
+    db: &Connection,
+    run: i64,
+    open: i64,
+    close_day: i64,
+) -> Result<bool, Failure> {
+    let mut policy = Policy::read(db, run)?.ok_or_else(|| Failure::new("storage"))?;
+    policy.scope = 0;
+    let today = open.div_euclid(DAY_MS);
+    // Fold pre-Go results into the starting daily net, then retain crossings during this Go
+    // even if another settlement subsequently brings that day's result back within the limits.
+    let mut history = db
+        .prepare(
+            "WITH go AS (SELECT go_utc_ms AS start FROM paper_runs WHERE run_id=?1)
+         SELECT utc_day,NULL FROM daily_stops CROSS JOIN go
+         WHERE scope=0 AND utc_day>=go.start/?2 AND utc_day<?3
+         UNION ALL
+         SELECT s.close_day,sum(s.net) OVER (
+             PARTITION BY s.close_day
+             ORDER BY max(go.start,r.go_utc_ms+s.effective_virtual_ms),
+                      CASE WHEN r.go_utc_ms+s.effective_virtual_ms>go.start
+                           THEN s.settlement_id ELSE 0 END)
+         FROM paper_settlements s JOIN run_risk p USING(run_id)
+         JOIN paper_runs r USING(run_id) CROSS JOIN go
+         WHERE p.scope=0 AND s.close_day>=go.start/?2 AND s.close_day<=?3
+         ORDER BY 1 DESC",
+        )
+        .map_err(paper_storage)?;
+    let mut days = history
+        .query(params![run, DAY_MS, today])
+        .map_err(paper_storage)?;
+    policy.stopped_day = None;
+    while let Some(row) = days.next().map_err(paper_storage)? {
+        let net: Option<i64> = row.get(1).map_err(paper_storage)?;
+        if net.is_none_or(|net| policy.limits.reached(net).is_some()) {
+            policy.stopped_day = Some(row.get(0).map_err(paper_storage)?);
+            break;
+        }
+    }
+    // The caller reaches this check only at a full opening that passed the worker's fences.
+    Ok(policy.blocked_day(db, today, close_day, true)?.is_none()
+        && policy.limits.reached(policy.settled(db, today)?).is_none()
+        && (today == close_day
+            || policy
+                .limits
+                .reached(policy.settled(db, close_day)?)
+                .is_none()))
+}
+
 pub(super) fn settlement_frontier(db: &Connection, run: i64) -> Result<Option<i64>, Failure> {
     db.query_row(
         "SELECT max(r.go_utc_ms+r.virtual_frontier_ms)-target.go_utc_ms
@@ -349,15 +416,7 @@ impl Recorder {
             params![run, market], |row| Ok((row.get(0)?,row.get(1)?)),
         ).map_err(paper_storage)?;
         let today = utc_day(go, at)?;
-        let blocked_day = if policy.stop(&tx, today)?.is_some() {
-            Some(today)
-        } else if policy.stop(&tx, close_day)?.is_some() {
-            Some(close_day)
-        } else {
-            policy
-                .stopped_day
-                .filter(|day| today <= *day || !policy.limits.resume_next_day || !safe_to_resume)
-        };
+        let blocked_day = policy.blocked_day(&tx, today, close_day, safe_to_resume)?;
         tx.execute(
             "UPDATE run_risk SET stopped_day=?2 WHERE run_id=?1",
             params![run, blocked_day],

@@ -50,6 +50,8 @@ export interface PaperRun {
   recovery: PaperRecovery | null;
   daily_risk: PaperDailyRisk | null;
   current_risk_block: string | null;
+  auto_transition: boolean;
+  transition_market: string | null;
 }
 /** Latest interrupted or unconfirmed attempt: what is being checked, or how the check ended. */
 export interface PaperRecovery {
@@ -74,16 +76,22 @@ export interface PaperReceipt {
   settled_net: string | null; winning_side: string | null; settlement_virtual_ms: string | null; settlement_recorded_at: string | null;
   recovery: PaperRecovery | null;
 }
+export interface PaperQualification {
+  strategy_version_id: string; run_id: string; market_id: string; quantity: string;
+  minimum_price: string; maximum_price: string; filled_quantity: string; settled_net: string;
+  starting_balance: string; maximum_loss: string | null; profit_target: string | null;
+  resume_next_day: boolean;
+}
 export interface PaperSettings { quantity: string; minimum_price: string; maximum_price: string; starting_balance: string; maximum_loss: string; profit_target: string | null; resume_next_day: boolean }
 export type PaperRequest =
-  | { operation: 'start'; start_uuid: string; version_id: string; settings: PaperSettings }
+  | { operation: 'start'; start_uuid: string; version_id: string; settings: PaperSettings; auto_transition?: true }
   | { operation: 'pause' | 'resume' | 'stop_after_market' | 'check_settlement'; run_id: string }
-  | { operation: 'snapshot' }
+  | { operation: 'snapshot'; version_id?: string }
   | { operation: 'history'; run_id?: string; before_paper_market_id?: string }
   | { operation: 'market'; run_id: string; paper_market_id: string }
   | { operation: 'evidence'; run_id: string; paper_market_id: string; before_evidence_id?: string };
 export interface PaperSnapshot {
-  kind: 'snapshot'; run: PaperRun | null; effective_paused: boolean; stop_after_market?: boolean;
+  kind: 'snapshot'; run: PaperRun | null; qualification?: { version_id: string; proof: PaperQualification | null } | null; effective_paused: boolean; stop_after_market?: boolean;
   effective_generation: string; playback_error?: string | null; completion_revision?: string | null;
   origin: 'synthetic_controlled'; clock_multiplier: '20';
 }

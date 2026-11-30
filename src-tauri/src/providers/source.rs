@@ -58,7 +58,17 @@ pub struct SourceWorker {
     sids: [Option<u32>; 6],
     #[cfg(test)]
     pub(super) lease: Option<u64>,
+    /// Last frame per provider proving its feed connected and in sequence (decision 7); for
+    /// Coinbase only a heartbeat naming the last trade counts.
+    heard: [Option<u64>; 3],
+    results: Arc<std::sync::Mutex<Results>>,
     _base_charge: Arc<tokio::sync::OwnedSemaphorePermit>,
+}
+/// Final results the observed paper run wants and those read after close (bounded).
+#[derive(Default)]
+pub struct Results {
+    wanted: Vec<String>,
+    found: Vec<(String, metten_engine::strategy::Side)>,
 }
 impl SourceWorker {
     pub fn new(
@@ -106,6 +116,8 @@ impl SourceWorker {
             sids: [None; 6],
             #[cfg(test)]
             lease: None,
+            heard: [None; 3],
+            results: Arc::default(),
         })
     }
     #[cfg(test)]
@@ -146,6 +158,8 @@ impl SourceWorker {
                 .snapshot(at)
                 .map_err(|_| Failure::InvalidRequest)?,
             fences: self.links.clone(),
+            heard: self.heard,
+            results: self.results.clone(),
             epochs: self.gates.each_ref().map(|g| g.load(Ordering::SeqCst)),
             gates: self.gates.clone(),
             _charge: charge,
@@ -364,6 +378,7 @@ impl SourceWorker {
         let enabled = self.enabled;
         let blocked = &mut self.blocked;
         let schedule = self.schedule.clone();
+        let heard = &mut self.heard[item.provider.index()];
         let mut accepted = None;
         let mut emit = |event| {
             if !item.fence.current(item.generation) {
@@ -632,9 +647,14 @@ impl SourceWorker {
             } else {
                 None
             };
+            let hears = matches!(event, wire::Event::Heartbeat)
+                || (item.provider != Provider::Coinbase && matches!(event, wire::Event::Prices(_)));
             accepted =
                 apply_source_event(state, number, event, &tokens, clock, lease, &mut consume)?
                     .or(accepted);
+            if hears {
+                *heard = Some(receipt);
+            }
             if let Some(progress) = &item.progress {
                 progress.send_modify(|p| {
                     if let Some(stream) = acknowledged {
@@ -780,6 +800,8 @@ pub struct SourceView {
     fences: [Option<(Fence, u64)>; 3],
     epochs: [u64; 6],
     gates: [Arc<AtomicU64>; 6],
+    heard: [Option<u64>; 3],
+    results: Arc<std::sync::Mutex<Results>>,
     _charge: tokio::sync::OwnedSemaphorePermit,
 }
 pub fn source_name(source: metten_engine::strategy::Source) -> &'static str {
@@ -1308,6 +1330,96 @@ impl SourceView {
             Ok(self.details[stream as usize].as_ref())
         }
     }
+    /// Asks the metadata task to read these markets' final results after close.
+    pub fn want_results(&self, tickers: &[String]) {
+        if let Ok(mut results) = self.results.lock() {
+            results.wanted = tickers.iter().take(8).cloned().collect();
+        }
+    }
+    pub fn final_results(&self) -> Vec<(String, metten_engine::strategy::Side)> {
+        self.results
+            .lock()
+            .map(|r| r.found.clone())
+            .unwrap_or_default()
+    }
+    /// The published facts an observed paper run translates, with source times in UTC ms.
+    pub fn paper_frame(&self) -> Result<crate::paper::Frame, Failure> {
+        use metten_engine::strategy::{BindingScope, Side, Source};
+        let snapshot = self.snapshot()?;
+        let utc = |ms: i64| self.epoch_utc_ms.saturating_add(ms);
+        let open = |source| {
+            snapshot
+                .sources
+                .iter()
+                .any(|(s, c)| *s == source && *c == metten_engine::sources::Connection::Open)
+        };
+        let value = |field: &str, market: &str| {
+            snapshot.bindings.iter().find_map(|b| {
+                (b.requirement.field == field
+                    && matches!(&b.binding.scope, BindingScope::Market { market_id } if market_id == market))
+                .then_some(b.value)
+                .flatten()
+            })
+        };
+        Ok(crate::paper::Frame {
+            open: [
+                Source::Kalshi,
+                Source::Brti,
+                Source::Coinbase,
+                Source::Kraken,
+            ]
+            .map(open),
+            heard_utc: self.heard.map(|h| h.map(|ms| utc(ms as i64))),
+            epochs: self.epochs,
+            markets: snapshot
+                .markets
+                .iter()
+                .map(|m| crate::paper::FrameMarket {
+                    ticker: m.descriptor.market_id.clone(),
+                    contract: m.descriptor.contract_id.clone(),
+                    open_utc: utc(m.descriptor.open_ms),
+                    verified: m.verified,
+                    opening: value("opening_reference", &m.descriptor.market_id),
+                })
+                .collect(),
+            values: snapshot
+                .bindings
+                .iter()
+                .filter(|b| b.initialized && b.requirement.instrument != "current_market")
+                .filter_map(|b| {
+                    let (market, side) = match &b.binding.scope {
+                        BindingScope::Contract {
+                            market_id, side, ..
+                        } => (Some(market_id.clone()), Some(*side)),
+                        _ => (None, None),
+                    };
+                    // The quantity shown at the bound best price: [yes bid, no bid, yes ask, no ask].
+                    let quantity = match (b.requirement.field.as_str(), &market, side) {
+                        (field @ ("bid" | "buyable_ask"), Some(market), Some(side)) => {
+                            self.market_details.get(market).and_then(|d| match &d[0] {
+                                Some(wire::Details::Book { quantities, .. }) => {
+                                    quantities[usize::from(field == "buyable_ask") * 2
+                                        + usize::from(side == Side::No)]
+                                }
+                                _ => None,
+                            })
+                        }
+                        _ => None,
+                    };
+                    Some(crate::paper::FrameValue {
+                        source: b.requirement.source,
+                        field: b.requirement.field.clone(),
+                        side,
+                        market,
+                        value: b.value?,
+                        quantity,
+                        identity: b.provider_identity.clone().unwrap_or_default(),
+                    })
+                })
+                .collect(),
+            results: self.final_results(),
+        })
+    }
     pub fn snapshot(&self) -> Result<&metten_engine::sources::SourceSnapshot, Failure> {
         if self.schedule.borrow().is_some() {
             return Err(Failure::Stopped);
@@ -1719,7 +1831,11 @@ impl Coordinator {
                             let result = if reply.is_closed() {
                                 Err(Failure::Stopped)
                             } else {
-                                source.install_markets(&discovered.markets, token, at, |_| Ok(()))
+                                source
+                                    .install_markets(&discovered.markets, token, at, |_| Ok(()))
+                                    .and_then(|()| {
+                                        source.install_references(&discovered.references, at)
+                                    })
                             };
                             let _ = reply.send(result);
                         }
@@ -1996,6 +2112,46 @@ impl SourceWorker {
             }
         }
         Ok(())
+    }
+    /// Shows each market's `floor_strike` as its opening reference (decision 9, pending the
+    /// lead's read-only rules check). It stays display evidence until an observed run uses it.
+    fn install_references(
+        &mut self,
+        references: &[(String, metten_engine::strategy::Decimal)],
+        at: u64,
+    ) -> Result<(), Failure> {
+        use metten_engine::{sources::*, strategy::BindingScope};
+        let view = self.state.snapshot(at).map_err(|_| Failure::Protocol)?;
+        let updates: Vec<_> = references
+            .iter()
+            .filter_map(|(ticker, value)| {
+                let b = view.bindings.iter().find(|b| {
+                    b.requirement.field == "opening_reference"
+                        && matches!(&b.binding.scope, BindingScope::Market { market_id } if market_id == ticker)
+                })?;
+                Some(BindingUpdate {
+                    binding: b.binding.clone(),
+                    unit: b.requirement.unit,
+                    value: Some(ValueUpdate::Initialize(*value)),
+                    valid_until_ms: None,
+                })
+            })
+            .collect();
+        if updates.is_empty() {
+            return Ok(());
+        }
+        self.state
+            .apply(source_envelope(
+                at,
+                SourceEvent::Update {
+                    stream: Stream::Metadata,
+                    token: self.state.token(Stream::Metadata),
+                    updates,
+                    coverage: vec![],
+                },
+            ))
+            .map(|_| ())
+            .map_err(|_| Failure::Protocol)
     }
     fn refresh_tickers(&mut self) -> Result<(), Failure> {
         use metten_engine::{sources::Stream, strategy::Source};
@@ -2743,6 +2899,10 @@ async fn run_metadata(
             attempted_metadata = None;
         }
         previous = end;
+        let view = latest.borrow().clone();
+        if let Some(view) = view {
+            read_one_result(transport, &mut stop, &fence, &view).await?;
+        }
         wait(
             &mut stop,
             Instant::now() + Duration::from_secs(2),
@@ -2750,6 +2910,53 @@ async fn run_metadata(
         )
         .await?;
     }
+}
+/// Reads one wanted market's final result through the read-only Get Market route, cycling the
+/// wanted list so each pending market is retried on a later pass. Only stopping is an error.
+async fn read_one_result(
+    transport: &transport::Transport,
+    stop: &mut watch::Receiver<bool>,
+    fence: &Fence,
+    view: &SourceView,
+) -> Result<(), Failure> {
+    let ticker = {
+        let Ok(mut results) = view.results.lock() else {
+            return Ok(());
+        };
+        let found = results.found.clone();
+        let Some(index) = results
+            .wanted
+            .iter()
+            .position(|t| found.iter().all(|(f, _)| f != t))
+        else {
+            return Ok(());
+        };
+        let ticker = results.wanted.remove(index);
+        results.wanted.push(ticker.clone());
+        ticker
+    };
+    let bytes = match transport
+        .get(
+            &Route::Market(ticker.clone()),
+            stop,
+            Instant::now() + Duration::from_secs(10),
+            fence,
+        )
+        .await
+    {
+        Ok(bytes) => bytes,
+        Err(Failure::Stopped) => return Err(Failure::Stopped),
+        Err(_) => return Ok(()),
+    };
+    if let Ok(Some(side)) = discovery::final_result(bytes.as_slice(), &ticker)
+        && let Ok(mut results) = view.results.lock()
+    {
+        if results.found.len() == 64 {
+            results.found.remove(0);
+        }
+        results.found.push((ticker, side));
+    }
+    Ok(())
 }
 
 fn clock_discontinuity(monotonic_ms: i64, utc_delta_ms: i64, idle_wait: bool) -> bool {

@@ -61,11 +61,12 @@ impl Coinbase {
                 if m.product_id != Some("BTC-USD") {
                     return Err(Failure::Protocol);
                 }
-                if self
-                    .trades
-                    .missed(m.last_trade_id.ok_or(Failure::Protocol)?)
-                {
+                let id = m.last_trade_id.ok_or(Failure::Protocol)?;
+                if self.trades.missed(id) {
                     return Err(Failure::Transport);
+                }
+                if !self.trades.confirms(id) {
+                    return Ok(());
                 }
                 emit(Event::Heartbeat)
             }
@@ -137,6 +138,18 @@ mod tests {
             .unwrap();
         }
         assert_eq!(kinds, vec![true, false, false]);
+        // Only a heartbeat naming the last accepted trade proves the quiet interval.
+        for (id, heartbeat) in [(11, false), (12, true)] {
+            let mut seen = false;
+            let b =
+                format!(r#"{{"type":"heartbeat","product_id":"BTC-USD","last_trade_id":{id}}}"#);
+            p.decode(b.as_bytes(), |e| {
+                seen = matches!(e, Event::Heartbeat);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(seen, heartbeat, "{id}");
+        }
         assert!(
             p.decode(
                 br#"{"type":"heartbeat","product_id":"BTC-USD","last_trade_id":13}"#,

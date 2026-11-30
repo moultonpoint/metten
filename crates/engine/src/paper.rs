@@ -482,6 +482,8 @@ pub struct InputContext {
     pub metadata_token: sources::StreamToken,
     /// Every stream's current token, indexed by `sources::Stream as usize`.
     pub tokens: [sources::StreamToken; 6],
+    /// When the run's current source state started; it changes only at a 12-hour rotation.
+    pub epoch_ms: u64,
 }
 #[derive(Clone, Debug)]
 pub enum Payload {
@@ -929,6 +931,7 @@ impl Run {
                 sources::Stream::Kraken,
             ]
             .map(|stream| self.sources.token(stream)),
+            epoch_ms: self.epoch_ms,
         }
     }
     /// Scheduled markets no longer retained by source state (all are registered at start).
@@ -1984,6 +1987,8 @@ pub enum Request {
         version_id: i64,
         settings: Settings,
         auto_transition: bool,
+        /// Observed Kalshi market data at real time; otherwise the labeled built-in example.
+        observed: bool,
     },
     Pause {
         run_id: i64,
@@ -2040,6 +2045,7 @@ pub fn decode_request(value: &serde_json::Value) -> Result<Request, Failure> {
             "version_id",
             "settings",
             "auto_transition",
+            "origin",
         ],
         "pause" | "resume" | "stop_after_market" | "check_settlement" => &["operation", "run_id"],
         "snapshot" => &["operation", "version_id"],
@@ -2134,6 +2140,11 @@ pub fn decode_request(value: &serde_json::Value) -> Result<Request, Failure> {
                 auto_transition: match object.get("auto_transition") {
                     Some(value) => value.as_bool().ok_or_else(invalid)?,
                     None => false,
+                },
+                observed: match object.get("origin").map(|v| v.as_str()) {
+                    None | Some(Some("example")) => false,
+                    Some(Some("observed")) => true,
+                    _ => return Err(invalid()),
                 },
             }
         }

@@ -394,6 +394,120 @@ fn assert_settlement_conflict(limits: Option<DailyLimits>, dispute_later: bool) 
     assert_eq!(engine.paper_qualification(version).unwrap(), expected);
 }
 
+struct ConflictingFill(Box<dyn Venue>);
+
+impl Venue for ConflictingFill {
+    fn submit(&mut self, order: &Order) -> Option<Fill> {
+        if order.source_market_id == "KXBTC15M-PAPER-B" {
+            Some(Fill::Zero {
+                available_millionths: order.available_millionths,
+            })
+        } else {
+            self.0.submit(order)
+        }
+    }
+
+    fn lookup(&mut self, id: &str) -> Option<(Order, Fill)> {
+        if let Some(first) = id.strip_suffix("-2") {
+            // For the seeded retry, the venue contradicts its request with the first order.
+            return self.0.lookup(&format!("{first}-1"));
+        }
+        self.0.lookup(id)
+    }
+}
+
+#[test]
+fn later_fill_conflict_preserves_earlier_paper_qualification() {
+    assert_fill_conflict(true);
+}
+
+#[test]
+fn conflicting_fill_revokes_qualification_for_its_own_market() {
+    assert_fill_conflict(false);
+}
+
+fn assert_fill_conflict(dispute_later: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("paper.sqlite");
+    let engine = Engine::open_with_venue(&path, |venue| Box::new(ConflictingFill(venue))).unwrap();
+    let mut start = two_windows(&engine);
+    let version = start.strategy_version_id;
+    let settlement = a_settlement(Yes, 901000);
+    start.settlement_manifest.push(settlement.clone());
+    let mut driver = Driver::from_start(&engine, start);
+    let run = driver.context.run_id;
+    enter_a(&mut driver);
+    buy_a(&mut driver, 4_000_000);
+    driver.input(901000, Payload::Settlement(settlement));
+    let proof = engine.paper_qualification(version).unwrap().unwrap();
+    assert_eq!(proof.market_id, "KXBTC15M-PAPER-A");
+
+    if dispute_later {
+        let market = "KXBTC15M-PAPER-B";
+        send(
+            &mut driver,
+            901000,
+            update(market, "paper-b", 3, "35", "70", Some(1), 2000000),
+        );
+        driver.source(
+            901000,
+            src::SourceEvent::Boundary {
+                market_id: market.into(),
+            },
+        );
+        send(
+            &mut driver,
+            961000,
+            update(market, "paper-b", 3, "80", "25", Some(2), 2000000),
+        );
+        let error = engine
+            .paper_input(next(
+                &driver,
+                961000,
+                Payload::Book(Book {
+                    source_market_id: market.into(),
+                    source_contract_id: "paper-b".into(),
+                    binding_id: 4,
+                    valid_until_ms: 2000000,
+                    ..driver.side_book(No, "25", 2, 961000, 10_000_000)
+                }),
+            ))
+            .unwrap_err();
+        assert_eq!(error.code, "report_conflict");
+    } else {
+        // Normal settlement waits for a retry. Seed one against the settled market to exercise
+        // qualification's fail-closed behavior when the retained facts contradict each other.
+        rusqlite::Connection::open(&path).unwrap().execute_batch(
+            "INSERT INTO paper_attempts(run_id,paper_market_id,proposal_ordinal,side,quantity,price,
+               available_millionths,evidence_identity,intent_virtual_ms,reserved,dispatched_virtual_ms,state)
+             SELECT run_id,paper_market_id,2,side,quantity-filled_quantity,price,
+               available_millionths,evidence_identity,62000,150000000,62000,'dispatched'
+             FROM paper_attempts;
+             UPDATE paper_runs SET reserved=150000000;"
+        ).unwrap();
+        engine.stop_and_save().unwrap();
+    }
+    let summary = engine.paper_summary(run).unwrap();
+    assert_eq!(summary.control_state, "unresolved");
+    assert_eq!(summary.error_code.as_deref(), Some("report_conflict"));
+    let expected = dispute_later.then_some(proof);
+    assert_eq!(engine.paper_qualification(version).unwrap(), expected);
+    drop(engine);
+    let engine = Engine::open_with_venue(&path, |venue| Box::new(ConflictingFill(venue))).unwrap();
+    assert_eq!(engine.paper_qualification(version).unwrap(), expected);
+    if dispute_later {
+        // Without the disputed attempt's identity the same report conflict blocks the run.
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "DELETE FROM paper_attempts WHERE state='dispatched';
+                 UPDATE paper_runs SET reserved=0;",
+            )
+            .unwrap();
+        assert!(engine.paper_qualification(version).unwrap().is_none());
+    }
+}
+
 #[test]
 fn settled_qualification_survives_an_error_in_a_later_market() {
     let dir = tempfile::tempdir().unwrap();
@@ -587,6 +701,15 @@ fn fresh_go_cannot_record_an_opening_before_the_qualifying_settlement() {
 
 #[test]
 fn transition_after_a_live_daily_stop_requires_next_day_resumption() {
+    assert_live_stop_resumption(true);
+}
+
+#[test]
+fn transition_after_reaching_authorized_live_limits_requires_next_day_resumption() {
+    assert_live_stop_resumption(false);
+}
+
+fn assert_live_stop_resumption(recorded_stop: bool) {
     const DAY_MS: i64 = 86_400_000;
     const MIDNIGHT: i64 = 20_779 * DAY_MS;
     for resume_next_day in [false, true] {
@@ -597,15 +720,54 @@ fn transition_after_a_live_daily_stop_requires_next_day_resumption() {
         start.go_utc_ms = MIDNIGHT - 902000;
         start.markets[1].open_ms += 1000;
         start.markets[1].close_ms += 1000;
-        start.settings.limits.as_mut().unwrap().resume_next_day = resume_next_day;
-        // Seed the workspace live ledger without creating a live order or changing paper risk.
-        rusqlite::Connection::open(&path)
-            .unwrap()
-            .execute(
+        let limits = start.settings.limits.as_mut().unwrap();
+        limits.resume_next_day = resume_next_day;
+        let db = rusqlite::Connection::open(&path).unwrap();
+        if recorded_stop {
+            db.execute(
                 "INSERT INTO daily_stops(scope,utc_day,reason) VALUES(0,?1,'daily_loss')",
                 [MIDNIGHT / DAY_MS - 1],
             )
             .unwrap();
+        } else {
+            limits.maximum_loss = 10 * DOLLAR;
+            let mut earlier = two_windows(&engine);
+            earlier.start_uuid.replace_range(35.., "3");
+            earlier.go_utc_ms = start.go_utc_ms - 902000;
+            earlier.settings.quantity = 80;
+            earlier.settings.limits = Some(DailyLimits {
+                maximum_loss: 100 * DOLLAR,
+                profit_target: None,
+                resume_next_day: false,
+            });
+            let settlement = a_settlement(Yes, 901000);
+            earlier.settlement_manifest.push(settlement.clone());
+            let mut loss = Driver::from_start(&engine, earlier);
+            enter_a(&mut loss);
+            buy_a(&mut loss, 80_000_000);
+            let run = loss.context.run_id;
+            engine.paper_control(run, Control::StopAfterMarket).unwrap();
+            loss.input(901000, Payload::Settlement(settlement));
+            loss.input(901000, Payload::Advance);
+            // Treat this controlled settlement as an earlier workspace live result.
+            let net: i64 = loss
+                .summary
+                .daily_risk
+                .unwrap()
+                .settled_net
+                .parse()
+                .unwrap();
+            assert!(net < -10 * DOLLAR && net > -100 * DOLLAR);
+            db.execute("UPDATE run_risk SET scope=0 WHERE run_id=?1", [run])
+                .unwrap();
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM daily_stops WHERE scope=0", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap(),
+                0
+            );
+        }
         let mut driver = Driver::from_start(&engine, start);
         enter_a(&mut driver);
         assert_eq!(driver.summary.control_state, "active");

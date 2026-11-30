@@ -95,7 +95,7 @@ impl Policy {
     ) -> Result<Option<i64>, Failure> {
         Ok(if self.stop(db, today)?.is_some() {
             Some(today)
-        } else if self.stop(db, close_day)?.is_some() {
+        } else if close_day != today && self.stop(db, close_day)?.is_some() {
             Some(close_day)
         } else {
             self.stopped_day
@@ -246,26 +246,44 @@ pub(super) fn transition_allows_entry(
     let mut policy = Policy::read(db, run)?.ok_or_else(|| Failure::new("storage"))?;
     policy.scope = 0;
     let today = open.div_euclid(DAY_MS);
-    // The paper run stores its paper stop. For live entry, only workspace stops during this Go
-    // can require automatic resumption. A fresh Go may start after a previous day's stop.
-    policy.stopped_day = db
-        .query_row(
-            "SELECT max(d.utc_day) FROM daily_stops d JOIN paper_runs r ON r.run_id=?1
-             WHERE d.scope=0 AND d.utc_day>=r.go_utc_ms/?2 AND d.utc_day<?3",
-            params![run, DAY_MS, today],
-            |row| row.get(0),
+    // Fold pre-Go results into the starting daily net, then retain crossings during this Go
+    // even if another settlement subsequently brings that day's result back within the limits.
+    let mut history = db
+        .prepare(
+            "WITH go AS (SELECT go_utc_ms AS start FROM paper_runs WHERE run_id=?1)
+         SELECT utc_day,NULL FROM daily_stops CROSS JOIN go
+         WHERE scope=0 AND utc_day>=go.start/?2 AND utc_day<?3
+         UNION ALL
+         SELECT s.close_day,sum(s.net) OVER (
+             PARTITION BY s.close_day
+             ORDER BY max(go.start,r.go_utc_ms+s.effective_virtual_ms),
+                      CASE WHEN r.go_utc_ms+s.effective_virtual_ms>go.start
+                           THEN s.settlement_id ELSE 0 END)
+         FROM paper_settlements s JOIN run_risk p USING(run_id)
+         JOIN paper_runs r USING(run_id) CROSS JOIN go
+         WHERE p.scope=0 AND s.close_day>=go.start/?2 AND s.close_day<?3
+         ORDER BY 1 DESC",
         )
         .map_err(paper_storage)?;
-    // The caller reaches this check only at a full opening that passed the worker's fences.
-    if policy.blocked_day(db, today, close_day, true)?.is_some() {
-        return Ok(false);
-    }
-    for day in [today, close_day] {
-        if policy.limits.reached(policy.settled(db, day)?).is_some() {
-            return Ok(false);
+    let mut days = history
+        .query(params![run, DAY_MS, today])
+        .map_err(paper_storage)?;
+    policy.stopped_day = None;
+    while let Some(row) = days.next().map_err(paper_storage)? {
+        let net: Option<i64> = row.get(1).map_err(paper_storage)?;
+        if net.is_none_or(|net| policy.limits.reached(net).is_some()) {
+            policy.stopped_day = Some(row.get(0).map_err(paper_storage)?);
+            break;
         }
     }
-    Ok(true)
+    // The caller reaches this check only at a full opening that passed the worker's fences.
+    Ok(policy.blocked_day(db, today, close_day, true)?.is_none()
+        && policy.limits.reached(policy.settled(db, today)?).is_none()
+        && (today == close_day
+            || policy
+                .limits
+                .reached(policy.settled(db, close_day)?)
+                .is_none()))
 }
 
 pub(super) fn settlement_frontier(db: &Connection, run: i64) -> Result<Option<i64>, Failure> {

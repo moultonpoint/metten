@@ -964,27 +964,26 @@ fn paper_qualification(
     opening_utc_ms: Option<i64>,
 ) -> Result<Option<crate::paper::Qualification>, crate::paper::Failure> {
     use crate::paper::{LEARNING_SCENARIO_REVISION, SIMULATION_MODEL};
-    // Reconciliation runs before the input payload. With an outstanding purchase,
-    // report_conflict may refer to that purchase even if the pending input is a settlement.
+    // Reconciliation can dispute the dispatched attempt before the settlement input runs.
+    // If both records could explain the conflict, exclude both markets.
     db.query_row(
         "SELECT r.run_id,m.source_market_id,r.quantity,r.minimum_price,r.maximum_price,s.held_quantity,s.net,
                 r.starting_balance,p.maximum_loss,p.profit_target,coalesce(p.resume_next_day,0)
          FROM paper_runs r JOIN paper_markets m USING(run_id)
          JOIN paper_settlements s USING(run_id,paper_market_id)
          LEFT JOIN run_risk p ON p.run_id=r.run_id
+         LEFT JOIN paper_markets disputed ON disputed.run_id=r.run_id
+           AND (r.error_code='report_conflict' OR (p.scope IS NULL AND r.error_code='input_conflict'))
+           AND disputed.source_market_id=json_extract(coalesce(r.pending_receipt,
+                 CASE WHEN r.completed_result='interrupted' THEN r.completed_receipt END),
+                 '$[5][1].source_market_id')
          WHERE r.strategy_version_id=?1 AND p.scope IS NOT 0
            AND r.simulation_model=?2 AND r.scenario_revision!=?3 AND s.held_quantity>0
            AND (?4 IS NULL OR s.effective_virtual_ms<=?4-r.go_utc_ms)
-           AND CASE
-               WHEN r.error_code IS 'report_conflict' AND EXISTS(
-                   SELECT 1 FROM paper_attempts a WHERE a.run_id=r.run_id
-                   AND a.state IN ('intent','dispatched','unknown')) THEN 0
-               WHEN r.error_code IS 'report_conflict' OR (p.scope IS NULL AND r.error_code IS 'input_conflict')
-               THEN coalesce(json_extract(coalesce(r.pending_receipt,
-                                 CASE WHEN r.completed_result='interrupted' THEN r.completed_receipt END),
-                                '$[5][1].source_market_id') != m.source_market_id,
-                             r.error_code IS NOT 'report_conflict')
-               ELSE 1 END
+           AND disputed.paper_market_id IS NOT m.paper_market_id
+           AND (r.error_code IS NOT 'report_conflict' OR disputed.paper_market_id IS NOT NULL
+                OR EXISTS(SELECT 1 FROM paper_attempts a
+                          WHERE a.run_id=r.run_id AND a.state IN ('dispatched','unknown')))
            AND NOT EXISTS(SELECT 1 FROM paper_attempts a
                           WHERE a.paper_market_id=m.paper_market_id
                             AND a.state IN ('intent','dispatched','unknown'))

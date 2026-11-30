@@ -294,7 +294,7 @@ impl Start {
             || self.scenario_revision.len() > 128
             || self.scenario_revision.capacity() > 128
             || self.go_utc_ms < 899000
-            || self.markets.is_empty()
+            || (self.markets.is_empty() && self.scenario_revision != OBSERVED_REVISION)
             || self.markets.len() > 2
             || self.markets.capacity() > 4
             || self.settlement_manifest.len() > 2
@@ -543,7 +543,7 @@ pub(crate) enum Job {
     Input(Box<Input>, bool),
     Control(i64, Control),
     Context(i64),
-    CheckSettlement(i64),
+    CheckSettlement(i64, Vec<SettlementManifestEntry>),
     #[cfg(test)]
     FixtureFunds(i64, LiveFunds),
 }
@@ -572,6 +572,9 @@ struct Run {
     participating: bool,
     last_value_transaction: u64,
     minimum_book_ms: u64,
+    /// Started before any market was known: markets arrive as the source owner discovers them
+    /// and the run continues until stopped, settling from final results supplied after close.
+    discovering: bool,
 }
 impl Owner {
     pub(crate) fn new() -> Self {
@@ -585,7 +588,7 @@ impl Owner {
         fence: &Arc<Mutex<Fence>>,
     ) -> Result<Reply, Failure> {
         let include_bindings = matches!(&job, Job::Start(..) | Job::Context(_));
-        let settlement_check = matches!(&job, Job::CheckSettlement(_));
+        let settlement_check = matches!(&job, Job::CheckSettlement(..));
         let mut created_context = false;
         // Only the run this job addresses may be closed by its failure. Before a Go's run id is
         // known it addresses only an open run with the same Go id; once the id is known, it
@@ -597,7 +600,7 @@ impl Owner {
                 .filter(|run| run.open && run.start.start_uuid == start.start_uuid)
                 .map(|run| run.id),
             Job::Input(input, _) => Some(input.context.run_id),
-            Job::Control(id, _) | Job::Context(id) | Job::CheckSettlement(id) => Some(*id),
+            Job::Control(id, _) | Job::Context(id) | Job::CheckSettlement(id, _) => Some(*id),
             #[cfg(test)]
             Job::FixtureFunds(id, _) => Some(*id),
         };
@@ -623,12 +626,21 @@ impl Owner {
                             .ok_or_else(|| Failure::new("storage"))?,
                     )
                     .map_err(|_| Failure::new("unsupported_input"))?;
-                    if rules.source_requirements().iter().any(|r| {
-                        r.source != strategy::Source::Kalshi
-                            || r.field != "buyable_ask"
-                            || r.startup_ms != 0
-                    }) {
-                        return Err(Failure::new("unsupported_input"));
+                    for r in rules.source_requirements() {
+                        if start.scenario_revision != OBSERVED_REVISION
+                            && (r.source != strategy::Source::Kalshi
+                                || r.field != "buyable_ask"
+                                || r.startup_ms != 0)
+                        {
+                            return Err(Failure::new("unsupported_input"));
+                        }
+                        // Observed paper cannot supply these (source profiles U5 and decision 7).
+                        if r.field == "settlement_reference" {
+                            return Err(Failure::new("settlement_reference_unavailable"));
+                        }
+                        if r.source == strategy::Source::Kraken && r.startup_ms > 0 {
+                            return Err(Failure::new("kraken_history_unavailable"));
+                        }
                     }
                     let (id, existing) = recorder.paper_prepare_id(&start.start_uuid, live)?;
                     target = Some(id);
@@ -750,13 +762,13 @@ impl Owner {
                     run.live_funds = Some(funds.valid_from..funds.valid_until);
                     (recorder.paper_summary(id)?, Some(run.context()))
                 }
-                Job::CheckSettlement(id) => {
+                Job::CheckSettlement(id, results) => {
                     if self.run.as_ref().is_some_and(|r| r.id == id && r.open) {
                         return Err(Failure::new("run_active"));
                     }
                     // A stopped run retries its purchase check before settling from the manifest.
                     reconcile(store, venue, Some(id), "no_outcome")?;
-                    (lock(store)?.paper_check_settlement(id)?, None)
+                    (lock(store)?.paper_check_settlement(id, results)?, None)
                 }
             };
             let recorder = lock(store)?;
@@ -791,6 +803,8 @@ impl Owner {
                 "busy",
                 "range",
                 "unsupported_input",
+                "settlement_reference_unavailable",
+                "kraken_history_unavailable",
                 "stale_run",
                 "run_active",
                 "stopped_context",
@@ -871,42 +885,16 @@ impl Run {
         rules: crate::ValidatedStrategy,
         live: bool,
     ) -> Result<Self, Failure> {
-        let mut bindings = Vec::new();
+        let discovering = start.markets.is_empty();
+        let requirements = rules.source_requirements();
+        let mut bindings = scoped_bindings(&requirements, None, 1);
         for market in &start.markets {
-            for requirement in rules.source_requirements() {
-                let sides = match requirement.side {
-                    Some(strategy::SourceSide::Fixed(side)) => vec![side],
-                    Some(strategy::SourceSide::Selected) => vec![Side::Yes, Side::No],
-                    None => return Err(Failure::new("unsupported_input")),
-                };
-                for side in sides {
-                    bindings.push(strategy::BindingDescriptor {
-                        binding_id: (bindings.len() + 1) as u32,
-                        input_id: requirement.input_id.clone(),
-                        scope: strategy::BindingScope::Contract {
-                            market_id: market.market_id.clone(),
-                            contract_id: market.contract_id.clone(),
-                            side,
-                        },
-                    });
-                }
-            }
+            let next = bindings.len() as u32 + 1;
+            bindings.extend(scoped_bindings(&requirements, Some(market), next));
         }
-        let caps = bindings
-            .iter()
-            .map(|b| {
-                (
-                    b.binding_id,
-                    sources::Capabilities {
-                        current: None,
-                        observations: None,
-                        history: None,
-                    },
-                )
-            })
-            .collect::<Vec<_>>();
-        let sources = sources::SourceState::new(&rules, &start.markets, &bindings, &caps)
-            .map_err(|_| Failure::new("unsupported_input"))?;
+        let sources =
+            sources::SourceState::new(&rules, &start.markets, &bindings, &granted(&bindings))
+                .map_err(|_| Failure::new("unsupported_input"))?;
         let evaluator = strategy::Evaluator::new(
             rules,
             strategy::RunContext {
@@ -934,6 +922,7 @@ impl Run {
             participating: false,
             last_value_transaction: 0,
             minimum_book_ms: 0,
+            discovering,
         })
     }
     fn context(&self) -> InputContext {
@@ -1065,7 +1054,7 @@ impl Run {
                     self.books.push(book.clone());
                 }
             }
-            let envelope = match &input.payload {
+            let mut envelope = match &input.payload {
                 Payload::Source(envelope) => envelope.clone(),
                 _ => sources::Envelope {
                     clock: sources::Clock {
@@ -1079,11 +1068,36 @@ impl Run {
                     event: sources::SourceEvent::Advance,
                 },
             };
+            // The engine numbers a discovered market's bindings from the strategy's requirements.
+            let mut registered = None;
+            if let sources::SourceEvent::RegisterMarket {
+                descriptor,
+                bindings,
+                capabilities,
+                ..
+            } = &mut envelope.event
+            {
+                let next = self
+                    .bindings
+                    .iter()
+                    .map(|b| b.binding_id)
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                *bindings = scoped_bindings(self.sources.requirements(), Some(descriptor), next);
+                *capabilities = granted(bindings);
+                registered = Some((descriptor.clone(), bindings.clone()));
+            }
             let previous = self.sources.token(sources::Stream::Book);
             let effect = self
                 .sources
                 .apply(envelope)
                 .map_err(|_| Failure::new("unavailable_evidence"))?;
+            if let Some((descriptor, bindings)) = registered {
+                recorder.paper_register_market(self.id, &descriptor)?;
+                self.bindings.extend(bindings);
+                self.start.markets.push(descriptor);
+            }
             if previous != self.sources.token(sources::Stream::Book) {
                 self.generation = self
                     .generation
@@ -1374,12 +1388,13 @@ impl Run {
                 }
             }
         }
-        if input.virtual_ms
-            >= self
-                .start
-                .markets
-                .last()
-                .map_or(0, |m| m.close_ms.max(0) as u64)
+        if !self.discovering
+            && input.virtual_ms
+                >= self
+                    .start
+                    .markets
+                    .last()
+                    .map_or(0, |m| m.close_ms.max(0) as u64)
         {
             self.open = false;
         }
@@ -1433,6 +1448,57 @@ impl Run {
         )?;
         Ok(())
     }
+}
+
+/// The run's bindings for one market's contract and market inputs, or (None) its underlying
+/// inputs, numbered from `next`. Scope follows the validated instrument, never a strategy name.
+fn scoped_bindings(
+    requirements: &[strategy::SourceRequirement],
+    market: Option<&strategy::MarketDescriptor>,
+    next: u32,
+) -> Vec<strategy::BindingDescriptor> {
+    let mut bindings = Vec::new();
+    for requirement in requirements {
+        let scopes = match (market, requirement.side) {
+            (None, None) if requirement.instrument == "btc_usd" => {
+                vec![strategy::BindingScope::Underlying]
+            }
+            (Some(m), None) if requirement.instrument == "current_market" => {
+                vec![strategy::BindingScope::Market {
+                    market_id: m.market_id.clone(),
+                }]
+            }
+            (Some(m), Some(side)) => match side {
+                strategy::SourceSide::Fixed(side) => vec![side],
+                strategy::SourceSide::Selected => vec![Side::Yes, Side::No],
+            }
+            .into_iter()
+            .map(|side| strategy::BindingScope::Contract {
+                market_id: m.market_id.clone(),
+                contract_id: m.contract_id.clone(),
+                side,
+            })
+            .collect(),
+            _ => vec![],
+        };
+        for scope in scopes {
+            bindings.push(strategy::BindingDescriptor {
+                binding_id: next + bindings.len() as u32,
+                input_id: requirement.input_id.clone(),
+                scope,
+            });
+        }
+    }
+    bindings
+}
+/// Paper trusts its caller's leases and coverage; a source that cannot supply them sends none.
+fn granted(bindings: &[strategy::BindingDescriptor]) -> Vec<(u32, sources::Capabilities)> {
+    let caps = sources::Capabilities {
+        current: None,
+        observations: None,
+        history: None,
+    };
+    bindings.iter().map(|b| (b.binding_id, caps)).collect()
 }
 
 impl Input {
@@ -1563,6 +1629,28 @@ impl Input {
                         json!(["boundary", market_id])
                     }
                     sources::SourceEvent::Advance => json!(["advance"]),
+                    sources::SourceEvent::RegisterMarket {
+                        descriptor: m,
+                        bindings,
+                        capabilities,
+                        ..
+                    } => {
+                        // The engine assigns bindings, so the receipt is the descriptor alone.
+                        if !bindings.is_empty() || !capabilities.is_empty() {
+                            return Err(invalid());
+                        }
+                        text(&m.series_id)?;
+                        text(&m.market_id)?;
+                        text(&m.contract_id)?;
+                        json!([
+                            "register",
+                            m.series_id,
+                            m.market_id,
+                            m.contract_id,
+                            m.open_ms.to_string(),
+                            m.close_ms.to_string()
+                        ])
+                    }
                     sources::SourceEvent::Update {
                         stream,
                         updates,

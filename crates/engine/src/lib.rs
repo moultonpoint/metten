@@ -699,7 +699,22 @@ impl Engine {
         }
     }
     pub fn paper_check_settlement(&self, run: i64) -> Result<paper::Reply, paper::Failure> {
-        self.paper_job(paper::Job::CheckSettlement(run), None)
+        self.paper_check_settlement_with(run, Vec::new())
+    }
+    /// Explicit settlement check of a stopped observed run with final results read after close.
+    pub fn paper_check_settlement_with(
+        &self,
+        run: i64,
+        results: Vec<paper::SettlementManifestEntry>,
+    ) -> Result<paper::Reply, paper::Failure> {
+        self.paper_job(paper::Job::CheckSettlement(run, results), None)
+    }
+    /// The open run's current binding catalog, including markets it has discovered.
+    pub fn paper_catalog(
+        &self,
+        run: i64,
+    ) -> Result<Vec<strategy::BindingDescriptor>, paper::Failure> {
+        Ok(self.paper_job(paper::Job::Context(run), None)?.bindings)
     }
     pub fn paper_summary(&self, run: i64) -> Result<paper::RunSummary, paper::Failure> {
         self.recorder

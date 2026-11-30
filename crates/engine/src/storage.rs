@@ -846,6 +846,21 @@ impl Recorder {
         self.paper_summary(id)
     }
 
+    /// Records a market an observed run discovered. Re-registering the same identity is a no-op.
+    pub(crate) fn paper_register_market(
+        &mut self,
+        run: i64,
+        market: &crate::strategy::MarketDescriptor,
+    ) -> Result<(), crate::paper::Failure> {
+        let tx = self.connection.transaction().map_err(paper_storage)?;
+        tx.execute("INSERT INTO paper_markets(run_id,source_market_id,source_contract_id,series_id,open_utc_ms,close_utc_ms,close_day,reason,summary) SELECT ?1,?2,?3,?4,go_utc_ms+?5,go_utc_ms+?6,(go_utc_ms+?6)/86400000,'prepared','{}' FROM paper_runs WHERE run_id=?1 ON CONFLICT(run_id,source_market_id) DO NOTHING",params![run,market.market_id,market.contract_id,market.series_id,market.open_ms,market.close_ms]).map_err(paper_storage)?;
+        let same: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM paper_markets m JOIN paper_runs r USING(run_id) WHERE m.run_id=?1 AND m.source_market_id=?2 AND m.source_contract_id=?3 AND m.series_id=?4 AND m.open_utc_ms=r.go_utc_ms+?5 AND m.close_utc_ms=r.go_utc_ms+?6)",params![run,market.market_id,market.contract_id,market.series_id,market.open_ms,market.close_ms],|r|r.get(0)).map_err(paper_storage)?;
+        if !same {
+            return Err(crate::paper::Failure::new("input_conflict"));
+        }
+        tx.commit().map_err(paper_storage)
+    }
+
     pub(crate) fn paper_begin_input(
         &mut self,
         run: i64,
@@ -1486,16 +1501,33 @@ impl Recorder {
         if (at as u64) < entry.available_ms {
             return Err(Failure::new("range"));
         }
-        let manifest: String = tx
+        let (manifest, revision): (String, String) = tx
             .query_row(
-                "SELECT settlement_manifest FROM paper_runs WHERE run_id=?1",
+                "SELECT settlement_manifest,scenario_revision FROM paper_runs WHERE run_id=?1",
                 [run],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(paper_storage)?;
         let manifest: Vec<crate::paper::SettlementManifestEntry> =
             serde_json::from_str(&manifest).map_err(|_| Failure::new("storage"))?;
-        if !manifest.contains(entry) {
+        // An observed run without a manifest settles from final results read after close.
+        let supplied = manifest.is_empty() && revision == crate::paper::OBSERVED_REVISION;
+        if !supplied && !manifest.contains(entry) {
+            return settlement_conflict(tx, run);
+        }
+        // A result conflicting with one already waiting for a purchase check is never chosen.
+        let waiting: Option<String> = tx
+            .query_row(
+                "SELECT json_extract(summary,'$.deferred_entry') FROM paper_markets
+                 WHERE run_id=?1 AND source_market_id=?2",
+                params![run, entry.source_market_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(paper_storage)?
+            .flatten();
+        let encoded = serde_json::to_string(entry).map_err(|_| Failure::new("range"))?;
+        if supplied && waiting.is_some_and(|waiting| waiting != encoded) {
             return settlement_conflict(tx, run);
         }
         let existing:Option<(String,String)>=tx.query_row("SELECT s.outcome_id,s.winning_side FROM paper_settlements s JOIN paper_markets m USING(run_id,paper_market_id) WHERE s.run_id=?1 AND m.source_market_id=?2",params![run,entry.source_market_id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(paper_storage)?;
@@ -1515,15 +1547,15 @@ impl Recorder {
         let checking:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM paper_attempts a JOIN paper_markets m USING(run_id,paper_market_id) WHERE m.run_id=?1 AND m.source_market_id=?2 AND a.state IN ('intent','dispatched','unknown'))",params![run,entry.source_market_id],|r|r.get(0)).map_err(paper_storage)?;
         if checking {
             tx.execute(
-                "UPDATE paper_markets SET summary=json_set(summary,'$.deferred_final_ms',coalesce(json_extract(summary,'$.deferred_final_ms'),?3))
+                "UPDATE paper_markets SET summary=json_set(summary,'$.deferred_final_ms',coalesce(json_extract(summary,'$.deferred_final_ms'),?3),'$.deferred_entry',?4)
                  WHERE run_id=?1 AND source_market_id=?2",
-                params![run, entry.source_market_id, at],
+                params![run, entry.source_market_id, at, encoded],
             )
             .map_err(paper_storage)?;
             return tx.commit().map_err(paper_storage);
         }
         tx.execute(
-            "UPDATE paper_markets SET summary=json_remove(summary,'$.deferred_final_ms')
+            "UPDATE paper_markets SET summary=json_remove(summary,'$.deferred_final_ms','$.deferred_entry')
              WHERE run_id=?1 AND source_market_id=?2 AND json_extract(summary,'$.deferred_final_ms') IS NOT NULL",
             params![run,entry.source_market_id],
         ).map_err(paper_storage)?;
@@ -1562,7 +1594,7 @@ impl Recorder {
         use crate::paper::{Failure, SettlementManifestEntry};
         let entries = {
             let mut statement = self.connection.prepare(
-                "SELECT r.run_id,m.source_market_id,r.settlement_manifest,r.virtual_frontier_ms
+                "SELECT r.run_id,m.source_market_id,r.settlement_manifest,r.virtual_frontier_ms,json_extract(m.summary,'$.deferred_entry')
                  FROM paper_markets m JOIN paper_runs r USING(run_id)
                  WHERE (?1 IS NULL OR r.run_id=?1) AND json_extract(m.summary,'$.deferred_final_ms') IS NOT NULL
                  AND NOT EXISTS(SELECT 1 FROM paper_attempts a WHERE a.paper_market_id=m.paper_market_id
@@ -1575,20 +1607,22 @@ impl Recorder {
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, i64>(3)?,
+                        row.get::<_, Option<String>>(4)?,
                     ))
                 })
                 .map_err(paper_storage)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(paper_storage)?
         };
-        for (run, market, manifest, frontier) in entries {
+        for (run, market, manifest, frontier, waiting) in entries {
             let manifest = serde_json::from_str::<Vec<SettlementManifestEntry>>(&manifest)
                 .map_err(|_| Failure::new("storage"))?;
-            let entry = manifest
-                .iter()
-                .find(|entry| entry.source_market_id == market)
-                .ok_or_else(|| Failure::new("storage"))?;
-            self.paper_settle(run, entry, at.max(frontier))?;
+            let entry = match manifest.into_iter().find(|e| e.source_market_id == market) {
+                Some(entry) => entry,
+                None => serde_json::from_str(&waiting.ok_or_else(|| Failure::new("storage"))?)
+                    .map_err(|_| Failure::new("storage"))?,
+            };
+            self.paper_settle(run, &entry, at.max(frontier))?;
         }
         Ok(())
     }
@@ -1624,9 +1658,12 @@ impl Recorder {
         self.connection.query_row("SELECT EXISTS(SELECT 1 FROM paper_attempts WHERE run_id=?1 AND state IN ('intent','dispatched','unknown'))", [run], |row| row.get(0)).map_err(paper_storage)
     }
 
+    /// Settles a stopped run's confirmed holdings from its manifest or, for an observed run, from
+    /// final results its caller read after close. Missing results leave holdings pending.
     pub(crate) fn paper_check_settlement(
         &mut self,
         run: i64,
+        results: Vec<crate::paper::SettlementManifestEntry>,
     ) -> Result<crate::paper::RunSummary, crate::paper::Failure> {
         use crate::paper::{Failure, SettlementManifestEntry};
         let summary = self.paper_summary(run)?;
@@ -1649,8 +1686,14 @@ impl Recorder {
         }
         let mut entries: Vec<SettlementManifestEntry> =
             serde_json::from_str(&manifest).map_err(|_| Failure::new("storage"))?;
-        if entries.len() > 2 {
+        if entries.len() > 2 || results.len() > 64 {
             return Err(Failure::new("resource_limit"));
+        }
+        if !results.is_empty() {
+            if !entries.is_empty() || summary.scenario_revision != crate::paper::OBSERVED_REVISION {
+                return Err(Failure::new("invalid_request"));
+            }
+            entries = results;
         }
         entries.sort_by_key(|entry| entry.available_ms);
         let live_frontier = risk::settlement_frontier(&self.connection, run)?;

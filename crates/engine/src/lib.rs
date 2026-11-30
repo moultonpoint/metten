@@ -1700,6 +1700,7 @@ mod tests {
             );
 
             start.start_uuid.replace_range(35.., "2");
+            start.go_utc_ms += 900000;
             start.auto_transition = true;
             start.settings.limits = Some(DailyLimits {
                 maximum_loss: 100 * DOLLAR,

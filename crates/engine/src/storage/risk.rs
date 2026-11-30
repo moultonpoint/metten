@@ -86,6 +86,23 @@ impl Policy {
         .map_err(paper_storage)
     }
 
+    fn blocked_day(
+        self,
+        db: &Connection,
+        today: i64,
+        close_day: i64,
+        safe_to_resume: bool,
+    ) -> Result<Option<i64>, Failure> {
+        Ok(if self.stop(db, today)?.is_some() {
+            Some(today)
+        } else if self.stop(db, close_day)?.is_some() {
+            Some(close_day)
+        } else {
+            self.stopped_day
+                .filter(|day| today <= *day || !self.limits.resume_next_day || !safe_to_resume)
+        })
+    }
+
     fn latch(self, db: &Connection, day: i64) -> Result<bool, Failure> {
         if let Some(reason) = self.limits.reached(self.settled(db, day)?) {
             db.execute(
@@ -228,10 +245,23 @@ pub(super) fn transition_allows_entry(
 ) -> Result<bool, Failure> {
     let mut policy = Policy::read(db, run)?.ok_or_else(|| Failure::new("storage"))?;
     policy.scope = 0;
-    for day in [open.div_euclid(DAY_MS), close_day] {
-        if policy.stop(db, day)?.is_some()
-            || policy.limits.reached(policy.settled(db, day)?).is_some()
-        {
+    let today = open.div_euclid(DAY_MS);
+    // The paper run stores its paper stop. For live entry, only workspace stops during this Go
+    // can require automatic resumption. A fresh Go may start after a previous day's stop.
+    policy.stopped_day = db
+        .query_row(
+            "SELECT max(d.utc_day) FROM daily_stops d JOIN paper_runs r ON r.run_id=?1
+             WHERE d.scope=0 AND d.utc_day>=r.go_utc_ms/?2 AND d.utc_day<?3",
+            params![run, DAY_MS, today],
+            |row| row.get(0),
+        )
+        .map_err(paper_storage)?;
+    // The caller reaches this check only at a full opening that passed the worker's fences.
+    if policy.blocked_day(db, today, close_day, true)?.is_some() {
+        return Ok(false);
+    }
+    for day in [today, close_day] {
+        if policy.limits.reached(policy.settled(db, day)?).is_some() {
             return Ok(false);
         }
     }
@@ -368,15 +398,7 @@ impl Recorder {
             params![run, market], |row| Ok((row.get(0)?,row.get(1)?)),
         ).map_err(paper_storage)?;
         let today = utc_day(go, at)?;
-        let blocked_day = if policy.stop(&tx, today)?.is_some() {
-            Some(today)
-        } else if policy.stop(&tx, close_day)?.is_some() {
-            Some(close_day)
-        } else {
-            policy
-                .stopped_day
-                .filter(|day| today <= *day || !policy.limits.resume_next_day || !safe_to_resume)
-        };
+        let blocked_day = policy.blocked_day(&tx, today, close_day, safe_to_resume)?;
         tx.execute(
             "UPDATE run_risk SET stopped_day=?2 WHERE run_id=?1",
             params![run, blocked_day],

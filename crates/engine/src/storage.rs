@@ -701,7 +701,7 @@ impl Recorder {
         &self,
         version: i64,
     ) -> Result<Option<crate::paper::Qualification>, crate::paper::Failure> {
-        paper_qualification(&self.connection, version)
+        paper_qualification(&self.connection, version, None)
     }
 
     pub(crate) fn paper_summary(
@@ -961,10 +961,11 @@ impl Recorder {
 fn paper_qualification(
     db: &Connection,
     version: i64,
+    opening_utc_ms: Option<i64>,
 ) -> Result<Option<crate::paper::Qualification>, crate::paper::Failure> {
     use crate::paper::{LEARNING_SCENARIO_REVISION, SIMULATION_MODEL};
-    // The run's report_conflict has no market identity. Without daily limits the recorder
-    // instead keeps input_conflict and the offending settlement in the interrupted receipt.
+    // Reconciliation runs before the input payload. With an outstanding purchase,
+    // report_conflict may refer to that purchase even if the pending input is a settlement.
     db.query_row(
         "SELECT r.run_id,m.source_market_id,r.quantity,r.minimum_price,r.maximum_price,s.held_quantity,s.net,
                 r.starting_balance,p.maximum_loss,p.profit_target,coalesce(p.resume_next_day,0)
@@ -973,19 +974,22 @@ fn paper_qualification(
          LEFT JOIN run_risk p ON p.run_id=r.run_id
          WHERE r.strategy_version_id=?1 AND p.scope IS NOT 0
            AND r.simulation_model=?2 AND r.scenario_revision!=?3 AND s.held_quantity>0
-           AND r.error_code IS NOT 'report_conflict'
-           AND NOT (p.scope IS NULL AND r.error_code IS 'input_conflict'
-                    AND json_extract(coalesce(r.pending_receipt,
-                              CASE WHEN r.completed_result='interrupted' THEN r.completed_receipt END),
-                             '$[5][0]') IS 'settlement'
-                    AND json_extract(coalesce(r.pending_receipt,
-                              CASE WHEN r.completed_result='interrupted' THEN r.completed_receipt END),
-                             '$[5][1].source_market_id') IS m.source_market_id)
+           AND (?4 IS NULL OR s.effective_virtual_ms<=?4-r.go_utc_ms)
+           AND CASE
+               WHEN r.error_code IS 'report_conflict' AND EXISTS(
+                   SELECT 1 FROM paper_attempts a WHERE a.run_id=r.run_id
+                   AND a.state IN ('intent','dispatched','unknown')) THEN 0
+               WHEN r.error_code IS 'report_conflict' OR (p.scope IS NULL AND r.error_code IS 'input_conflict')
+               THEN coalesce(json_extract(coalesce(r.pending_receipt,
+                                 CASE WHEN r.completed_result='interrupted' THEN r.completed_receipt END),
+                                '$[5][1].source_market_id') != m.source_market_id,
+                             r.error_code IS NOT 'report_conflict')
+               ELSE 1 END
            AND NOT EXISTS(SELECT 1 FROM paper_attempts a
                           WHERE a.paper_market_id=m.paper_market_id
                             AND a.state IN ('intent','dispatched','unknown'))
          ORDER BY r.run_id,m.paper_market_id LIMIT 1",
-        params![version, SIMULATION_MODEL, LEARNING_SCENARIO_REVISION],
+        params![version, SIMULATION_MODEL, LEARNING_SCENARIO_REVISION, opening_utc_ms],
         |r| {
             let amount = |i| r.get::<_, Option<i64>>(i).map(|value| value.map(|n| n.to_string()));
             Ok(crate::paper::Qualification {
@@ -1013,11 +1017,13 @@ fn record_transition_boundary(
     run: i64,
     market: &str,
 ) -> Result<(), crate::paper::Failure> {
+    use crate::paper::{LEARNING_SCENARIO_REVISION, SIMULATION_MODEL};
     let target = db
         .query_row(
             "SELECT r.strategy_version_id,m.paper_market_id,m.open_utc_ms,m.close_day
          FROM paper_runs r JOIN paper_markets m USING(run_id)
          WHERE r.run_id=?1 AND m.source_market_id=?2
+           AND r.simulation_model=?3 AND r.scenario_revision!=?4
            AND r.auto_transition=1 AND r.transition_market_id IS NULL AND r.error_code IS NULL
            AND r.control_state='active'
            AND NOT EXISTS(SELECT 1 FROM paper_attempts a
@@ -1026,7 +1032,7 @@ fn record_transition_boundary(
                           (a.state IN ('intent','dispatched','unknown')
                            OR (a.paper_market_id!=m.paper_market_id
                              AND a.state IN ('full','partial') AND s.settlement_id IS NULL)))",
-            params![run, market],
+            params![run, market, SIMULATION_MODEL, LEARNING_SCENARIO_REVISION],
             |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -1039,7 +1045,7 @@ fn record_transition_boundary(
         .optional()
         .map_err(paper_storage)?;
     if let Some((version, market, open, close_day)) = target
-        && paper_qualification(db, version)?.is_some()
+        && paper_qualification(db, version, Some(open))?.is_some()
         && risk::transition_allows_entry(db, run, open, close_day)?
     {
         db.execute(

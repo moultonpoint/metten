@@ -18,6 +18,8 @@ The four review corrections started at `19777b4` on `t3/next-github-issue`, with
 
 The fill-dispute and live-threshold follow-up started at `2c3bdb8` with only the untracked `.claude/` directory. The 2026-11-30 03:25:16 UTC remote lookup confirmed the same `origin/main` baseline, and the 03:33:51 UTC delivery lookup returned the same commit. This round read the same published instructions and local contracts, plus the code and tests from `178c732`. Both fixes use existing records in the recorder's qualification and daily-risk queries. No nested instructions applied.
 
+The same-day crossing follow-up started at `b7b1500` with only the untracked `.claude/` directory. Fresh `origin/main` lookups at 2026-11-30 03:45:19 and 03:52:57 UTC confirmed the same published guidance. This round consulted the published entry, verification, maintainability, code map, issue workflow and triage rules, plus the local product specification, ADR 0001, engine and paper contracts, implementation plan, and issue #11 and its closed blockers. No nested instructions applied. The recorder's existing transition query and resumption gate handle both thresholds.
+
 ## Acceptance evidence
 
 | Criterion | Local evidence |
@@ -60,9 +62,11 @@ The fill-dispute and stricter-limit tests failed on `2c3bdb8` with only the test
 
 An in-memory check of the history query confirmed that a crossing followed by recovery during this Go is retained, a crossing recovered before Go is excluded, and a fresh Go on the next trading day excludes the older day. Admission checks the stop and net result once when the opening and closing share a UTC day.
 
+With the old exclusive date predicate, `transition_after_reaching_authorized_live_limits_requires_next_day_resumption` recorded the same-day opening after recovery from either a loss-limit or profit-target crossing, running each recovery case first in turn. The corrected query blocks both and records the next full UTC-day opening only when the saved resumption setting is on.
+
 ## Local check results
 
-The source checks below ran on `4d2d5af3ae1689e00422a0e6cb98cb0a823be93a`. Earlier rounds ran the same suite on `178c7327e299f776e1e24947b70b208a4881e6fa`, `26b9a64e20b5fabdc79490787021e3c1aede888c` and `9436f275053eca8dda72ec82c7f58701b7ea9f5f`. This evidence record is a separate documentation commit.
+The source checks below ran on `60a9b903898d8d2bb7c02615166abc066b79cac5`. Earlier rounds checked `4d2d5af3ae1689e00422a0e6cb98cb0a823be93a`, `178c7327e299f776e1e24947b70b208a4881e6fa`, `26b9a64e20b5fabdc79490787021e3c1aede888c` and `9436f275053eca8dda72ec82c7f58701b7ea9f5f`. This evidence record is a separate documentation commit.
 
 | Command | Result |
 | --- | --- |
@@ -75,7 +79,8 @@ The source checks below ran on `4d2d5af3ae1689e00422a0e6cb98cb0a823be93a`. Earli
 | `python3 tests/check-staged.test.py` | 5 passed. |
 | `python3 tests/credential-runner.test.py` | 1 passed, with 8 self-check assertions reported. |
 | `python3 tests/paper-runner.test.py` | 7 passed. |
-| `PATH=/Users/connormoulton/.cargo/bin:$PATH npm run tauri build -- --bundles app --no-sign -- --locked` | Passed. Built one unsigned `Metten.app`. |
+| `PATH=/Users/connormoulton/.cargo/bin:$PATH npm run tauri build -- --bundles app --no-sign --locked` | Tauri rejected `--locked` at this position. |
+| `PATH=/Users/connormoulton/.cargo/bin:$PATH npm run tauri build -- --bundles app --no-sign -- --locked` | Passed. The second `--` forwards `--locked` to Cargo. Built one unsigned `Metten.app`. |
 | `python3 scripts/verify-paper.py target/release/bundle/macos/Metten.app` | Passed. Returned 9 native check markers and verified persisted SQLite after exit. |
 
 ## Proof limits
@@ -84,6 +89,6 @@ The bundle check is headless. The frontend tests use a controlled document. The 
 
 Packaged Paper Start always loads the embedded example, and IPC cannot select another scenario, so no strategy version can gain qualification in the packaged app today. Controlled engine tests are the only qualification evidence, and the current stored-revision denylist for the example must become an explicit provenance allowlist when paper runs can use observed market data. [Native Start](../../src-tauri/src/paper.rs#L189) · [Strict IPC decoder](../../crates/engine/src/paper.rs#L1879) · [Qualification query](../../crates/engine/src/storage.rs#L961)
 
-The recorder checks both the outstanding sent attempt and the retained settlement input because reconciliation can fail before processing that input. It excludes both candidate markets when both records could explain the conflict. A report conflict without either source of attribution still blocks qualification for the run. The daily-risk query uses prior trading-day results from the current Go's start day forward, including the settled net already present on that day. Both corrections use existing records. Previously recorded transition openings are immutable.
+The recorder checks both the outstanding sent attempt and the retained settlement input because reconciliation can fail before processing that input. It excludes both candidate markets when both records could explain the conflict. A report conflict without either source of attribution still blocks qualification for the run. The daily-risk query uses current and prior trading-day results from the current Go's start day forward, including the settled net already present on that day. Both corrections use existing records. Previously recorded transition openings are immutable.
 
 Two review findings were declined as known limits, both on the cautious side: they can remove a qualification, never grant one. A valid repeat of the qualifying market's settlement that arrives while a disputed fill on a later market is being reconciled is treated as a dispute on the qualifying market. A rejected settlement that names a market the run never scheduled is treated as unattributable, so the run-wide block applies. Neither can occur in the packaged app today; revisit both when paper runs use observed market data.

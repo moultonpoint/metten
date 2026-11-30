@@ -259,6 +259,13 @@ impl Trades {
     pub fn missed(&self, id: u64) -> bool {
         self.last.is_some_and(|(last, _)| id > last)
     }
+    /// A trade more than one ID past the last accepted one means trades in between were missed.
+    pub fn skipped(&self, id: u64) -> bool {
+        self.initialized
+            && self
+                .last
+                .is_some_and(|(last, _)| id > last.saturating_add(1))
+    }
     /// A heartbeat naming exactly the last accepted trade proves the quiet interval (decision 7).
     pub fn confirms(&self, id: u64) -> bool {
         self.last.is_some_and(|(last, _)| id == last)

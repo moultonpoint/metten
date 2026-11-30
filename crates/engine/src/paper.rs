@@ -294,7 +294,9 @@ impl Start {
             || self.scenario_revision.len() > 128
             || self.scenario_revision.capacity() > 128
             || self.go_utc_ms < 899000
-            || (self.markets.is_empty() && self.scenario_revision != OBSERVED_REVISION)
+            // Observed runs take on markets as discovered and settle only from supplied results.
+            || (self.markets.is_empty() != (self.scenario_revision == OBSERVED_REVISION))
+            || (self.scenario_revision == OBSERVED_REVISION && !self.settlement_manifest.is_empty())
             || self.markets.len() > 2
             || self.markets.capacity() > 4
             || self.settlement_manifest.len() > 2
@@ -473,13 +475,13 @@ fn conflict(
     }
 }
 
+const BOOK: usize = sources::Stream::Book as usize;
+const METADATA: usize = sources::Stream::Metadata as usize;
 #[derive(Clone, Copy, Debug)]
 pub struct InputContext {
     pub run_id: i64,
     pub generation: u64,
     pub last_value_transaction: u64,
-    pub book_token: sources::StreamToken,
-    pub metadata_token: sources::StreamToken,
     /// Every stream's current token, indexed by `sources::Stream as usize`.
     pub tokens: [sources::StreamToken; 6],
     /// When the run's current source state started; it changes only at a 12-hour rotation.
@@ -564,7 +566,8 @@ pub(crate) struct LiveFunds {
 struct Run {
     id: i64,
     generation: u64,
-    evaluator: strategy::Evaluator,
+    /// Empty only while a rotation replaces it: one evaluator's memory at a time.
+    evaluator: Option<strategy::Evaluator>,
     sources: sources::SourceState,
     start: Start,
     live: bool,
@@ -630,6 +633,16 @@ impl Owner {
                         if r.source == strategy::Source::Kraken && r.startup_ms > 0 {
                             return Err(Failure::new("kraken_history_unavailable"));
                         }
+                    }
+                    // Decision 10 rotates earlier when markets outgrow the catalog; too few
+                    // markets per rotation would leave little time entered.
+                    let requirements = rules.source_requirements();
+                    if start.scenario_revision == OBSERVED_REVISION
+                        && scoped_bindings(&requirements, None, 1).len()
+                            + 4 * market_bindings(&requirements)
+                            > strategy::BINDINGS
+                    {
+                        return Err(Failure::new("market_capacity"));
                     }
                     let (id, existing) = recorder.paper_prepare_id(&start.start_uuid, live)?;
                     target = Some(id);
@@ -724,7 +737,7 @@ impl Owner {
                     if matches!(control, Control::Resume) {
                         run.books.clear();
                         run.minimum_book_ms = run
-                            .evaluator
+                            .evaluator()?
                             .snapshot()
                             .evaluated_through_ms
                             .checked_add(1)
@@ -794,6 +807,7 @@ impl Owner {
                 "unsupported_input",
                 "settlement_reference_unavailable",
                 "kraken_history_unavailable",
+                "market_capacity",
                 "stale_run",
                 "run_active",
                 "stopped_context",
@@ -899,7 +913,7 @@ impl Run {
         Ok(Self {
             id,
             generation: 1,
-            evaluator,
+            evaluator: Some(evaluator),
             sources,
             start,
             live,
@@ -915,13 +929,16 @@ impl Run {
             epoch_ms: 0,
         })
     }
+    fn evaluator(&mut self) -> Result<&mut strategy::Evaluator, Failure> {
+        self.evaluator
+            .as_mut()
+            .ok_or_else(|| Failure::new("unavailable_evidence"))
+    }
     fn context(&self) -> InputContext {
         InputContext {
             run_id: self.id,
             generation: self.generation,
             last_value_transaction: self.last_value_transaction,
-            book_token: self.sources.token(sources::Stream::Book),
-            metadata_token: self.sources.token(sources::Stream::Metadata),
             tokens: [
                 sources::Stream::Book,
                 sources::Stream::Trades,
@@ -952,8 +969,8 @@ impl Run {
         fence: &Arc<Mutex<Fence>>,
     ) -> Result<(), Failure> {
         if input.context.generation != self.generation
-            || input.context.book_token != self.sources.token(sources::Stream::Book)
-            || input.context.metadata_token != self.sources.token(sources::Stream::Metadata)
+            || input.context.tokens[BOOK] != self.sources.token(sources::Stream::Book)
+            || input.context.tokens[METADATA] != self.sources.token(sources::Stream::Metadata)
         {
             return Err(Failure::new("stopped_context"));
         }
@@ -1054,26 +1071,26 @@ impl Run {
                     self.books.push(book.clone());
                 }
             }
+            // Decision 10: rotate about every 12 hours, or earlier when the next market's
+            // bindings would not fit the evaluator's catalog.
             let rotate = self.discovering
-                && input.virtual_ms >= self.epoch_ms.saturating_add(ROTATION_MS)
+                && (input.virtual_ms >= self.epoch_ms.saturating_add(ROTATION_MS)
+                    || self.bindings.len() + market_bindings(self.sources.requirements())
+                        > strategy::BINDINGS)
                 && matches!(&input.payload, Payload::Source(e)
                     if matches!(e.event, sources::SourceEvent::Boundary { .. }));
             if rotate {
-                let mut start = self.start.clone();
-                start.markets.clear();
-                let fresh = Run::new(
-                    self.id,
-                    start,
-                    saved_rules(&recorder, self.start.strategy_version_id)?,
-                    self.live,
-                )?;
+                let rules = saved_rules(&recorder, self.start.strategy_version_id)?;
+                // Release the old evaluator before allocating its replacement.
+                self.evaluator = None;
+                self.start.markets.clear();
+                let fresh = Run::new(self.id, self.start.clone(), rules, self.live)?;
                 self.sources = fresh.sources;
                 self.evaluator = fresh.evaluator;
-                self.evaluator
+                self.evaluator()?
                     .start_at(input.virtual_ms)
                     .map_err(|_| Failure::new("unavailable_evidence"))?;
                 self.bindings = fresh.bindings;
-                self.start.markets.clear();
                 self.books.clear();
                 self.generation = self
                     .generation
@@ -1099,7 +1116,7 @@ impl Run {
                         at_ms: input.virtual_ms,
                         receipt_ms: input.virtual_ms,
                         received_through_ms: input.virtual_ms,
-                        completed_frontier_ms: self.evaluator.snapshot().evaluated_through_ms,
+                        completed_frontier_ms: self.evaluator()?.snapshot().evaluated_through_ms,
                     },
                     provider_identity: None,
                     provider_time_utc: None,
@@ -1163,7 +1180,7 @@ impl Run {
                     _ => None,
                 })
             });
-            self.evaluator
+            self.evaluator()?
                 .begin(effect.batch)
                 .map_err(|_| Failure::new("unavailable_evidence"))?;
             let source_view = self
@@ -1213,7 +1230,7 @@ impl Run {
             let purchasable = objective.as_ref().is_some_and(|o| o.safeguards.allowed);
             let decision = loop {
                 match self
-                    .evaluator
+                    .evaluator()?
                     .process_slice(strategy::SliceControl::Continue, objective.clone())
                 {
                     strategy::SliceResult::Pending { .. } => {
@@ -1480,7 +1497,11 @@ impl Run {
         recorder.paper_complete_input(
             input,
             &canonical,
-            self.evaluator.snapshot().evaluated_through_ms as i64,
+            self.evaluator
+                .as_ref()
+                .ok_or_else(|| Failure::new("unavailable_evidence"))?
+                .snapshot()
+                .evaluated_through_ms as i64,
             state,
             transition_market,
         )?;
@@ -1507,10 +1528,21 @@ fn saved_rules(recorder: &Recorder, version: i64) -> Result<crate::ValidatedStra
         _ => Err(Failure::new("unsupported_input")),
     }
 }
-/// Decision 10: about every 12 hours a continuous observed run restarts its source state and
-/// evaluator at a market boundary, keeping the evaluator's catalog within its 128 markets and
-/// bindings. Warm-up restarts there; recorded history, daily results and provenance continue.
+/// Decision 10: about every 12 hours, earlier if the evaluator's binding catalog requires, a
+/// continuous observed run restarts its source state and evaluator at a market boundary.
+/// Warm-up restarts there; recorded history, daily results and provenance continue.
 const ROTATION_MS: u64 = 12 * 60 * 60 * 1000;
+/// How many bindings one discovered market adds to the run's catalog.
+fn market_bindings(requirements: &[strategy::SourceRequirement]) -> usize {
+    let market = strategy::MarketDescriptor {
+        series_id: String::new(),
+        market_id: String::new(),
+        contract_id: String::new(),
+        open_ms: 0,
+        close_ms: 0,
+    };
+    scoped_bindings(requirements, Some(&market), 1).len()
+}
 
 /// The run's bindings for one market's contract and market inputs, or (None) its underlying
 /// inputs, numbered from `next`. Scope follows the validated instrument, never a strategy name.
@@ -1569,8 +1601,8 @@ impl Input {
     pub(crate) fn revokes(&self, current: &InputContext, retired: &[String]) -> bool {
         if self.context.run_id != current.run_id
             || self.context.generation != current.generation
-            || self.context.book_token != current.book_token
-            || self.context.metadata_token != current.metadata_token
+            || self.context.tokens[BOOK] != current.tokens[BOOK]
+            || self.context.tokens[METADATA] != current.tokens[METADATA]
         {
             return false;
         }
@@ -1583,7 +1615,7 @@ impl Input {
                         state,
                     },
                 ..
-            }) => *token == current.book_token && *state != sources::Connection::Open,
+            }) => *token == current.tokens[BOOK] && *state != sources::Connection::Open,
             Payload::Source(sources::Envelope {
                 event:
                     sources::SourceEvent::Metadata {
@@ -1592,7 +1624,7 @@ impl Input {
                         verified: false,
                     },
                 ..
-            }) => *token == current.metadata_token && !retired.contains(market_id),
+            }) => *token == current.tokens[METADATA] && !retired.contains(market_id),
             _ => false,
         }
     }
@@ -1885,7 +1917,7 @@ pub struct ScenarioObservation {
     pub available_millionths: String,
     pub valid_until_ms: u64,
 }
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scenario {
     pub format: u8,

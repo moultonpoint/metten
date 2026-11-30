@@ -11,7 +11,7 @@ fn price(s: &str) -> Decimal {
 }
 #[path = "support/paper.rs"]
 mod fixture;
-use fixture::{Driver, saved, scenario};
+use fixture::{Driver, go, saved, scenario};
 
 const CURRENT: &str = "KXBTC15M-PAPER-CURRENT";
 const NEXT: &str = "KXBTC15M-PAPER-NEXT";
@@ -95,7 +95,7 @@ fn kalshi(driver: &mut Driver, at: u64, state: src::Connection) {
         at,
         src::SourceEvent::Connection {
             provider: src::Provider::Kalshi,
-            token: driver.context.book_token,
+            token: driver.context.tokens[src::Stream::Book as usize],
             state,
         },
     );
@@ -104,7 +104,7 @@ fn verify(driver: &mut Driver, at: u64, market: &str) {
     driver.source(
         at,
         src::SourceEvent::Metadata {
-            token: driver.context.metadata_token,
+            token: driver.context.tokens[src::Stream::Metadata as usize],
             market_id: market.into(),
             verified: true,
         },
@@ -156,7 +156,7 @@ fn send(driver: &mut Driver, at: u64, updates: Vec<src::BindingUpdate>) {
         at,
         src::SourceEvent::Update {
             stream: src::Stream::Book,
-            token: driver.context.book_token,
+            token: driver.context.tokens[src::Stream::Book as usize],
             updates,
             coverage: vec![],
         },
@@ -267,6 +267,11 @@ fn earlier_qualification_cannot_override_an_unsettled_holding() {
     driver.prepare();
     driver.input(61000, Payload::Book(driver.book(4_000_000)));
     driver.input(901000, Payload::Settlement(prior_settlement));
+    // An observed run continues until stopped; this one stops after its market.
+    engine
+        .paper_control(driver.context.run_id, Control::StopAfterMarket)
+        .unwrap();
+    driver.input(901000, Payload::Advance);
     let proof = engine
         .paper_qualification(start.strategy_version_id)
         .unwrap()
@@ -367,6 +372,51 @@ fn assert_settlement_conflict(limits: Option<DailyLimits>, dispute_later: bool) 
     driver.input(901000, Payload::Settlement(settlement));
     let proof = engine.paper_qualification(version).unwrap().unwrap();
     assert_eq!(proof.market_id, "KXBTC15M-PAPER-A");
+    if dispute_later {
+        // A supplied result conflicts only with one recorded for a holding: B is entered at its
+        // opening, remembers YES, buys NO at 25 and settles with its final result.
+        driver.source(
+            901000,
+            src::SourceEvent::Boundary {
+                market_id: "KXBTC15M-PAPER-B".into(),
+            },
+        );
+        send(
+            &mut driver,
+            911000,
+            update(
+                "KXBTC15M-PAPER-B",
+                "paper-b",
+                3,
+                "35",
+                "70",
+                Some(1),
+                2000000,
+            ),
+        );
+        send(
+            &mut driver,
+            962000,
+            update(
+                "KXBTC15M-PAPER-B",
+                "paper-b",
+                3,
+                "80",
+                "25",
+                Some(2),
+                2000000,
+            ),
+        );
+        let book = Book {
+            source_market_id: "KXBTC15M-PAPER-B".into(),
+            source_contract_id: "paper-b".into(),
+            binding_id: 4,
+            ..book_a(&driver, 2, 962000)
+        };
+        driver.input(962000, Payload::Book(book));
+        driver.input(1801000, Payload::Settlement(disputed.clone()));
+        assert!(!driver.summary.pending_holdings);
+    }
 
     let conflict = SettlementManifestEntry {
         winning_side: No,
@@ -884,14 +934,20 @@ fn automatic_transition_records_only_an_authorized_full_opening_after_qualificat
             let engine = Engine::open(&path).unwrap();
             assert!(
                 engine
-                    .paper_check_settlement(run)
+                    .paper_check_settlement_with(run, vec![settlement.clone()])
                     .unwrap()
                     .summary
                     .transition_market
                     .is_none()
             );
             assert!(engine.paper_qualification(version).unwrap().is_some());
-            assert!(engine.paper_start(start.clone()).unwrap().context.is_none());
+            assert!(
+                engine
+                    .paper_start(go(start.clone()))
+                    .unwrap()
+                    .context
+                    .is_none()
+            );
             assert_eq!(
                 engine.paper_input(old_opening).unwrap_err().code,
                 "stopped_context"
@@ -983,10 +1039,10 @@ fn automatic_transition_records_only_an_authorized_full_opening_after_qualificat
             let mut changed = start.clone();
             changed.auto_transition = false;
             assert_eq!(
-                engine.paper_start(changed).unwrap_err().code,
+                engine.paper_start(go(changed)).unwrap_err().code,
                 "input_conflict"
             );
-            assert!(engine.paper_start(start).unwrap().context.is_none());
+            assert!(engine.paper_start(go(start)).unwrap().context.is_none());
         }
     }
 }
@@ -1007,7 +1063,7 @@ fn revocation_rejected_before_it_is_applied_keeps_purchases_blocked_until_resume
                 frontier(&driver),
                 src::SourceEvent::Connection {
                     provider: src::Provider::Kalshi,
-                    token: driver.context.book_token,
+                    token: driver.context.tokens[src::Stream::Book as usize],
                     state: src::Connection::Disconnected,
                 },
             ),
@@ -1065,7 +1121,7 @@ fn applying_a_different_loss_never_clears_a_refused_disconnect() {
             frontier(&driver),
             src::SourceEvent::Connection {
                 provider: src::Provider::Kalshi,
-                token: driver.context.book_token,
+                token: driver.context.tokens[src::Stream::Book as usize],
                 state: src::Connection::Disconnected,
             },
         ),
@@ -1076,7 +1132,7 @@ fn applying_a_different_loss_never_clears_a_refused_disconnect() {
     driver.source(
         61100,
         src::SourceEvent::Metadata {
-            token: driver.context.metadata_token,
+            token: driver.context.tokens[src::Stream::Metadata as usize],
             market_id: NEXT.into(),
             verified: false,
         },
@@ -1393,7 +1449,7 @@ fn user_pause_stop_and_quit_win_over_source_recovery() {
             frontier(&driver),
             src::SourceEvent::Connection {
                 provider: src::Provider::Kalshi,
-                token: driver.context.book_token,
+                token: driver.context.tokens[src::Stream::Book as usize],
                 state: src::Connection::Open,
             },
         ),
@@ -1416,19 +1472,19 @@ fn stale_results_are_refused_without_consuming_the_ordinal_and_unknown_or_mixed_
     // CURRENT closed at 1000 and was retired; NEXT is current.
     let retired_update = src::SourceEvent::Update {
         stream: src::Stream::Book,
-        token: driver.context.book_token,
+        token: driver.context.tokens[src::Stream::Book as usize],
         updates: update(CURRENT, "paper-current", 1, "35", "70", Some(1), 1000000),
         coverage: vec![],
     };
     let retired_metadata = src::SourceEvent::Metadata {
-        token: driver.context.metadata_token,
+        token: driver.context.tokens[src::Stream::Metadata as usize],
         market_id: CURRENT.into(),
         verified: true,
     };
     // Coverage alone for a retired binding is late too.
     let retired_coverage = src::SourceEvent::Update {
         stream: src::Stream::Book,
-        token: driver.context.book_token,
+        token: driver.context.tokens[src::Stream::Book as usize],
         updates: vec![],
         coverage: vec![coverage(1)],
     };
@@ -1461,7 +1517,7 @@ fn stale_results_are_refused_without_consuming_the_ordinal_and_unknown_or_mixed_
     assert!(attempts(&path).is_empty());
     // A late unverified result for the retired market is stale, not a source loss.
     let late = src::SourceEvent::Metadata {
-        token: driver.context.metadata_token,
+        token: driver.context.tokens[src::Stream::Metadata as usize],
         market_id: CURRENT.into(),
         verified: false,
     };
@@ -1474,18 +1530,18 @@ fn stale_results_are_refused_without_consuming_the_ordinal_and_unknown_or_mixed_
     // An unknown market, or a batch mixing a retired and a current or unknown binding (in values
     // or coverage), still stops the run.
     let unknown = |driver: &Driver| src::SourceEvent::Metadata {
-        token: driver.context.metadata_token,
+        token: driver.context.tokens[src::Stream::Metadata as usize],
         market_id: "KXBTC15M-PAPER-UNKNOWN".into(),
         verified: true,
     };
     let unknown_loss = |driver: &Driver| src::SourceEvent::Metadata {
-        token: driver.context.metadata_token,
+        token: driver.context.tokens[src::Stream::Metadata as usize],
         market_id: "KXBTC15M-PAPER-UNKNOWN".into(),
         verified: false,
     };
     let retired_values = |driver: &Driver, binding: u32| src::SourceEvent::Update {
         stream: src::Stream::Book,
-        token: driver.context.book_token,
+        token: driver.context.tokens[src::Stream::Book as usize],
         updates: update(CURRENT, "paper-current", 1, "35", "70", Some(1), 1000000),
         coverage: vec![coverage(binding)],
     };
@@ -1494,7 +1550,7 @@ fn stale_results_are_refused_without_consuming_the_ordinal_and_unknown_or_mixed_
     // A descriptor naming the retired market on a current (3) or unknown (99) binding id.
     let mislabelled = |driver: &Driver, yes_id: u32| src::SourceEvent::Update {
         stream: src::Stream::Book,
-        token: driver.context.book_token,
+        token: driver.context.tokens[src::Stream::Book as usize],
         updates: update(
             CURRENT,
             "paper-current",
@@ -1510,7 +1566,7 @@ fn stale_results_are_refused_without_consuming_the_ordinal_and_unknown_or_mixed_
     let unknown_id = |driver: &Driver| mislabelled(driver, 99);
     let unknown_update = |driver: &Driver| src::SourceEvent::Update {
         stream: src::Stream::Book,
-        token: driver.context.book_token,
+        token: driver.context.tokens[src::Stream::Book as usize],
         updates: update(
             "KXBTC15M-PAPER-UNKNOWN",
             "paper-unknown",
@@ -1527,7 +1583,7 @@ fn stale_results_are_refused_without_consuming_the_ordinal_and_unknown_or_mixed_
         updates.extend(update(NEXT, "paper-next", 3, "80", "25", Some(2), 1000000));
         src::SourceEvent::Update {
             stream: src::Stream::Book,
-            token: driver.context.book_token,
+            token: driver.context.tokens[src::Stream::Book as usize],
             updates,
             coverage: vec![],
         }

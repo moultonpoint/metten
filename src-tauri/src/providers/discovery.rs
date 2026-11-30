@@ -322,12 +322,14 @@ pub async fn revalidate(
         _charge: charge,
     })
 }
-/// One market's final result from its Get Market reply, read after close. It is known only once
-/// Kalshi reports the market finalized with a yes or no result; anything else (open, determined
-/// but not final, void or unknown) keeps the holding pending, never an invented win or loss.
+/// One market's final result from its Get Market reply, read at `now_utc` after close. It is known
+/// only once Kalshi reports that same market, closed by then, finalized with a yes or no result;
+/// anything else (open, determined but not final, void or unknown) keeps the holding pending,
+/// never an invented win or loss.
 pub fn final_result(
     bytes: &[u8],
     ticker: &str,
+    now_utc: i64,
 ) -> Result<Option<metten_engine::strategy::Side>, Failure> {
     #[derive(Deserialize)]
     struct Reply<'a> {
@@ -337,11 +339,12 @@ pub fn final_result(
     #[derive(Deserialize)]
     struct Row<'a> {
         ticker: &'a str,
+        close_time: &'a str,
         status: &'a str,
         result: Option<&'a str>,
     }
     let row = decode::<Reply<'_>>(bytes)?.market;
-    if row.ticker != ticker {
+    if row.ticker != ticker || utc_ms(row.close_time)? > now_utc {
         return Err(Failure::Protocol);
     }
     use metten_engine::strategy::Side;
@@ -601,10 +604,11 @@ mod tests {
         assert!(none.is_none());
         let reply = |status: &str, result: &str| {
             format!(
-                r#"{{"market":{{"ticker":"KXBTC15M-M","status":"{status}","result":"{result}","floor_strike":1}}}}"#
+                r#"{{"market":{{"ticker":"KXBTC15M-M","close_time":"1970-01-01T00:30:00Z","status":"{status}","result":"{result}","floor_strike":1}}}}"#
             )
         };
         use metten_engine::strategy::Side;
+        const CLOSE: i64 = 1_800_000;
         for (status, result, want) in [
             ("finalized", "yes", Some(Side::Yes)),
             ("settled", "no", Some(Side::No)),
@@ -614,13 +618,22 @@ mod tests {
             ("finalized", "", None),
         ] {
             assert_eq!(
-                final_result(reply(status, result).as_bytes(), "KXBTC15M-M").unwrap(),
+                final_result(reply(status, result).as_bytes(), "KXBTC15M-M", CLOSE).unwrap(),
                 want,
                 "{status} {result}"
             );
         }
-        assert!(final_result(reply("finalized", "yes").as_bytes(), "KXBTC15M-N").is_err());
-        assert!(final_result(b"{}", "KXBTC15M-M").is_err());
+        // Another market's reply, or one whose close is after the read, settles nothing.
+        assert!(final_result(reply("finalized", "yes").as_bytes(), "KXBTC15M-N", CLOSE).is_err());
+        assert!(
+            final_result(
+                reply("finalized", "yes").as_bytes(),
+                "KXBTC15M-M",
+                CLOSE - 1
+            )
+            .is_err()
+        );
+        assert!(final_result(b"{}", "KXBTC15M-M", CLOSE).is_err());
     }
 
     #[test]

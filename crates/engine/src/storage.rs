@@ -788,14 +788,16 @@ impl Recorder {
                     .map_err(paper_storage)?
                     .collect::<rusqlite::Result<Vec<_>>>()
                     .map_err(paper_storage)?;
-                if saved.len() != start.markets.len()
-                    || saved.iter().zip(&start.markets).any(|(saved, market)| {
-                        saved.0 != market.market_id
-                            || saved.1 != market.contract_id
-                            || saved.2 != market.series_id
-                            || saved.3 != market.open_ms
-                            || saved.4 != market.close_ms
-                    })
+                // An observed run's markets were discovered after Go, so its Go names none.
+                if start.scenario_revision != crate::paper::OBSERVED_REVISION
+                    && (saved.len() != start.markets.len()
+                        || saved.iter().zip(&start.markets).any(|(saved, market)| {
+                            saved.0 != market.market_id
+                                || saved.1 != market.contract_id
+                                || saved.2 != market.series_id
+                                || saved.3 != market.open_ms
+                                || saved.4 != market.close_ms
+                        }))
                 {
                     return Err(Failure::new("input_conflict"));
                 }
@@ -1527,8 +1529,15 @@ impl Recorder {
             .map_err(paper_storage)?
             .flatten();
         let encoded = serde_json::to_string(entry).map_err(|_| Failure::new("range"))?;
-        if supplied && waiting.is_some_and(|waiting| waiting != encoded) {
-            return settlement_conflict(tx, run);
+        // A re-read of the same outcome is not a conflict, whenever it was read.
+        if supplied && let Some(waiting) = waiting {
+            let waiting: crate::paper::SettlementManifestEntry =
+                serde_json::from_str(&waiting).map_err(|_| Failure::new("storage"))?;
+            if (&waiting.outcome_id, waiting.winning_side)
+                != (&entry.outcome_id, entry.winning_side)
+            {
+                return settlement_conflict(tx, run);
+            }
         }
         let existing:Option<(String,String)>=tx.query_row("SELECT s.outcome_id,s.winning_side FROM paper_settlements s JOIN paper_markets m USING(run_id,paper_market_id) WHERE s.run_id=?1 AND m.source_market_id=?2",params![run,entry.source_market_id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(paper_storage)?;
         let winner = if entry.winning_side == crate::strategy::Side::Yes {
@@ -1574,7 +1583,7 @@ impl Recorder {
             .checked_sub(cost)
             .and_then(|n| n.checked_sub(fee))
             .ok_or_else(|| Failure::new("range"))?;
-        tx.execute("INSERT INTO paper_settlements(run_id,paper_market_id,outcome_id,outcome_revision,winning_side,effective_virtual_ms,held_quantity,payout,net,close_day) VALUES(?1,?2,?3,'synthetic_final_v1',?4,?5,?6,?7,?8,?9)",params![run,market,entry.outcome_id,winner,at,quantity,payment,net,day]).map_err(paper_storage)?;
+        tx.execute("INSERT INTO paper_settlements(run_id,paper_market_id,outcome_id,outcome_revision,winning_side,effective_virtual_ms,held_quantity,payout,net,close_day) VALUES(?1,?2,?3,?10,?4,?5,?6,?7,?8,?9)",params![run,market,entry.outcome_id,winner,at,quantity,payment,net,day,if supplied {"kalshi_final_v1"} else {"synthetic_final_v1"}]).map_err(paper_storage)?;
         tx.execute("UPDATE paper_runs SET cash=cash+?2,virtual_frontier_ms=max(virtual_frontier_ms,?3),revision=revision+1 WHERE run_id=?1",params![run,payment,at]).map_err(paper_storage)?;
         risk::settled(&tx, run, day, at)?;
         tx.execute(
@@ -1651,6 +1660,42 @@ impl Recorder {
         ))
     }
 
+    /// Up to 64 markets of `run` with a confirmed holding and no settlement that closed by
+    /// `through_ms` after Go, oldest first: (market, contract, close ms after Go).
+    pub(crate) fn paper_unsettled(
+        &self,
+        run: i64,
+        through_ms: i64,
+    ) -> Result<Vec<(String, String, u64)>, crate::paper::Failure> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT m.source_market_id,m.source_contract_id,m.close_utc_ms-r.go_utc_ms
+                 FROM paper_markets m JOIN paper_runs r USING(run_id)
+                 WHERE m.run_id=?1 AND m.close_utc_ms-r.go_utc_ms<=?2
+                   AND EXISTS(SELECT 1 FROM paper_attempts a WHERE a.paper_market_id=m.paper_market_id
+                              AND a.state IN ('full','partial') AND a.filled_quantity>0)
+                   AND NOT EXISTS(SELECT 1 FROM paper_settlements s
+                                  WHERE s.run_id=m.run_id AND s.paper_market_id=m.paper_market_id)
+                 ORDER BY m.paper_market_id LIMIT 64",
+            )
+            .map_err(paper_storage)?;
+        statement
+            .query_map(params![run, through_ms], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)?))
+            })
+            .map_err(paper_storage)?
+            .map(|row| {
+                let (market, contract, close) = row.map_err(paper_storage)?;
+                Ok((
+                    market,
+                    contract,
+                    u64::try_from(close).map_err(|_| crate::paper::Failure::new("range"))?,
+                ))
+            })
+            .collect()
+    }
+
     pub(crate) fn paper_has_unconfirmed_purchase(
         &self,
         run: i64,
@@ -1673,6 +1718,8 @@ impl Recorder {
         if summary.control_state != "stopped" {
             return Err(Failure::new("run_active"));
         }
+        // A result that waited for a purchase check settles now that the check has finished.
+        self.paper_apply_deferred(Some(run), 0)?;
         let manifest: String = self
             .connection
             .query_row(

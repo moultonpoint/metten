@@ -55,7 +55,7 @@ export function paperMoney(amount: string): string {
   return `${value < 0n ? '−' : ''}$${magnitude / 100000000n}.${fraction}`;
 }
 /** A run's recorded data origin and clock, as Now and History label them. */
-export function paperOrigin(origin: string): string {
+export function paperOrigin(origin?: string): string {
   return origin === 'observed_kalshi' ? 'Observed Kalshi market data · real-time clock' : 'Built-in synthetic example · 20× clock';
 }
 export function paperFailure(failure: unknown): string {
@@ -73,6 +73,7 @@ export function paperFailure(failure: unknown): string {
     coinbase_disconnected: 'This strategy reads Coinbase. Connect Coinbase in Sources first.', kraken_disconnected: 'This strategy reads Kraken. Connect Kraken in Sources first.',
     settlement_reference_unavailable: 'Observed paper cannot supply the market settlement reference. Choose a version that does not read it.',
     kraken_history_unavailable: 'Kraken supplies only its latest price, not history. Choose a version without a Kraken lookback.',
+    market_capacity: 'This version reads too many inputs per market for observed paper to keep at least four markets between restarts. Choose a version with fewer market inputs.',
     sources_unavailable: 'Observed market data is unavailable in this workspace.',
     input_conflict: 'Conflicting paper input was refused. Purchases are stopped.', input_gap: 'A required paper input is missing. Purchases are stopped.', quitting: 'The application is stopping.',
   };

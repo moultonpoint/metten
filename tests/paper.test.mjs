@@ -413,7 +413,7 @@ test('Go names the observed-data blocker, and Now and History label each run ori
   const observed = run({ scenario_revision: 'observed_kalshi_btc15m_v1' });
   const h = await harness(t, { paper(args) {
     if (args.operation === 'snapshot') return current ? snapshot(current, { origin: 'observed_kalshi', clock_multiplier: '1' }) : snapshot(null);
-    if (args.operation === 'history') return history(current ? [receipt({ scenario_revision: 'observed_kalshi_btc15m_v1' }), receipt({ run_id: '0', paper_market_id: '1', scenario_revision: 'controlled_learning_v1' })] : []);
+    if (args.operation === 'history') return history(current ? [receipt({ origin: 'observed_kalshi' }), receipt({ run_id: '0', paper_market_id: '1', origin: 'synthetic_controlled' })] : []);
     starts.push(args);
     throw { code: 'coinbase_disconnected' };
   } });
@@ -429,4 +429,31 @@ test('Go names the observed-data blocker, and Now and History label each run ori
   const entries = h.element('paper-history').children.map(item => item.children[0].textContent);
   assert.match(entries[0], /Run 1 · Observed Kalshi market data · real-time clock/);
   assert.match(entries[1], /Run 0 · Built-in synthetic example · 20× clock/);
+});
+
+test('a definite Go refusal unlocks the settings; an uncertain outcome keeps the same Go', async t => {
+  const starts = [];
+  let refusal = 'kalshi_disconnected';
+  const h = await harness(t, { paper(args) {
+    if (args.operation === 'snapshot') return snapshot(null);
+    if (args.operation === 'history') return history([]);
+    starts.push(args);
+    throw { code: refusal };
+  } });
+  await open(h); h.element('paper-version').value = '1'; h.element('paper-version').handlers.change();
+  // After each definite refusal the next Go is a new request built from the edited settings.
+  for (const [index, code] of ['kalshi_disconnected', 'kraken_history_unavailable', 'market_capacity'].entries()) {
+    refusal = code;
+    h.element('paper-quantity').value = String(index + 1);
+    h.click('paper-go'); await h.flush();
+    assert.equal(starts[index].settings.quantity, String(index + 1));
+    assert.equal(h.element('paper-settings').disabled, false, code);
+  }
+  refusal = 'unconfirmed';
+  h.element('paper-quantity').value = '4';
+  h.click('paper-go'); await h.flush();
+  assert.equal(h.element('paper-settings').disabled, true);
+  h.element('paper-quantity').value = '5';
+  h.click('paper-go'); await h.flush();
+  assert.equal(JSON.stringify(starts[4]), JSON.stringify(starts[3]));
 });

@@ -38,7 +38,7 @@ fn register(driver: &mut Driver, at: u64, n: u64) {
     driver.source(
         at,
         src::SourceEvent::RegisterMarket {
-            token: driver.context.metadata_token,
+            token: driver.context.tokens[src::Stream::Metadata as usize],
             descriptor: rules::MarketDescriptor {
                 series_id: "btc15m".into(),
                 market_id: market(n),
@@ -53,7 +53,7 @@ fn register(driver: &mut Driver, at: u64, n: u64) {
     driver.source(
         at,
         src::SourceEvent::Metadata {
-            token: driver.context.metadata_token,
+            token: driver.context.tokens[src::Stream::Metadata as usize],
             market_id: market(n),
             verified: true,
         },
@@ -92,7 +92,7 @@ fn asks(driver: &mut Driver, at: u64, n: u64, yes: &str, no: &str, number: Optio
         at,
         src::SourceEvent::Update {
             stream: src::Stream::Book,
-            token: driver.context.book_token,
+            token: driver.context.tokens[src::Stream::Book as usize],
             updates,
             coverage: vec![],
         },
@@ -138,7 +138,7 @@ fn buy_in_market_one(driver: &mut Driver) {
         0,
         src::SourceEvent::Connection {
             provider: src::Provider::Kalshi,
-            token: driver.context.book_token,
+            token: driver.context.tokens[src::Stream::Book as usize],
             state: src::Connection::Open,
         },
     );
@@ -201,9 +201,94 @@ fn observed_run_takes_on_discovered_markets_and_settles_from_final_results() {
         .unwrap();
     assert_eq!(settled.payout.as_deref(), Some("1000000000"));
     assert_eq!(settled.winning_side.as_deref(), Some("no"));
+    // The settlement is labeled by the run's origin, not as a synthetic outcome.
+    let db = rusqlite::Connection::open(dir.path().join("paper.sqlite")).unwrap();
+    let revision: String = db
+        .query_row("SELECT outcome_revision FROM paper_settlements", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(revision, "kalshi_final_v1");
     // Past every registered market's close the observed run keeps waiting for the next one.
     driver.input(open(3) + 1000, Payload::Advance);
     assert_ne!(driver.summary.control_state, "stopped");
+}
+
+/// An observed Go names no markets and carries no synthetic manifest: markets arrive only as
+/// discovered and results only as inputs supplied after close.
+#[test]
+fn observed_go_refuses_scripted_markets_or_a_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+    let scripted = scenario(saved(&engine));
+    let mut with_markets = observed(&engine);
+    with_markets.markets = scripted.markets.clone();
+    assert_eq!(engine.paper_start(with_markets).unwrap_err().code, "range");
+    let mut with_manifest = observed(&engine);
+    with_manifest.settlement_manifest = scripted.settlement_manifest;
+    assert_eq!(engine.paper_start(with_manifest).unwrap_err().code, "range");
+    assert!(engine.paper_latest().unwrap().is_none());
+}
+
+/// Decision 10 rotates earlier when markets outgrow the evaluator's 128 bindings; Go refuses a
+/// strategy that would fit fewer than four markets per rotation.
+#[test]
+fn go_refuses_a_strategy_fitting_fewer_than_four_markets() {
+    let go = |asks: usize| {
+        let inputs: Vec<_> = (0..asks)
+            .map(|i| format!(r#"{{"id":"ask_{i}","source":"kalshi","instrument":"current_contract","field":"buyable_ask","unit":"contract_cents","side":"selected_side"}}"#))
+            .collect();
+        let text = format!(
+            r#"{{"format":2,"name":"Wide","inputs":[{}],"purchase_options":[{{"id":"buy","side":{{"type":"fixed","side":"yes"}},"when":{{"type":"compare","left":{{"reference":"ask_0"}},"comparison":"at_most","right":{{"value":"30","unit":"contract_cents"}}}}}}]}}"#,
+            inputs.join(",")
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+        let mut start = observed(&engine);
+        start.strategy_version_id = save(&engine, &text);
+        engine.paper_start(start).map(|_| ()).map_err(|e| e.code)
+    };
+    // 16 selected-side inputs bind 32 per market: exactly four fit. 17 bind 34.
+    assert_eq!(go(16), Ok(()));
+    assert_eq!(go(17), Err("market_capacity"));
+}
+
+/// The settlement scan reads the recorder, not the newest history page: a holding older than
+/// 50 newer participated markets is still listed until it settles.
+#[test]
+fn the_unsettled_scan_reaches_past_fifty_newer_markets() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("paper.sqlite");
+    let engine = Engine::open(&path).unwrap();
+    let mut driver = Driver::from_start(&engine, observed(&engine));
+    buy_in_market_one(&mut driver);
+    let run = driver.context.run_id;
+    // Fifty-one later participated markets, recorded directly: stepping them would cost the
+    // debug evaluator a step per millisecond.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    for n in 2..=52 {
+        db.execute(
+            "INSERT INTO paper_markets(run_id,source_market_id,source_contract_id,series_id,open_utc_ms,close_utc_ms,close_day,participated,reason,summary)
+             SELECT ?1,?2,?3,'btc15m',go_utc_ms+?4,go_utc_ms+?4+900000,(go_utc_ms+?4+900000)/86400000,1,'prepared','{}' FROM paper_runs WHERE run_id=?1",
+            rusqlite::params![run, market(n), format!("contract-{n}"), open(n) as i64],
+        )
+        .unwrap();
+    }
+    let page = engine.paper_history(Some(run), None).unwrap();
+    assert!(page.markets.iter().all(|m| m.source_market_id != market(1)));
+    let later = (open(53) + WINDOW) as i64;
+    let unsettled = engine.paper_unsettled(run, later).unwrap();
+    assert_eq!(
+        unsettled,
+        [(market(1), "contract-1".to_string(), open(1) + WINDOW)]
+    );
+    // Not yet closed by the scan's time: not listed.
+    assert!(
+        engine
+            .paper_unsettled(run, (open(1) + WINDOW - 1) as i64)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -413,7 +498,7 @@ fn observed_inputs_warm_up_before_entry() {
     let mut driver = Driver::from_start(&engine, start);
     for provider in [src::Provider::Kalshi, src::Provider::Coinbase] {
         let token = if provider == src::Provider::Kalshi {
-            driver.context.book_token
+            driver.context.tokens[src::Stream::Book as usize]
         } else {
             driver.context.tokens[src::Stream::Coinbase as usize]
         };
@@ -460,7 +545,7 @@ fn observed_inputs_warm_up_before_entry() {
             at,
             src::SourceEvent::Update {
                 stream: src::Stream::Metadata,
-                token: driver.context.metadata_token,
+                token: driver.context.tokens[src::Stream::Metadata as usize],
                 updates: vec![value(
                     find(&catalog, "opening", Some(&m)),
                     rules::RuleUnit::UsdPerBtc,
@@ -480,7 +565,7 @@ fn observed_inputs_warm_up_before_entry() {
             at,
             src::SourceEvent::Update {
                 stream: src::Stream::Book,
-                token: driver.context.book_token,
+                token: driver.context.tokens[src::Stream::Book as usize],
                 updates: asks,
                 coverage: vec![],
             },
@@ -616,7 +701,10 @@ fn a_continuous_run_rolls_over_at_midnight_and_rotates_after_twelve_hours() {
     driver.input(open(48) - 10_000, Payload::Advance);
     let before = driver.context;
     prepared(&mut driver, 48);
-    assert_ne!(driver.context.book_token, before.book_token);
+    assert_ne!(
+        driver.context.tokens[src::Stream::Book as usize],
+        before.tokens[src::Stream::Book as usize]
+    );
     assert!(driver.context.generation > before.generation);
     assert!(!participated(&engine, run, 48));
     // The fresh state connects and prepares again; the next full market is entered.
@@ -624,7 +712,7 @@ fn a_continuous_run_rolls_over_at_midnight_and_rotates_after_twelve_hours() {
         open(48) + 1000,
         src::SourceEvent::Connection {
             provider: src::Provider::Kalshi,
-            token: driver.context.book_token,
+            token: driver.context.tokens[src::Stream::Book as usize],
             state: src::Connection::Open,
         },
     );

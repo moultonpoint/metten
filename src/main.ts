@@ -354,7 +354,7 @@ function paperControls() {
   if (run && paperSettings.disabled && !paperStartRequest) {
     paperVersion.value = run.strategy_version_id;
     if (paperVersion.value !== run.strategy_version_id) { const option = document.createElement('option'); option.value = run.strategy_version_id; option.textContent = `Version ${run.strategy_version_id} · current run`; paperVersion.append(option); paperVersion.value = run.strategy_version_id; }
-    element<HTMLSelectElement>('paper-origin').value = run.scenario_revision === 'observed_kalshi_btc15m_v1' ? 'observed' : 'example';
+    element<HTMLSelectElement>('paper-origin').value = paperSnapshot?.origin === 'observed_kalshi' ? 'observed' : 'example';
     element<HTMLInputElement>('paper-quantity').value = run.quantity;
     element<HTMLInputElement>('paper-minimum').value = run.minimum_price;
     element<HTMLInputElement>('paper-maximum').value = run.maximum_price;
@@ -449,7 +449,7 @@ function renderPaperHistory() {
     }
     node.receipt = receipt;
     const view = paperReceipt(receipt);
-    node.button.textContent = `Run ${receipt.run_id} · ${paperOrigin(receipt.scenario_revision === 'observed_kalshi_btc15m_v1' ? 'observed_kalshi' : 'synthetic_controlled')} · ${receipt.source_market_id}\n${view.title}${receipt.settled_net === null ? '' : '\nNet ' + paperMoney(receipt.settled_net)}`;
+    node.button.textContent = `Run ${receipt.run_id} · ${paperOrigin(receipt.origin)} · ${receipt.source_market_id}\n${view.title}${receipt.settled_net === null ? '' : '\nNet ' + paperMoney(receipt.settled_net)}`;
     node.button.ariaPressed = String(paperSelection?.run_id === receipt.run_id && paperSelection.paper_market_id === receipt.paper_market_id);
     nodes.set(key, node);
   }
@@ -571,7 +571,8 @@ async function paperAction(request: PaperRequest) {
   } catch (failure) {
     if (generation !== paperActionGeneration) return;
     ++paperResponseEpoch;
-    if (request.operation === 'start' && failure && typeof failure === 'object' && 'code' in failure && ['range', 'invalid_request', 'unsupported_input', 'run_active'].includes(String(failure.code))) paperStartRequest = null;
+    // A definite refusal frees the settings; only an uncertain outcome keeps the same Go to retry.
+    if (request.operation === 'start' && failure && typeof failure === 'object' && 'code' in failure && !['busy', 'storage', 'unconfirmed'].includes(String(failure.code))) paperStartRequest = null;
     if (visibility === paperVisibilityGeneration && paperPanel.open && !document.hidden) { paperRequestError = paperFailure(failure); announce('paper-error', paperRequestError); }
   } finally {
     if (generation === paperActionGeneration) { paperActionPending = false; paperHistoryKey = ''; paperControls(); requestPaperRead('summary'); }

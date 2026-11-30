@@ -103,7 +103,7 @@ use metten_engine::{Engine, StrategyRequest, StrategyResponse};
 use metten_engine::{sources as src, strategy as rules};
 #[path = "support/paper.rs"]
 mod fixture;
-use fixture::{Driver, saved, scenario};
+use fixture::{Driver, go, saved, scenario};
 
 #[test]
 fn settled_builtin_example_does_not_qualify() {
@@ -167,7 +167,10 @@ fn run_provenance_is_immutable_after_start() {
     let driver = Driver::from_start(&engine, scenario(version));
     let mut relabeled = scenario(version);
     relabeled.scenario_revision = OBSERVED_REVISION.into();
-    assert!(engine.paper_start(relabeled).is_err());
+    assert_eq!(
+        engine.paper_start(go(relabeled)).unwrap_err().code,
+        "input_conflict"
+    );
     let summary = engine.paper_summary(driver.context.run_id).unwrap();
     assert_eq!(summary.scenario_revision, "controlled_learning_v1");
     assert!(engine.paper_qualification(version).unwrap().is_none());
@@ -504,7 +507,7 @@ fn public_engine_reconnect_never_regrants_a_spent_book() {
             at,
             src::SourceEvent::Connection {
                 provider: src::Provider::Kalshi,
-                token: driver.context.book_token,
+                token: driver.context.tokens[src::Stream::Book as usize],
                 state,
             },
         );
@@ -512,7 +515,7 @@ fn public_engine_reconnect_never_regrants_a_spent_book() {
     driver.source(
         61200,
         src::SourceEvent::Metadata {
-            token: driver.context.metadata_token,
+            token: driver.context.tokens[src::Stream::Metadata as usize],
             market_id: "KXBTC15M-PAPER-NEXT".into(),
             verified: true,
         },
@@ -1103,7 +1106,7 @@ fn public_engine_retry_checks_live_event_token_and_owned_input_capacity_before_r
         0,
         src::SourceEvent::Connection {
             provider: src::Provider::Kalshi,
-            token: first.context.book_token,
+            token: first.context.tokens[src::Stream::Book as usize],
             state: src::Connection::Open,
         },
     );
@@ -1112,7 +1115,7 @@ fn public_engine_retry_checks_live_event_token_and_owned_input_capacity_before_r
     if let Payload::Source(envelope) = &mut forged.payload
         && let src::SourceEvent::Connection { token, .. } = &mut envelope.event
     {
-        *token = second.context.book_token;
+        *token = second.context.tokens[src::Stream::Book as usize];
     }
     assert_eq!(a.paper_input(forged).unwrap_err().code, "stopped_context");
     assert_eq!(a.paper_input(accepted).unwrap().summary, summary);
@@ -1290,7 +1293,7 @@ fn failed_retry_of_the_open_runs_own_go_id_still_fences_that_run() {
             provider_time_utc: None,
             event: src::SourceEvent::Connection {
                 provider: src::Provider::Kalshi,
-                token: context.book_token,
+                token: context.tokens[src::Stream::Book as usize],
                 state: src::Connection::Open,
             },
         }),

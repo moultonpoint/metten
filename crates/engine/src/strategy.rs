@@ -19,6 +19,8 @@ impl Side {
 const SCALE: i128 = 1_000_000;
 const LIMIT: i128 = 1_000_000_000_000_000_000_000_000;
 const RESERVE: usize = 8 * 1024 * 1024;
+/// An evaluator's binding catalog never shrinks; a run that outgrows it starts a new one.
+pub const BINDINGS: usize = 128;
 const MEMORY_LIMIT: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -5084,7 +5086,7 @@ fn add_binding_to(
     }) {
         return Err(evidence("unregistered_binding"));
     }
-    if raw.len() >= 128 {
+    if raw.len() >= BINDINGS {
         return Err(evidence("resource_limit"));
     }
     vector_growth(raw);

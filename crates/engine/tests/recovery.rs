@@ -287,10 +287,20 @@ fn settlement_waits_for_an_uncertain_retry_and_pays_the_final_holding_once() {
     let market = receipt(&engine, run);
     assert_eq!(market.filled_quantity.as_deref(), Some("4"));
     assert_eq!(market.attempt_state.as_deref(), Some("dispatched"));
+    let result = scenario(1).settlement_manifest.remove(0);
+    driver.input(901000, Payload::Settlement(result.clone()));
+    // Read again later with the same outcome, the waiting result is not a conflict.
     driver.input(
-        901000,
-        Payload::Settlement(scenario(1).settlement_manifest.remove(0)),
+        901500,
+        Payload::Settlement(SettlementManifestEntry {
+            available_ms: 901500,
+            ..result
+        }),
     );
+    assert_eq!(driver.summary.error_code, None);
+    // The observed run continues until stopped; it stops after its market, still checking.
+    engine.paper_control(run, Control::StopAfterMarket).unwrap();
+    driver.input(901500, Payload::Advance);
     assert_eq!(driver.summary.control_state, "unresolved");
     assert_eq!(driver.summary.cash, "9894750000");
     assert!(driver.summary.pending_holdings);
@@ -396,7 +406,7 @@ fn unconfirmed_partial_retry_through_a_reconnect_is_never_resent_then_completes_
             at,
             src::SourceEvent::Connection {
                 provider: src::Provider::Kalshi,
-                token: driver.context.book_token,
+                token: driver.context.tokens[src::Stream::Book as usize],
                 state,
             },
         );
@@ -405,7 +415,7 @@ fn unconfirmed_partial_retry_through_a_reconnect_is_never_resent_then_completes_
     driver.source(
         62300,
         src::SourceEvent::Metadata {
-            token: driver.context.metadata_token,
+            token: driver.context.tokens[src::Stream::Metadata as usize],
             market_id: "KXBTC15M-PAPER-NEXT".into(),
             verified: true,
         },

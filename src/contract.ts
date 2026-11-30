@@ -69,7 +69,8 @@ export interface PaperReceipt {
   participated: boolean;
   risk_block: string | null;
   run_id: string; strategy_version_id: string; paper_market_id: string; source_market_id: string; source_contract_id: string; series_id: string;
-  scenario_revision: string; open_utc_ms: string; close_utc_ms: string; close_day: string; reason: string; primary_witness: PaperWitness | null; purchase_check: { evaluated_at_ms: string; offered_price: string | null; minimum_price: string; maximum_price: string; available_funds: string; required_debit: string | null } | null; more_evidence: boolean; requested_quantity: string;
+  /** Present in history pages: the run's recorded data origin. */
+  origin?: PaperOrigin; open_utc_ms: string; close_utc_ms: string; close_day: string; reason: string; primary_witness: PaperWitness | null; purchase_check: { evaluated_at_ms: string; offered_price: string | null; minimum_price: string; maximum_price: string; available_funds: string; required_debit: string | null } | null; more_evidence: boolean; requested_quantity: string;
   attempt_state: 'intent' | 'dispatched' | 'full' | 'partial' | 'zero' | 'canceled' | 'unknown' | null; attempt_count: string;
   side: string | null; price: string | null; available_millionths: string | null; attempt_virtual_ms: string | null;
   filled_quantity: string | null; cost: string | null; fee: string | null; debit: string | null; payout: string | null;

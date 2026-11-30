@@ -58,17 +58,25 @@ pub struct SourceWorker {
     sids: [Option<u32>; 6],
     #[cfg(test)]
     pub(super) lease: Option<u64>,
-    /// Last frame per provider proving its feed connected and in sequence (decision 7); for
-    /// Coinbase only a heartbeat naming the last trade counts.
-    heard: [Option<u64>; 3],
-    results: Arc<std::sync::Mutex<Results>>,
+    paper: Arc<std::sync::Mutex<Paper>>,
     _base_charge: Arc<tokio::sync::OwnedSemaphorePermit>,
 }
-/// Final results the observed paper run wants and those read after close (bounded).
+/// Accepted changes a stream may hold for the observed paper run between its reads.
+const PAPER_CHANGES: usize = 128;
+/// What an observed paper run reads beside the published view, under one lock with the worker.
 #[derive(Default)]
-pub struct Results {
+pub struct Paper {
+    /// Markets whose final results the run wants, in a fair read order, and those read after close.
     wanted: Vec<String>,
     found: Vec<(String, metten_engine::strategy::Side)>,
+    /// Per stream, the last frame proving it connected and in sequence (decision 7), in worker ms;
+    /// for Coinbase only a heartbeat naming the last trade counts.
+    heard: [Option<u64>; 6],
+    /// Every accepted change since the last read, oldest first, at most `PAPER_CHANGES` per stream.
+    changes: Vec<(usize, Vec<crate::paper::FrameValue>)>,
+    counts: [usize; 6],
+    /// A stream dropped a change (overflow) or the clock was rebased since the last read.
+    lost: [bool; 6],
 }
 impl SourceWorker {
     pub fn new(
@@ -116,8 +124,7 @@ impl SourceWorker {
             sids: [None; 6],
             #[cfg(test)]
             lease: None,
-            heard: [None; 3],
-            results: Arc::default(),
+            paper: Arc::default(),
         })
     }
     #[cfg(test)]
@@ -158,8 +165,8 @@ impl SourceWorker {
                 .snapshot(at)
                 .map_err(|_| Failure::InvalidRequest)?,
             fences: self.links.clone(),
-            heard: self.heard,
-            results: self.results.clone(),
+            paper: self.paper.clone(),
+            epoch: self.epoch,
             epochs: self.gates.each_ref().map(|g| g.load(Ordering::SeqCst)),
             gates: self.gates.clone(),
             _charge: charge,
@@ -378,7 +385,7 @@ impl SourceWorker {
         let enabled = self.enabled;
         let blocked = &mut self.blocked;
         let schedule = self.schedule.clone();
-        let heard = &mut self.heard[item.provider.index()];
+        let paper = &self.paper;
         let mut accepted = None;
         let mut emit = |event| {
             if !item.fence.current(item.generation) {
@@ -647,13 +654,34 @@ impl SourceWorker {
             } else {
                 None
             };
-            let hears = matches!(event, wire::Event::Heartbeat)
-                || (item.provider != Provider::Coinbase && matches!(event, wire::Event::Prices(_)));
+            let heard = match (&event, item.provider) {
+                (wire::Event::Heartbeat, Provider::Coinbase) => {
+                    Some(metten_engine::sources::Stream::Coinbase as usize)
+                }
+                (wire::Event::Heartbeat, Provider::Kraken) => {
+                    Some(metten_engine::sources::Stream::Kraken as usize)
+                }
+                (wire::Event::Prices(p), provider) if provider != Provider::Coinbase => {
+                    Some(p.stream as usize)
+                }
+                _ => None,
+            };
+            let change = paper_change(&event);
             accepted =
                 apply_source_event(state, number, event, &tokens, clock, lease, &mut consume)?
                     .or(accepted);
-            if hears {
-                *heard = Some(receipt);
+            if let Ok(mut paper) = paper.lock() {
+                if let Some(stream) = heard {
+                    paper.heard[stream] = Some(receipt);
+                }
+                if let Some((stream, values)) = change {
+                    if paper.counts[stream] == PAPER_CHANGES {
+                        paper.lost[stream] = true;
+                    } else {
+                        paper.counts[stream] += 1;
+                        paper.changes.push((stream, values));
+                    }
+                }
             }
             if let Some(progress) = &item.progress {
                 progress.send_modify(|p| {
@@ -800,8 +828,8 @@ pub struct SourceView {
     fences: [Option<(Fence, u64)>; 3],
     epochs: [u64; 6],
     gates: [Arc<AtomicU64>; 6],
-    heard: [Option<u64>; 3],
-    results: Arc<std::sync::Mutex<Results>>,
+    paper: Arc<std::sync::Mutex<Paper>>,
+    epoch: Instant,
     _charge: tokio::sync::OwnedSemaphorePermit,
 }
 pub fn source_name(source: metten_engine::strategy::Source) -> &'static str {
@@ -1330,47 +1358,57 @@ impl SourceView {
             Ok(self.details[stream as usize].as_ref())
         }
     }
-    /// Asks the metadata task to read these markets' final results after close.
+    /// Asks the metadata task to read these markets' final results after close. Markets still
+    /// wanted keep their place in the read rotation; new ones join at its end.
     pub fn want_results(&self, tickers: &[String]) {
-        if let Ok(mut results) = self.results.lock() {
-            results.wanted = tickers.iter().take(8).cloned().collect();
+        if let Ok(mut paper) = self.paper.lock() {
+            paper.wanted.retain(|t| tickers.contains(t));
+            for ticker in tickers {
+                if !paper.wanted.contains(ticker) && paper.wanted.len() < 64 {
+                    paper.wanted.push(ticker.clone());
+                }
+            }
         }
     }
-    pub fn final_results(&self) -> Vec<(String, metten_engine::strategy::Side)> {
-        self.results
-            .lock()
-            .map(|r| r.found.clone())
-            .unwrap_or_default()
-    }
-    /// The published facts an observed paper run translates, with source times in UTC ms.
+    /// The published facts an observed paper run translates, with every accepted change since the
+    /// last read. Times are UTC ms on the source owner's clock, the same clock as `now_utc`.
     pub fn paper_frame(&self) -> Result<crate::paper::Frame, Failure> {
-        use metten_engine::strategy::{BindingScope, Side, Source};
+        use metten_engine::sources::{Connection, Stream};
+        use metten_engine::strategy::{BindingScope, Source};
+        let mut paper = self.paper.lock().map_err(|_| Failure::Stopped)?;
+        // Checked under the lock: a revocation before any change read here is visible now.
         let snapshot = self.snapshot()?;
         let utc = |ms: i64| self.epoch_utc_ms.saturating_add(ms);
-        let open = |source| {
-            snapshot
-                .sources
-                .iter()
-                .any(|(s, c)| *s == source && *c == metten_engine::sources::Connection::Open)
+        // A named source is open on its own access: connected, enabled and its stream not blocked.
+        let open = |source: Source, stream: Stream| {
+            self.enabled[source as usize]
+                && !self.blocked[stream as usize]
+                && snapshot
+                    .sources
+                    .iter()
+                    .any(|(s, c)| *s == source && *c == Connection::Open)
         };
-        let value = |field: &str, market: &str| {
+        let reference = |market: &str| {
             snapshot.bindings.iter().find_map(|b| {
-                (b.requirement.field == field
+                (b.requirement.field == "opening_reference"
                     && matches!(&b.binding.scope, BindingScope::Market { market_id } if market_id == market))
                 .then_some(b.value)
                 .flatten()
             })
         };
+        paper.counts = [0; 6];
         Ok(crate::paper::Frame {
+            now_utc: utc(i64::try_from(self.epoch.elapsed().as_millis())
+                .map_err(|_| Failure::Unavailable)?),
             open: [
-                Source::Kalshi,
-                Source::Brti,
-                Source::Coinbase,
-                Source::Kraken,
-            ]
-            .map(open),
-            heard_utc: self.heard.map(|h| h.map(|ms| utc(ms as i64))),
+                open(Source::Kalshi, Stream::Book),
+                open(Source::Brti, Stream::Brti),
+                open(Source::Coinbase, Stream::Coinbase),
+                open(Source::Kraken, Stream::Kraken),
+            ],
+            heard_utc: paper.heard.map(|h| h.map(|ms| utc(ms as i64))),
             epochs: self.epochs,
+            lost: std::mem::take(&mut paper.lost),
             markets: snapshot
                 .markets
                 .iter()
@@ -1379,45 +1417,11 @@ impl SourceView {
                     contract: m.descriptor.contract_id.clone(),
                     open_utc: utc(m.descriptor.open_ms),
                     verified: m.verified,
-                    opening: value("opening_reference", &m.descriptor.market_id),
+                    opening: reference(&m.descriptor.market_id),
                 })
                 .collect(),
-            values: snapshot
-                .bindings
-                .iter()
-                .filter(|b| b.initialized && b.requirement.instrument != "current_market")
-                .filter_map(|b| {
-                    let (market, side) = match &b.binding.scope {
-                        BindingScope::Contract {
-                            market_id, side, ..
-                        } => (Some(market_id.clone()), Some(*side)),
-                        _ => (None, None),
-                    };
-                    // The quantity shown at the bound best price: [yes bid, no bid, yes ask, no ask].
-                    let quantity = match (b.requirement.field.as_str(), &market, side) {
-                        (field @ ("bid" | "buyable_ask"), Some(market), Some(side)) => {
-                            self.market_details.get(market).and_then(|d| match &d[0] {
-                                Some(wire::Details::Book { quantities, .. }) => {
-                                    quantities[usize::from(field == "buyable_ask") * 2
-                                        + usize::from(side == Side::No)]
-                                }
-                                _ => None,
-                            })
-                        }
-                        _ => None,
-                    };
-                    Some(crate::paper::FrameValue {
-                        source: b.requirement.source,
-                        field: b.requirement.field.clone(),
-                        side,
-                        market,
-                        value: b.value?,
-                        quantity,
-                        identity: b.provider_identity.clone().unwrap_or_default(),
-                    })
-                })
-                .collect(),
-            results: self.final_results(),
+            changes: std::mem::take(&mut paper.changes),
+            results: paper.found.clone(),
         })
     }
     pub fn snapshot(&self) -> Result<&metten_engine::sources::SourceSnapshot, Failure> {
@@ -1450,8 +1454,17 @@ impl SourceWorker {
             .invalidate(metten_engine::sources::Scope::Market, loss.reason, at, None)
             .map_err(|_| Failure::Protocol)?;
         let _ = effect;
-        if let Some(epoch) = loss.epoch {
+        if let Some(epoch) = loss.epoch
+            && epoch != self.epoch_utc_ms
+        {
             self.epoch_utc_ms = epoch;
+            // Rebased receipt times prove nothing: paper freshness and coverage start again.
+            if let Ok(mut paper) = self.paper.lock() {
+                paper.heard = [None; 6];
+                paper.changes.clear();
+                paper.counts = [0; 6];
+                paper.lost = [true; 6];
+            }
         }
         if loss.terminal {
             for stream in MARKET_STREAMS {
@@ -1516,6 +1529,51 @@ fn engine_provider(provider: Provider) -> metten_engine::sources::Provider {
         Provider::Kraken => metten_engine::sources::Provider::Kraken,
     }
 }
+/// An accepted price event as the observed paper run reads it: (stream, values), with the
+/// quantity shown at each bound book price.
+fn paper_change(event: &wire::Event) -> Option<(usize, Vec<crate::paper::FrameValue>)> {
+    use metten_engine::strategy::Side;
+    let wire::Event::Prices(p) = event else {
+        return None;
+    };
+    let values = p
+        .readings
+        .iter()
+        .filter_map(|r| {
+            // The quantity at a bound best price: [yes bid, no bid, yes ask, no ask].
+            let quantity = match (&p.details, r.field, r.side) {
+                (
+                    Some(wire::Details::Book { quantities, .. }),
+                    "bid" | "buyable_ask",
+                    Some(side),
+                ) => {
+                    quantities
+                        [usize::from(r.field == "buyable_ask") * 2 + usize::from(side == Side::No)]
+                }
+                _ => None,
+            };
+            Some(crate::paper::FrameValue {
+                source: stream_source(p.stream),
+                field: r.field,
+                side: r.side,
+                market: p.market.clone(),
+                value: r.value?,
+                quantity,
+                identity: p.identity.clone(),
+            })
+        })
+        .collect();
+    Some((p.stream as usize, values))
+}
+fn stream_source(stream: metten_engine::sources::Stream) -> metten_engine::strategy::Source {
+    use metten_engine::{sources::Stream, strategy::Source};
+    match stream {
+        Stream::Book | Stream::Trades | Stream::Metadata => Source::Kalshi,
+        Stream::Brti => Source::Brti,
+        Stream::Coinbase => Source::Coinbase,
+        Stream::Kraken => Source::Kraken,
+    }
+}
 fn apply_source_event(
     state: &mut metten_engine::sources::SourceState,
     number: &mut u64,
@@ -1525,10 +1583,7 @@ fn apply_source_event(
     lease: Option<u64>,
     consume: &mut impl FnMut(metten_engine::sources::SourceEffect) -> Result<(), Failure>,
 ) -> Result<Option<Instant>, Failure> {
-    use metten_engine::{
-        sources::*,
-        strategy::{BindingScope, Source},
-    };
+    use metten_engine::{sources::*, strategy::BindingScope};
     let at = clock.at_ms;
     match event {
         wire::Event::Heartbeat | wire::Event::ControlAcknowledged(_) => Ok(None),
@@ -1571,12 +1626,7 @@ fn apply_source_event(
                 return Err(Failure::Stopped);
             }
             let view = state.snapshot(at).map_err(|_| Failure::Protocol)?;
-            let source = match prices.stream {
-                Stream::Book | Stream::Trades | Stream::Metadata => Source::Kalshi,
-                Stream::Brti => Source::Brti,
-                Stream::Coinbase => Source::Coinbase,
-                Stream::Kraken => Source::Kraken,
-            };
+            let source = stream_source(prices.stream);
             let mut updates = Vec::new();
             for binding in view.bindings {
                 if binding.requirement.source != source {
@@ -2920,19 +2970,19 @@ async fn read_one_result(
     view: &SourceView,
 ) -> Result<(), Failure> {
     let ticker = {
-        let Ok(mut results) = view.results.lock() else {
+        let Ok(mut paper) = view.paper.lock() else {
             return Ok(());
         };
-        let found = results.found.clone();
-        let Some(index) = results
+        let paper = &mut *paper;
+        let Some(index) = paper
             .wanted
             .iter()
-            .position(|t| found.iter().all(|(f, _)| f != t))
+            .position(|t| paper.found.iter().all(|(f, _)| f != t))
         else {
             return Ok(());
         };
-        let ticker = results.wanted.remove(index);
-        results.wanted.push(ticker.clone());
+        let ticker = paper.wanted.remove(index);
+        paper.wanted.push(ticker.clone());
         ticker
     };
     let bytes = match transport
@@ -2948,13 +2998,13 @@ async fn read_one_result(
         Err(Failure::Stopped) => return Err(Failure::Stopped),
         Err(_) => return Ok(()),
     };
-    if let Ok(Some(side)) = discovery::final_result(bytes.as_slice(), &ticker)
-        && let Ok(mut results) = view.results.lock()
+    if let Ok(Some(side)) = discovery::final_result(bytes.as_slice(), &ticker, utc_now_ms()?)
+        && let Ok(mut paper) = view.paper.lock()
     {
-        if results.found.len() == 64 {
-            results.found.remove(0);
+        if paper.found.len() == 64 {
+            paper.found.remove(0);
         }
-        results.found.push((ticker, side));
+        paper.found.push((ticker, side));
     }
     Ok(())
 }

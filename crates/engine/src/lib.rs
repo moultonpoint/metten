@@ -709,6 +709,18 @@ impl Engine {
     ) -> Result<paper::Reply, paper::Failure> {
         self.paper_job(paper::Job::CheckSettlement(run, results), None)
     }
+    /// Up to 64 confirmed holdings of `run` without a settlement whose market closed by
+    /// `through_ms` after Go, oldest first: (market, contract, close ms after Go).
+    pub fn paper_unsettled(
+        &self,
+        run: i64,
+        through_ms: i64,
+    ) -> Result<Vec<(String, String, u64)>, paper::Failure> {
+        self.recorder
+            .lock()
+            .map_err(|_| paper::Failure::new("storage"))?
+            .paper_unsettled(run, through_ms)
+    }
     /// The open run's current binding catalog, including markets it has discovered.
     pub fn paper_catalog(
         &self,
@@ -1035,7 +1047,10 @@ mod tests {
         let loss = kalshi_loss(before, 1, 0);
         driver.input(0, loss.payload);
         assert!(driver.context.generation > before.generation);
-        assert_ne!(driver.context.book_token, before.book_token);
+        assert_ne!(
+            driver.context.tokens[src::Stream::Book as usize],
+            before.tokens[src::Stream::Book as usize]
+        );
         // The applied loss leaves no admission block: source state now owns the interruption.
         assert!(!engine.paper_effective().0);
         // Reconnect, establish qualifying evidence, then verify another applied loss prevents a buy.
@@ -1208,7 +1223,7 @@ mod tests {
                 0,
                 src::SourceEvent::Connection {
                     provider: src::Provider::Kalshi,
-                    token: current.context.book_token,
+                    token: current.context.tokens[src::Stream::Book as usize],
                     state: src::Connection::Open,
                 },
             );
@@ -1216,7 +1231,7 @@ mod tests {
                 current.source(
                     0,
                     src::SourceEvent::Metadata {
-                        token: current.context.metadata_token,
+                        token: current.context.tokens[src::Stream::Metadata as usize],
                         market_id: market.market_id.clone(),
                         verified: true,
                     },
@@ -1415,7 +1430,7 @@ mod tests {
                     provider_time_utc: None,
                     event: sources::SourceEvent::Connection {
                         provider: sources::Provider::Kalshi,
-                        token: context.book_token,
+                        token: context.tokens[src::Stream::Book as usize],
                         state: sources::Connection::Disconnected,
                     },
                 }),
@@ -1505,7 +1520,7 @@ mod tests {
                 provider_time_utc: None,
                 event: sources::SourceEvent::Connection {
                     provider: sources::Provider::Kalshi,
-                    token: context.book_token,
+                    token: context.tokens[src::Stream::Book as usize],
                     state: sources::Connection::Disconnected,
                 },
             }),
@@ -1605,7 +1620,7 @@ mod tests {
                         provider_time_utc: None,
                         event: src::SourceEvent::Connection {
                             provider: src::Provider::Kalshi,
-                            token: context.book_token,
+                            token: context.tokens[src::Stream::Book as usize],
                             state: src::Connection::Disconnected,
                         },
                     }),
@@ -1613,14 +1628,14 @@ mod tests {
                 if let Payload::Source(envelope) = &mut input.payload
                     && let src::SourceEvent::Connection { token, .. } = &mut envelope.event
                 {
-                    *token = context.metadata_token;
+                    *token = context.tokens[src::Stream::Metadata as usize];
                 }
                 assert_eq!(engine.paper_input(input.clone()).unwrap_err().code, "busy");
                 assert!(!engine.paper_effective().0);
                 if let Payload::Source(envelope) = &mut input.payload
                     && let src::SourceEvent::Connection { token, .. } = &mut envelope.event
                 {
-                    *token = context.book_token;
+                    *token = context.tokens[src::Stream::Book as usize];
                 }
                 assert_eq!(engine.paper_input(input).unwrap_err().code, "busy");
                 assert!(engine.paper_effective().0);
@@ -1664,7 +1679,7 @@ mod tests {
             at,
             src::SourceEvent::Connection {
                 provider: src::Provider::Kalshi,
-                token: context.book_token,
+                token: context.tokens[src::Stream::Book as usize],
                 state: src::Connection::Disconnected,
             },
         )
@@ -1707,6 +1722,11 @@ mod tests {
                 901000,
                 Payload::Settlement(start.settlement_manifest[0].clone()),
             );
+            // An observed run continues until stopped; this one stops after its market.
+            engine
+                .paper_control(prior.context.run_id, Control::StopAfterMarket)
+                .unwrap();
+            prior.input(901000, Payload::Advance);
             assert!(
                 engine
                     .paper_qualification(start.strategy_version_id)
@@ -1727,7 +1747,7 @@ mod tests {
                 0,
                 src::SourceEvent::Connection {
                     provider: src::Provider::Kalshi,
-                    token: driver.context.book_token,
+                    token: driver.context.tokens[src::Stream::Book as usize],
                     state: src::Connection::Open,
                 },
             );
@@ -1735,7 +1755,7 @@ mod tests {
             driver.source(
                 0,
                 src::SourceEvent::Metadata {
-                    token: driver.context.metadata_token,
+                    token: driver.context.tokens[src::Stream::Metadata as usize],
                     market_id: market.into(),
                     verified: true,
                 },
@@ -1902,7 +1922,7 @@ mod tests {
                     driver.ordinal + 1,
                     61000,
                     src::SourceEvent::Metadata {
-                        token: driver.context.metadata_token,
+                        token: driver.context.tokens[src::Stream::Metadata as usize],
                         market_id: "KXBTC15M-PAPER-CURRENT".into(),
                         verified: false,
                     },

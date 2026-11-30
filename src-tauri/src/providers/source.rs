@@ -2,14 +2,6 @@
 use super::*;
 use std::collections::BTreeMap;
 
-pub(super) const SOURCE_STREAMS: [metten_engine::sources::Stream; 6] = [
-    metten_engine::sources::Stream::Book,
-    metten_engine::sources::Stream::Trades,
-    metten_engine::sources::Stream::Brti,
-    metten_engine::sources::Stream::Metadata,
-    metten_engine::sources::Stream::Coinbase,
-    metten_engine::sources::Stream::Kraken,
-];
 const MARKET_STREAMS: [metten_engine::sources::Stream; 3] = [
     metten_engine::sources::Stream::Book,
     metten_engine::sources::Stream::Trades,
@@ -63,20 +55,57 @@ pub struct SourceWorker {
 }
 /// Accepted changes a stream may hold for the observed paper run between its reads.
 const PAPER_CHANGES: usize = 128;
+/// Reserved per buffered change: at most four readings, each with bounded text.
+const PAPER_CHANGE_BYTES: usize = 2048;
+/// A reader silent this long has stopped: the buffer is released and every stream marked lost.
+const PAPER_READER: Duration = Duration::from_secs(10);
 /// What an observed paper run reads beside the published view, under one lock with the worker.
 #[derive(Default)]
 pub struct Paper {
-    /// Markets whose final results the run wants, in a fair read order, and those read after close.
+    /// Markets whose final results the run wants, in a fair read order, and how many reads were
+    /// tried since that list last changed.
     wanted: Vec<String>,
-    found: Vec<(String, metten_engine::strategy::Side)>,
+    tried: usize,
+    /// Final results read after close: (market, winner, provider close UTC ms).
+    found: Vec<(String, metten_engine::strategy::Side, i64)>,
     /// Per stream, the last frame proving it connected and in sequence (decision 7), in worker ms;
     /// for Coinbase only a heartbeat naming the last trade counts.
     heard: [Option<u64>; 6],
-    /// Every accepted change since the last read, oldest first, at most `PAPER_CHANGES` per stream.
-    changes: Vec<(usize, Vec<crate::paper::FrameValue>)>,
+    /// Every accepted change since the last read, oldest first, with its receipt (worker ms); at
+    /// most `PAPER_CHANGES` per stream.
+    changes: Vec<(u64, usize, Vec<crate::paper::FrameValue>)>,
     counts: [usize; 6],
-    /// A stream dropped a change (overflow) or the clock was rebased since the last read.
+    /// A stream dropped a change (overflow), the reader stopped or the clock was rebased since the
+    /// last read.
     lost: [bool; 6],
+    /// Market-stream revocations that were the worker's own rollover, not a loss.
+    rolled: [u64; 6],
+    /// While an observed run reads changes: the buffer's reservation and the last read.
+    listening: Option<(Arc<tokio::sync::OwnedSemaphorePermit>, Instant)>,
+}
+impl Paper {
+    /// Claims a slot for one accepted change on `stream` while a run reads; overflow is a loss.
+    fn claim(&mut self, stream: usize) -> bool {
+        if self
+            .listening
+            .as_ref()
+            .is_some_and(|(_, read)| read.elapsed() > PAPER_READER)
+        {
+            self.listening = None;
+            self.changes.clear();
+            self.counts = [0; 6];
+            self.lost = [true; 6];
+        }
+        if self.listening.is_none() {
+            return false;
+        }
+        if self.counts[stream] == PAPER_CHANGES {
+            self.lost[stream] = true;
+            return false;
+        }
+        self.counts[stream] += 1;
+        true
+    }
 }
 impl SourceWorker {
     pub fn new(
@@ -129,7 +158,7 @@ impl SourceWorker {
     }
     #[cfg(test)]
     pub fn tokens(&self) -> [metten_engine::sources::StreamToken; 6] {
-        SOURCE_STREAMS.map(|s| self.state.token(s))
+        metten_engine::sources::STREAMS.map(|s| self.state.token(s))
     }
     pub fn snapshot(&self, at: u64) -> Result<SourceView, Failure> {
         if self.schedule.borrow().is_some() {
@@ -166,6 +195,7 @@ impl SourceWorker {
                 .map_err(|_| Failure::InvalidRequest)?,
             fences: self.links.clone(),
             paper: self.paper.clone(),
+            memory: self.memory.clone(),
             epoch: self.epoch,
             epochs: self.gates.each_ref().map(|g| g.load(Ordering::SeqCst)),
             gates: self.gates.clone(),
@@ -323,7 +353,7 @@ impl SourceWorker {
             self.progress = item.progress.clone();
             if let Some(progress) = &self.progress {
                 progress.send_modify(|p| {
-                    for stream in SOURCE_STREAMS {
+                    for stream in metten_engine::sources::STREAMS {
                         if self.blocked[stream as usize] {
                             p.disable(stream);
                         }
@@ -666,7 +696,14 @@ impl SourceWorker {
                 }
                 _ => None,
             };
-            let change = paper_change(&event);
+            // A change record is built only when an observed run is reading and has room.
+            let claimed = match &event {
+                wire::Event::Prices(p) => paper
+                    .lock()
+                    .is_ok_and(|mut paper| paper.claim(p.stream as usize)),
+                _ => false,
+            };
+            let change = if claimed { paper_change(&event) } else { None };
             accepted =
                 apply_source_event(state, number, event, &tokens, clock, lease, &mut consume)?
                     .or(accepted);
@@ -675,12 +712,7 @@ impl SourceWorker {
                     paper.heard[stream] = Some(receipt);
                 }
                 if let Some((stream, values)) = change {
-                    if paper.counts[stream] == PAPER_CHANGES {
-                        paper.lost[stream] = true;
-                    } else {
-                        paper.counts[stream] += 1;
-                        paper.changes.push((stream, values));
-                    }
+                    paper.changes.push((receipt, stream, values));
                 }
             }
             if let Some(progress) = &item.progress {
@@ -829,6 +861,8 @@ pub struct SourceView {
     epochs: [u64; 6],
     gates: [Arc<AtomicU64>; 6],
     paper: Arc<std::sync::Mutex<Paper>>,
+    memory: memory::Memory,
+    #[cfg_attr(test, allow(dead_code))]
     epoch: Instant,
     _charge: tokio::sync::OwnedSemaphorePermit,
 }
@@ -956,7 +990,7 @@ impl SourceHandle {
         }
         let view = self.latest.borrow().clone().ok_or(Failure::Stopped)?;
         let snapshot = view.snapshot()?;
-        let tokens = SOURCE_STREAMS.map(|stream| {
+        let tokens = metten_engine::sources::STREAMS.map(|stream| {
             snapshot
                 .streams
                 .iter()
@@ -1358,27 +1392,33 @@ impl SourceView {
             Ok(self.details[stream as usize].as_ref())
         }
     }
-    /// Asks the metadata task to read these markets' final results after close. Markets still
-    /// wanted keep their place in the read rotation; new ones join at its end.
-    pub fn want_results(&self, tickers: &[String]) {
-        if let Ok(mut paper) = self.paper.lock() {
-            paper.wanted.retain(|t| tickers.contains(t));
-            for ticker in tickers {
-                if !paper.wanted.contains(ticker) && paper.wanted.len() < 64 {
-                    paper.wanted.push(ticker.clone());
-                }
-            }
-        }
-    }
-    /// The published facts an observed paper run translates, with every accepted change since the
-    /// last read. Times are UTC ms on the source owner's clock, the same clock as `now_utc`.
-    pub fn paper_frame(&self) -> Result<crate::paper::Frame, Failure> {
-        use metten_engine::sources::{Connection, Stream};
+    /// The published facts an observed paper run translates. Times are UTC ms on the source owner's
+    /// clock. With `wanted`, the driver's read: it asks the metadata task to read those markets'
+    /// final results after close (markets still wanted keep their place in the read rotation, new
+    /// ones join at its end) and takes every accepted change since its last read. Without, a peek
+    /// that changes nothing (Go's eligibility check).
+    pub fn paper_frame(&self, wanted: Option<&[String]>) -> Result<crate::paper::Frame, Failure> {
+        use metten_engine::sources::{Connection, STREAMS, Stream};
         use metten_engine::strategy::{BindingScope, Source};
         let mut paper = self.paper.lock().map_err(|_| Failure::Stopped)?;
         // Checked under the lock: a revocation before any change read here is visible now.
-        let snapshot = self.snapshot()?;
+        let snapshot = match self.snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                // Changes past an unreadable view cannot be ordered against it: lost, never mixed.
+                paper.changes.clear();
+                paper.counts = [0; 6];
+                paper.lost = [true; 6];
+                return Err(error);
+            }
+        };
         let utc = |ms: i64| self.epoch_utc_ms.saturating_add(ms);
+        #[cfg(not(test))]
+        let now =
+            i64::try_from(self.epoch.elapsed().as_millis()).map_err(|_| Failure::Unavailable)?;
+        // Tests read at the time the view was taken, on the same worker clock as their receipts.
+        #[cfg(test)]
+        let now = i64::try_from(snapshot.at_ms).map_err(|_| Failure::Unavailable)?;
         // A named source is open on its own access: connected, enabled and its stream not blocked.
         let open = |source: Source, stream: Stream| {
             self.enabled[source as usize]
@@ -1396,10 +1436,19 @@ impl SourceView {
                 .flatten()
             })
         };
-        paper.counts = [0; 6];
-        Ok(crate::paper::Frame {
-            now_utc: utc(i64::try_from(self.epoch.elapsed().as_millis())
-                .map_err(|_| Failure::Unavailable)?),
+        let mut accepted: Vec<(Source, String)> = Vec::new();
+        for b in snapshot
+            .bindings
+            .iter()
+            .filter(|b| b.initialized && b.value.is_some())
+        {
+            let data = (b.requirement.source, b.requirement.field.clone());
+            if !accepted.contains(&data) {
+                accepted.push(data);
+            }
+        }
+        let mut frame = crate::paper::Frame {
+            now_utc: utc(now),
             open: [
                 open(Source::Kalshi, Stream::Book),
                 open(Source::Brti, Stream::Brti),
@@ -1407,8 +1456,13 @@ impl SourceView {
                 open(Source::Kraken, Stream::Kraken),
             ],
             heard_utc: paper.heard.map(|h| h.map(|ms| utc(ms as i64))),
-            epochs: self.epochs,
-            lost: std::mem::take(&mut paper.lost),
+            // Live counters, less the worker's own rollovers: any other change is a gap or loss.
+            epochs: STREAMS.map(|s| {
+                self.gates[s as usize]
+                    .load(Ordering::SeqCst)
+                    .wrapping_sub(paper.rolled[s as usize])
+            }),
+            accepted,
             markets: snapshot
                 .markets
                 .iter()
@@ -1420,9 +1474,43 @@ impl SourceView {
                     opening: reference(&m.descriptor.market_id),
                 })
                 .collect(),
-            changes: std::mem::take(&mut paper.changes),
             results: paper.found.clone(),
-        })
+            rotated: paper.tried >= paper.wanted.len(),
+            ..Default::default()
+        };
+        let Some(tickers) = wanted else {
+            return Ok(frame);
+        };
+        let before = paper.wanted.len();
+        paper.wanted.retain(|t| tickers.contains(t));
+        let mut changed = paper.wanted.len() != before;
+        for ticker in tickers {
+            if !paper.wanted.contains(ticker) && paper.wanted.len() < 64 {
+                paper.wanted.push(ticker.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            paper.tried = 0;
+        }
+        // The next window's buffer is reserved before this one is handed off with its charge.
+        let next = self
+            .memory
+            .reserve(6 * PAPER_CHANGES * PAPER_CHANGE_BYTES)
+            .ok()
+            .map(|charge| (Arc::new(charge), Instant::now()));
+        frame.charge = std::mem::replace(&mut paper.listening, next).map(|(charge, _)| charge);
+        frame.lost = std::mem::take(&mut paper.lost);
+        if paper.listening.is_none() {
+            // No room to listen: the next read reports every change from now on as lost.
+            paper.lost = [true; 6];
+        }
+        paper.counts = [0; 6];
+        frame.changes = std::mem::take(&mut paper.changes)
+            .into_iter()
+            .map(|(receipt, stream, values)| (utc(receipt as i64), stream, values))
+            .collect();
+        Ok(frame)
     }
     pub fn snapshot(&self) -> Result<&metten_engine::sources::SourceSnapshot, Failure> {
         if self.schedule.borrow().is_some() {
@@ -1553,7 +1641,7 @@ fn paper_change(event: &wire::Event) -> Option<(usize, Vec<crate::paper::FrameVa
                 _ => None,
             };
             Some(crate::paper::FrameValue {
-                source: stream_source(p.stream),
+                source: p.stream.source(),
                 field: r.field,
                 side: r.side,
                 market: p.market.clone(),
@@ -1564,15 +1652,6 @@ fn paper_change(event: &wire::Event) -> Option<(usize, Vec<crate::paper::FrameVa
         })
         .collect();
     Some((p.stream as usize, values))
-}
-fn stream_source(stream: metten_engine::sources::Stream) -> metten_engine::strategy::Source {
-    use metten_engine::{sources::Stream, strategy::Source};
-    match stream {
-        Stream::Book | Stream::Trades | Stream::Metadata => Source::Kalshi,
-        Stream::Brti => Source::Brti,
-        Stream::Coinbase => Source::Coinbase,
-        Stream::Kraken => Source::Kraken,
-    }
 }
 fn apply_source_event(
     state: &mut metten_engine::sources::SourceState,
@@ -1626,7 +1705,7 @@ fn apply_source_event(
                 return Err(Failure::Stopped);
             }
             let view = state.snapshot(at).map_err(|_| Failure::Protocol)?;
-            let source = stream_source(prices.stream);
+            let source = prices.stream.source();
             let mut updates = Vec::new();
             for binding in view.bindings {
                 if binding.requirement.source != source {
@@ -2165,7 +2244,7 @@ impl SourceWorker {
     }
     /// Shows each market's `floor_strike` as its opening reference (decision 9, pending the
     /// lead's read-only rules check). It stays display evidence until an observed run uses it.
-    fn install_references(
+    pub fn install_references(
         &mut self,
         references: &[(String, metten_engine::strategy::Decimal)],
         at: u64,
@@ -2289,7 +2368,12 @@ impl SourceWorker {
             .iter()
             .any(|m| i128::from(m.descriptor.close_ms) <= i128::from(at))
         {
+            // The rollover fences stale views; for paper it is continuity, not a loss.
+            let mut paper = self.paper.lock().map_err(|_| Failure::Stopped)?;
             revoke_gates(&self.gates, &MARKET_STREAMS)?;
+            for stream in MARKET_STREAMS {
+                paper.rolled[stream as usize] = paper.rolled[stream as usize].wrapping_add(1);
+            }
         }
         view.markets.sort_by_key(|m| m.descriptor.open_ms);
         for market in &view.markets {
@@ -2428,7 +2512,7 @@ impl Coordinator {
             let mut metadata_validated = false;
             let context_for = |view: &Arc<SourceView>| {
                 let v = &view.snapshot;
-                let tokens = SOURCE_STREAMS.map(|s| {
+                let tokens = metten_engine::sources::STREAMS.map(|s| {
                     v.streams
                         .iter()
                         .find(|(stream, _, _)| *stream == s)
@@ -2784,6 +2868,8 @@ async fn run_metadata(
     let mut attempted_metadata = None;
     let mut previous = (Instant::now(), utc_now_ms()?);
     let mut missing_after_open = None;
+    // A verified market still without `floor_strike` is read again, at most every 15 s.
+    let mut reread_at: Option<Instant> = None;
     loop {
         if *stop.borrow() || !fence.current(fence.token()) {
             return Err(Failure::Stopped);
@@ -2843,6 +2929,20 @@ async fn run_metadata(
                     .filter(|m| !m.verified)
                     .map(|m| m.descriptor.clone())
                     .collect();
+                let lacking: Vec<_> = snapshot
+                    .markets
+                    .iter()
+                    .filter(|m| {
+                        m.verified
+                            && !snapshot.bindings.iter().any(|b| {
+                                b.requirement.field == "opening_reference"
+                                    && b.value.is_some()
+                                    && matches!(&b.binding.scope, metten_engine::strategy::BindingScope::Market { market_id } if *market_id == m.descriptor.market_id)
+                            })
+                    })
+                    .map(|m| m.descriptor.clone())
+                    .collect();
+                let reread = !lacking.is_empty() && reread_at.is_none_or(|t| instant >= t);
                 let needs_work = missing || !unverified.is_empty();
                 let retired = previous_count == 2 && snapshot.markets.len() < 2;
                 previous_count = snapshot.markets.len();
@@ -2853,20 +2953,25 @@ async fn run_metadata(
                 let permitted = !post_open || missing_after_open.is_none_or(|t| instant >= t);
                 let request = initial_attempt
                     || (needs_work && (due || retired) && permitted)
-                    || (!unverified.is_empty() && attempted_metadata != Some(token) && permitted);
+                    || (!unverified.is_empty() && attempted_metadata != Some(token) && permitted)
+                    || reread;
                 if request {
                     initial_attempt = false;
                     let startup = !*metadata_validated;
                     attempted_metadata = Some(token);
-                    if post_open {
+                    if post_open && !reread {
                         missing_after_open = Some(instant + Duration::from_secs(60));
                     }
-                    let result = if !startup && !unverified.is_empty() {
+                    if reread {
+                        reread_at = Some(instant + Duration::from_secs(15));
+                    }
+                    let revalidated: Vec<_> = unverified.iter().chain(&lacking).cloned().collect();
+                    let result = if !startup && !revalidated.is_empty() {
                         discovery::revalidate(
                             transport,
                             &mut stop,
                             &fence,
-                            &unverified,
+                            &revalidated,
                             epoch_utc,
                             now,
                             &command,
@@ -2927,6 +3032,12 @@ async fn run_metadata(
                 }
             }
         }
+        // Read before the end-of-pass sample: a slow reply is ordinary work, not sleep, and a
+        // wall-clock jump during it is still checked below.
+        let view = latest.borrow().clone();
+        if let Some(view) = view {
+            read_one_result(transport, &mut stop, &fence, &view).await?;
+        }
         let end = (Instant::now(), utc_now_ms()?);
         let elapsed = i64::try_from(end.0.saturating_duration_since(previous.0).as_millis())
             .map_err(|_| Failure::Unavailable)?;
@@ -2949,10 +3060,6 @@ async fn run_metadata(
             attempted_metadata = None;
         }
         previous = end;
-        let view = latest.borrow().clone();
-        if let Some(view) = view {
-            read_one_result(transport, &mut stop, &fence, &view).await?;
-        }
         wait(
             &mut stop,
             Instant::now() + Duration::from_secs(2),
@@ -2977,12 +3084,13 @@ async fn read_one_result(
         let Some(index) = paper
             .wanted
             .iter()
-            .position(|t| paper.found.iter().all(|(f, _)| f != t))
+            .position(|t| paper.found.iter().all(|(f, _, _)| f != t))
         else {
             return Ok(());
         };
         let ticker = paper.wanted.remove(index);
         paper.wanted.push(ticker.clone());
+        paper.tried += 1;
         ticker
     };
     let bytes = match transport
@@ -2998,13 +3106,14 @@ async fn read_one_result(
         Err(Failure::Stopped) => return Err(Failure::Stopped),
         Err(_) => return Ok(()),
     };
-    if let Ok(Some(side)) = discovery::final_result(bytes.as_slice(), &ticker, utc_now_ms()?)
+    if let Ok(Some((side, close))) =
+        discovery::final_result(bytes.as_slice(), &ticker, utc_now_ms()?)
         && let Ok(mut paper) = view.paper.lock()
     {
         if paper.found.len() == 64 {
             paper.found.remove(0);
         }
-        paper.found.push((ticker, side));
+        paper.found.push((ticker, side, close));
     }
     Ok(())
 }
@@ -3054,12 +3163,12 @@ mod tests {
         let worker = SourceWorker::prepare(&strategy, &[], memory::Memory::default()).unwrap();
         worker.gates[0].store(u64::MAX - 1, Ordering::SeqCst);
         let old = worker.snapshot(0).unwrap();
-        revoke_gates(&worker.gates, &SOURCE_STREAMS[..1]).unwrap();
+        revoke_gates(&worker.gates, &metten_engine::sources::STREAMS[..1]).unwrap();
         assert!(!old.stream_current(metten_engine::sources::Stream::Book));
         assert!(old.snapshot().is_err());
         assert!(matches!(worker.snapshot(0), Err(Failure::Capacity)));
         assert_eq!(
-            revoke_gates(&worker.gates, &SOURCE_STREAMS[..1]),
+            revoke_gates(&worker.gates, &metten_engine::sources::STREAMS[..1]),
             Err(Failure::Capacity)
         );
     }
@@ -3210,6 +3319,158 @@ mod tests {
                 "/trade-api/v2/exchange/status"
             ]
         );
+    }
+
+    /// Kalshi's whole-second UTC text for `ms`.
+    fn iso(ms: i64) -> String {
+        let (days, secs) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000) / 1000);
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = yoe + era * 400 + i64::from(m <= 2);
+        format!(
+            "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+            secs / 3600,
+            secs / 60 % 60,
+            secs % 60
+        )
+    }
+    /// The metadata task reads a wanted final result through Get Market: a slow reply (1.5 s, then
+    /// the 1 s pause) is ordinary work, not a sleep/wake rebase, and the result keeps the
+    /// provider's close. A verified market still without `floor_strike` is read again, and the
+    /// reference that read returns is shown.
+    #[tokio::test]
+    async fn result_reads_and_floor_strike_rereads_are_ordinary_metadata_work() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let transport = Arc::new(transport::Transport::controlled(
+            listener.local_addr().unwrap(),
+        ));
+        let mut worker = SourceWorker::prepare_display(transport.memory().clone()).unwrap();
+        // Whole seconds: Kalshi's times carry no milliseconds.
+        worker.epoch_utc_ms -= worker.epoch_utc_ms % 1000;
+        let epoch = worker.epoch_utc_ms;
+        assert_eq!(discovery::utc_ms(&iso(epoch)), Ok(epoch));
+        let clock = (worker.epoch, epoch);
+        let peer = tokio::spawn(async move {
+            while let Ok(Ok((mut socket, _))) =
+                tokio::time::timeout(Duration::from_secs(20), listener.accept()).await
+            {
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut chunk = [0; 1024];
+                    while !request.ends_with(b"\r\n\r\n") {
+                        let n = socket.read(&mut chunk).await.unwrap();
+                        assert!(n > 0 && request.len() < 8192);
+                        request.extend_from_slice(&chunk[..n]);
+                    }
+                    let text = String::from_utf8(request).unwrap();
+                    let path = text.split_whitespace().nth(1).unwrap().to_owned();
+                    let ticker = path.trim_start_matches("/trade-api/v2/markets/");
+                    let body = if ticker == "KXBTC15M-OLD" {
+                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                        format!(
+                            r#"{{"market":{{"ticker":"KXBTC15M-OLD","close_time":"{}","status":"finalized","result":"yes"}}}}"#,
+                            iso(epoch - 60_000)
+                        )
+                    } else {
+                        let n: i64 = ticker.trim_start_matches("KXBTC15M-").parse().unwrap();
+                        format!(
+                            r#"{{"market":{{"ticker":"{ticker}","event_ticker":"KXBTC15M-E{n}","market_id":"contract-{n}","open_time":"{}","close_time":"{}","status":"active","floor_strike":97000.5}}}}"#,
+                            iso(epoch + n * 900_000),
+                            iso(epoch + (n + 1) * 900_000)
+                        )
+                    };
+                    socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                });
+            }
+        });
+        let mut owner = Coordinator::new();
+        let handle = owner.start_sources(worker).unwrap();
+        handle.enable(0, true).unwrap();
+        let prepared = handle.clone();
+        tokio::task::spawn_blocking(move || {
+            prepared.show_connection(Provider::Kalshi, metten_engine::sources::Connection::Open)?;
+            prepared.prepare_fixture_markets()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let read = || {
+            handle
+                .latest
+                .borrow()
+                .clone()
+                .unwrap()
+                .paper_frame(None)
+                .unwrap()
+        };
+        handle
+            .latest
+            .borrow()
+            .clone()
+            .unwrap()
+            .paper_frame(Some(&["KXBTC15M-OLD".to_owned()]))
+            .unwrap();
+        let (latest, command) = (handle.latest.clone(), handle.command.clone());
+        let (stop, stopped) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let mut validated = true;
+            run_metadata(
+                &transport,
+                latest,
+                command,
+                Fence::new(),
+                stopped,
+                clock,
+                &mut validated,
+            )
+            .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while read().results.is_empty() {
+            assert!(Instant::now() < deadline, "no result read");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // The next pass compares the clocks; a sleep/wake rebase would unverify the markets.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let frame = read();
+        stop.send_replace(true);
+        let _ = tokio::time::timeout(SHUTDOWN, task).await;
+        owner.shutdown(Instant::now() + SHUTDOWN).await.unwrap();
+        peer.abort();
+        assert_eq!(
+            frame.results,
+            [(
+                "KXBTC15M-OLD".to_owned(),
+                metten_engine::strategy::Side::Yes,
+                epoch - 60_000
+            )]
+        );
+        assert_eq!(frame.markets.len(), 2);
+        for market in &frame.markets {
+            assert!(market.verified, "{}", market.ticker);
+            assert_eq!(
+                market.opening.map(|o| o.to_string()).as_deref(),
+                Some("97000.5"),
+                "{}",
+                market.ticker
+            );
+        }
     }
 
     #[test]

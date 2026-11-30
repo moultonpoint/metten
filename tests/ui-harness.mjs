@@ -37,7 +37,7 @@ export async function harness(t, replies = {}) {
       return Promise.resolve({ kind: 'versions', versions: [], next_cursor: null });
     }
     if (command === 'control') return Promise.resolve();
-    if (command === 'paper' && args.operation === 'snapshot') return Promise.resolve({ kind: 'snapshot', run: null, effective_paused: false, effective_generation: '0', origin: 'synthetic_controlled', clock_multiplier: '20' });
+    if (command === 'paper' && args.operation === 'snapshot') return Promise.resolve({ kind: 'snapshot', run: null, effective_paused: false, effective_generation: '0', origin: 'synthetic_controlled' });
     if (command === 'paper' && args.operation === 'history') return Promise.resolve({ kind: 'history', page: { markets: [], next_cursor: null } });
     return new Promise((resolve, reject) => { pending.push(Object.assign(call, { resolve, reject })); });
   }

@@ -498,6 +498,26 @@ impl ValidatedStrategy {
     pub fn requirements(&self) -> &Requirements {
         &self.requirements
     }
+    /// Every checkpoint and option window edge, in ms after market open: when a rule can change
+    /// with time alone, so a driver evaluates there even with no new evidence.
+    pub fn deadlines(&self) -> Vec<u64> {
+        fn option(o: &OptionSpec, out: &mut Vec<u64>) {
+            out.extend([o.during.start_seconds, o.during.end_seconds].map(|s| u64::from(s) * 1000));
+            for child in o.options.iter().flatten() {
+                option(child, out);
+            }
+        }
+        let mut out = Vec::new();
+        for c in &self.document.checkpoints {
+            out.extend([c.during.start_seconds, c.during.end_seconds].map(|s| u64::from(s) * 1000));
+        }
+        for o in &self.document.purchase_options {
+            option(o, &mut out);
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
     pub fn source_requirements(&self) -> Vec<SourceRequirement> {
         self.document
             .inputs

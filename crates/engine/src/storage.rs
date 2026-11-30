@@ -774,32 +774,33 @@ impl Recorder {
                 {
                     return Err(Failure::new("input_conflict"));
                 }
-                let mut statement=self.connection.prepare("SELECT source_market_id,source_contract_id,series_id,open_utc_ms-(SELECT go_utc_ms FROM paper_runs WHERE run_id=?1),close_utc_ms-(SELECT go_utc_ms FROM paper_runs WHERE run_id=?1) FROM paper_markets WHERE run_id=?1 ORDER BY paper_market_id").map_err(paper_storage)?;
-                let saved = statement
-                    .query_map([id], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, i64>(3)?,
-                            r.get::<_, i64>(4)?,
-                        ))
-                    })
-                    .map_err(paper_storage)?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(paper_storage)?;
                 // An observed run's markets were discovered after Go, so its Go names none.
-                if start.scenario_revision != crate::paper::OBSERVED_REVISION
-                    && (saved.len() != start.markets.len()
+                if start.scenario_revision != crate::paper::OBSERVED_REVISION {
+                    let mut statement=self.connection.prepare("SELECT source_market_id,source_contract_id,series_id,open_utc_ms-(SELECT go_utc_ms FROM paper_runs WHERE run_id=?1),close_utc_ms-(SELECT go_utc_ms FROM paper_runs WHERE run_id=?1) FROM paper_markets WHERE run_id=?1 ORDER BY paper_market_id").map_err(paper_storage)?;
+                    let saved = statement
+                        .query_map([id], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, i64>(3)?,
+                                r.get::<_, i64>(4)?,
+                            ))
+                        })
+                        .map_err(paper_storage)?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .map_err(paper_storage)?;
+                    if saved.len() != start.markets.len()
                         || saved.iter().zip(&start.markets).any(|(saved, market)| {
                             saved.0 != market.market_id
                                 || saved.1 != market.contract_id
                                 || saved.2 != market.series_id
                                 || saved.3 != market.open_ms
                                 || saved.4 != market.close_ms
-                        }))
-                {
-                    return Err(Failure::new("input_conflict"));
+                        })
+                    {
+                        return Err(Failure::new("input_conflict"));
+                    }
                 }
                 return self.paper_summary(id);
             }
@@ -1661,11 +1662,13 @@ impl Recorder {
     }
 
     /// Up to 64 markets of `run` with a confirmed holding and no settlement that closed by
-    /// `through_ms` after Go, oldest first: (market, contract, close ms after Go).
+    /// `through_ms` after Go, oldest first after the market `after`: (market, contract, close ms
+    /// after Go).
     pub(crate) fn paper_unsettled(
         &self,
         run: i64,
         through_ms: i64,
+        after: Option<&str>,
     ) -> Result<Vec<(String, String, u64)>, crate::paper::Failure> {
         let mut statement = self
             .connection
@@ -1673,6 +1676,8 @@ impl Recorder {
                 "SELECT m.source_market_id,m.source_contract_id,m.close_utc_ms-r.go_utc_ms
                  FROM paper_markets m JOIN paper_runs r USING(run_id)
                  WHERE m.run_id=?1 AND m.close_utc_ms-r.go_utc_ms<=?2
+                   AND m.paper_market_id>coalesce((SELECT max(paper_market_id) FROM paper_markets
+                                                   WHERE run_id=?1 AND source_market_id=?3),0)
                    AND EXISTS(SELECT 1 FROM paper_attempts a WHERE a.paper_market_id=m.paper_market_id
                               AND a.state IN ('full','partial') AND a.filled_quantity>0)
                    AND NOT EXISTS(SELECT 1 FROM paper_settlements s
@@ -1681,7 +1686,7 @@ impl Recorder {
             )
             .map_err(paper_storage)?;
         statement
-            .query_map(params![run, through_ms], |r| {
+            .query_map(params![run, through_ms, after], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)?))
             })
             .map_err(paper_storage)?
@@ -1718,8 +1723,6 @@ impl Recorder {
         if summary.control_state != "stopped" {
             return Err(Failure::new("run_active"));
         }
-        // A result that waited for a purchase check settles now that the check has finished.
-        self.paper_apply_deferred(Some(run), 0)?;
         let manifest: String = self
             .connection
             .query_row(
@@ -1760,6 +1763,8 @@ impl Recorder {
                 }
             }
         }
+        // A result that waited for a purchase check settles once incoming results agreed with it.
+        self.paper_apply_deferred(Some(run), 0)?;
         self.paper_summary(run)
     }
 }

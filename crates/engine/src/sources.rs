@@ -25,7 +25,7 @@ impl Stream {
     fn index(self) -> usize {
         self as usize
     }
-    fn source(self) -> Source {
+    pub fn source(self) -> Source {
         match self {
             Self::Book | Self::Trades | Self::Metadata => Source::Kalshi,
             Self::Brti => Source::Brti,
@@ -33,7 +33,7 @@ impl Stream {
             Self::Kraken => Source::Kraken,
         }
     }
-    fn provider(self) -> Provider {
+    pub fn provider(self) -> Provider {
         match self {
             Self::Coinbase => Provider::Coinbase,
             Self::Kraken => Provider::Kraken,
@@ -41,7 +41,7 @@ impl Stream {
         }
     }
 }
-const STREAMS: [Stream; 6] = [
+pub const STREAMS: [Stream; 6] = [
     Stream::Book,
     Stream::Trades,
     Stream::Brti,
@@ -831,7 +831,8 @@ impl SourceState {
                     let initializes = updates
                         .iter()
                         .any(|u| u.binding.binding_id == fact.binding_id && u.value.is_some());
-                    if b.stream != stream
+                    // One input certifies every heard stream's quiet coverage up to its time.
+                    if self.connections[b.stream.provider() as usize] != Connection::Open
                         || fact.start_ms >= fact.end_ms
                         || fact.end_ms > c.received_through_ms
                         || fact.start_ms < b.recovery_at
@@ -846,11 +847,9 @@ impl SourceState {
                         ids.push(fact.binding_id);
                     }
                 }
-                if !self.initial_boundary_emitted
-                    && updates.is_empty()
-                    && !accepted_coverage.is_empty()
-                {
-                    // Continuous quiet proof preserves readiness; expiry and disjoint history do not.
+                if !self.initial_boundary_emitted && !accepted_coverage.is_empty() {
+                    // Continuous quiet proof preserves readiness, also when it rides on new values;
+                    // expiry (judged before those values apply) and disjoint history do not.
                     let refreshed = self.readiness(c.at_ms, &accepted_coverage);
                     for (i, was_ready) in previous_ready.iter_mut().enumerate() {
                         *was_ready |= refreshed[i]

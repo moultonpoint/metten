@@ -12,7 +12,7 @@ mod tests;
 pub mod transport;
 use source::SourceCommand;
 #[cfg(test)]
-use source::{SOURCE_STREAMS, ScheduleLoss, source_envelope};
+use source::{ScheduleLoss, source_envelope};
 pub use source::{SourceHandle, SourceWorker};
 mod wire;
 use std::sync::{
@@ -200,7 +200,7 @@ pub struct Fence {
 }
 impl Fence {
     #[cfg(test)]
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::with_worker_stop(watch::channel(false).0)
     }
     fn with_worker_stop(worker_stop: watch::Sender<bool>) -> Self {

@@ -322,15 +322,15 @@ pub async fn revalidate(
         _charge: charge,
     })
 }
-/// One market's final result from its Get Market reply, read at `now_utc` after close. It is known
-/// only once Kalshi reports that same market, closed by then, finalized with a yes or no result;
-/// anything else (open, determined but not final, void or unknown) keeps the holding pending,
-/// never an invented win or loss.
+/// One market's final result and its provider close (UTC ms) from its Get Market reply, read at
+/// `now_utc` after close. It is known only once Kalshi reports that same market, closed by then,
+/// finalized with a yes or no result; anything else (open, determined but not final, void or
+/// unknown) keeps the holding pending, never an invented win or loss.
 pub fn final_result(
     bytes: &[u8],
     ticker: &str,
     now_utc: i64,
-) -> Result<Option<metten_engine::strategy::Side>, Failure> {
+) -> Result<Option<(metten_engine::strategy::Side, i64)>, Failure> {
     #[derive(Deserialize)]
     struct Reply<'a> {
         #[serde(borrow)]
@@ -344,13 +344,14 @@ pub fn final_result(
         result: Option<&'a str>,
     }
     let row = decode::<Reply<'_>>(bytes)?.market;
-    if row.ticker != ticker || utc_ms(row.close_time)? > now_utc {
+    let close = utc_ms(row.close_time)?;
+    if row.ticker != ticker || close > now_utc {
         return Err(Failure::Protocol);
     }
     use metten_engine::strategy::Side;
     Ok(match (row.status, row.result) {
-        ("finalized" | "settled", Some("yes")) => Some(Side::Yes),
-        ("finalized" | "settled", Some("no")) => Some(Side::No),
+        ("finalized" | "settled", Some("yes")) => Some((Side::Yes, close)),
+        ("finalized" | "settled", Some("no")) => Some((Side::No, close)),
         _ => None,
     })
 }
@@ -610,8 +611,8 @@ mod tests {
         use metten_engine::strategy::Side;
         const CLOSE: i64 = 1_800_000;
         for (status, result, want) in [
-            ("finalized", "yes", Some(Side::Yes)),
-            ("settled", "no", Some(Side::No)),
+            ("finalized", "yes", Some((Side::Yes, CLOSE))),
+            ("settled", "no", Some((Side::No, CLOSE))),
             ("determined", "yes", None),
             ("closed", "", None),
             ("finalized", "void", None),

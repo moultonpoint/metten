@@ -1789,7 +1789,7 @@ async fn owned_service_preserves_partial_receive_during_control_and_stops() {
     ))
     .unwrap();
     let source = metten_engine::sources::SourceState::new(&strategy, &[], &[], &[]).unwrap();
-    let tokens = SOURCE_STREAMS.map(|s| source.token(s));
+    let tokens = metten_engine::sources::STREAMS.map(|s| source.token(s));
     let running = transport.clone();
     let task = tokio::spawn(async move {
         running
@@ -4246,7 +4246,7 @@ async fn socket_intake_waits_within_age_limit_and_remains_cancelable() {
         let (tx, mut rx) = intake();
         let (signal, stop) = watch::channel(false);
         let source = metten_engine::sources::SourceState::display().unwrap();
-        let tokens = SOURCE_STREAMS.map(|stream| source.token(stream));
+        let tokens = metten_engine::sources::STREAMS.map(|stream| source.token(stream));
         let running = transport.clone();
         let task = tokio::spawn(async move {
             running

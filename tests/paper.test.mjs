@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { harness } from './ui-harness.mjs';
 import { paperMoney, paperQuantity, paperReceipt } from '../src/view.ts';
 const run = overrides => ({ pending_holdings: true, run_id: '1', start_uuid: '00000000-0000-4000-8000-000000000001', strategy_version_id: '1', revision: '1', history_revision: '1', control_state: 'active', cash: '9736870000', reserved: '0', virtual_frontier_ms: '61000', last_evaluated_through_ms: '61000', completed_ordinal: '8', pending_ordinal: null, error_code: null, quantity: '10', minimum_price: '15.123456', maximum_price: '90', starting_balance: '10000000000', fee_model: 'controlled_general_taker_2026_07_07_m1', simulation_model: 'controlled_best_ask_finite_ioc_v2', scenario_revision: 'controlled_learning_v1', go_utc_ms: '1795046400000', ...overrides });
-const snapshot = (current, overrides = {}) => ({ kind: 'snapshot', run: current, effective_paused: false, effective_generation: '0', origin: 'synthetic_controlled', clock_multiplier: '20', ...overrides });
+const snapshot = (current, overrides = {}) => ({ kind: 'snapshot', run: current, effective_paused: false, effective_generation: '0', origin: 'synthetic_controlled', ...overrides });
 const receipt = overrides => ({ run_id: '1', strategy_version_id: '1', paper_market_id: '2', source_market_id: 'KXBTC15M-PAPER-NEXT', source_contract_id: 'paper-next', series_id: 'btc15m', open_utc_ms: '1795046401000', close_utc_ms: '1795047301000', close_day: '20776', reason: 'confirmed_full_fill_pending_settlement', requested_quantity: '10', attempt_state: 'full', side: 'no', price: '25000000', available_millionths: '100000000', attempt_virtual_ms: '61000', attempt_count: '1', filled_quantity: '10', cost: '250000000', fee: '13130000', debit: '263130000', payout: null, settled_net: null, winning_side: null, settlement_virtual_ms: null, settlement_recorded_at: null, ...overrides });
 const history = rows => ({ kind: 'history', page: { markets: rows, next_cursor: null } });
 async function open(h) { h.element('paper-panel').open = true; h.element('paper-panel').handlers.toggle(); await h.flush(); }
@@ -412,7 +412,7 @@ test('Go names the observed-data blocker, and Now and History label each run ori
   let current = null;
   const observed = run({ scenario_revision: 'observed_kalshi_btc15m_v1' });
   const h = await harness(t, { paper(args) {
-    if (args.operation === 'snapshot') return current ? snapshot(current, { origin: 'observed_kalshi', clock_multiplier: '1' }) : snapshot(null);
+    if (args.operation === 'snapshot') return current ? snapshot(current, { origin: 'observed_kalshi' }) : snapshot(null);
     if (args.operation === 'history') return history(current ? [receipt({ origin: 'observed_kalshi' }), receipt({ run_id: '0', paper_market_id: '1', origin: 'synthetic_controlled' })] : []);
     starts.push(args);
     throw { code: 'coinbase_disconnected' };

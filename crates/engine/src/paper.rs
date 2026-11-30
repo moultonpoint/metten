@@ -939,15 +939,7 @@ impl Run {
             run_id: self.id,
             generation: self.generation,
             last_value_transaction: self.last_value_transaction,
-            tokens: [
-                sources::Stream::Book,
-                sources::Stream::Trades,
-                sources::Stream::Brti,
-                sources::Stream::Metadata,
-                sources::Stream::Coinbase,
-                sources::Stream::Kraken,
-            ]
-            .map(|stream| self.sources.token(stream)),
+            tokens: sources::STREAMS.map(|stream| self.sources.token(stream)),
             epoch_ms: self.epoch_ms,
         }
     }
@@ -1048,10 +1040,13 @@ impl Run {
         // Monitoring continues while a purchase is checked: consult the venue before deciding.
         reconcile(store, venue, Some(self.id), "no_outcome")?;
         let mut recorder = lock(store)?;
-        recorder.paper_apply_deferred(Some(self.id), at)?;
-        let mut transition_market = None;
+        // An incoming result is compared with any deferred one before either is paid.
         if let Payload::Settlement(entry) = &input.payload {
             recorder.paper_settle(self.id, entry, at)?;
+        }
+        recorder.paper_apply_deferred(Some(self.id), at)?;
+        let mut transition_market = None;
+        if let Payload::Settlement(_) = &input.payload {
             self.live_funds = None;
         } else {
             if let Payload::Book(book) = &input.payload {
@@ -1073,12 +1068,21 @@ impl Run {
             }
             // Decision 10: rotate about every 12 hours, or earlier when the next market's
             // bindings would not fit the evaluator's catalog.
+            // A registration that would not fit rotates too: an opening missed at the capacity
+            // edge sends no boundary.
+            let full = self.bindings.len() + market_bindings(self.sources.requirements())
+                > strategy::BINDINGS;
             let rotate = self.discovering
-                && (input.virtual_ms >= self.epoch_ms.saturating_add(ROTATION_MS)
-                    || self.bindings.len() + market_bindings(self.sources.requirements())
-                        > strategy::BINDINGS)
-                && matches!(&input.payload, Payload::Source(e)
-                    if matches!(e.event, sources::SourceEvent::Boundary { .. }));
+                && match &input.payload {
+                    Payload::Source(e) => match e.event {
+                        sources::SourceEvent::Boundary { .. } => {
+                            full || input.virtual_ms >= self.epoch_ms.saturating_add(ROTATION_MS)
+                        }
+                        sources::SourceEvent::RegisterMarket { .. } => full,
+                        _ => false,
+                    },
+                    _ => false,
+                };
             if rotate {
                 let rules = saved_rules(&recorder, self.start.strategy_version_id)?;
                 // Release the old evaluator before allocating its replacement.

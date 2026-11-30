@@ -337,6 +337,65 @@ fn settlement_waits_for_an_uncertain_retry_and_pays_the_final_holding_once() {
     assert_eq!(probe.sends(), 2);
 }
 
+/// A result deferred while a purchase was checked, then a contradicting result read after the
+/// check finished: the two are compared before either pays, so the conflict is recorded and
+/// nothing is paid, whether the second arrives as a run input or at an explicit check.
+#[test]
+fn a_result_contradicting_a_deferred_one_pays_nothing() {
+    for explicit in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paper.sqlite");
+        let probe = Probe::default();
+        let engine = probe.open(&path);
+        let mut start = scenario(saved(&engine));
+        start.scenario_revision = OBSERVED_REVISION.into();
+        start.settings.limits = Some(DailyLimits {
+            maximum_loss: 50 * DOLLAR,
+            profit_target: None,
+            resume_next_day: true,
+        });
+        let mut driver = Driver::from_start(&engine, start);
+        let run = driver.context.run_id;
+        partial_then_uncertain_retry(&mut driver, &probe);
+        let deferred = scenario(1).settlement_manifest.remove(0);
+        driver.input(901000, Payload::Settlement(deferred.clone()));
+        let cash = driver.summary.cash.clone();
+        let contradicting = SettlementManifestEntry {
+            outcome_id: format!("{}:other", deferred.source_market_id),
+            winning_side: match deferred.winning_side {
+                rules::Side::Yes => rules::Side::No,
+                rules::Side::No => rules::Side::Yes,
+            },
+            available_ms: 902000,
+            ..deferred
+        };
+        let refused = if explicit {
+            engine.paper_control(run, Control::StopAfterMarket).unwrap();
+            driver.input(901500, Payload::Advance);
+            probe.plan(|p| p.hide_records = false);
+            engine.paper_check_settlement_with(run, vec![contradicting])
+        } else {
+            probe.plan(|p| p.hide_records = false);
+            engine.paper_input(Input {
+                context: driver.context,
+                ordinal: driver.ordinal + 1,
+                virtual_ms: 902000,
+                payload: Payload::Settlement(contradicting),
+            })
+        };
+        assert_eq!(
+            refused.unwrap_err().code,
+            "report_conflict",
+            "explicit {explicit}"
+        );
+        let summary = engine.paper_summary(run).unwrap();
+        assert_eq!(summary.control_state, "unresolved");
+        assert_eq!(summary.error_code.as_deref(), Some("report_conflict"));
+        assert!(summary.cash.parse::<i64>().unwrap() <= cash.parse::<i64>().unwrap());
+        assert_eq!(count(&path, "SELECT count(*) FROM paper_settlements"), 0);
+    }
+}
+
 #[test]
 fn recovery_keeps_newer_pause_and_stop_and_resume_waits_for_the_check() {
     let dir = tempfile::tempdir().unwrap();

@@ -710,16 +710,18 @@ impl Engine {
         self.paper_job(paper::Job::CheckSettlement(run, results), None)
     }
     /// Up to 64 confirmed holdings of `run` without a settlement whose market closed by
-    /// `through_ms` after Go, oldest first: (market, contract, close ms after Go).
+    /// `through_ms` after Go, oldest first after the market `after` (a cursor, so newer holdings
+    /// are reached past 64 older ones): (market, contract, close ms after Go).
     pub fn paper_unsettled(
         &self,
         run: i64,
         through_ms: i64,
+        after: Option<&str>,
     ) -> Result<Vec<(String, String, u64)>, paper::Failure> {
         self.recorder
             .lock()
             .map_err(|_| paper::Failure::new("storage"))?
-            .paper_unsettled(run, through_ms)
+            .paper_unsettled(run, through_ms, after)
     }
     /// The open run's current binding catalog, including markets it has discovered.
     pub fn paper_catalog(

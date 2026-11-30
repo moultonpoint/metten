@@ -59,10 +59,54 @@ Run on the final source, 2026-11-30.
 
 The native rotation test and the engine 12-hour rotation test each step many virtual hours through the debug evaluator and take two to eight minutes.
 
+## Round 2: changes at their receipt times
+
+Two independent reviews of `750bb52` traced most remaining defects to the driver reading a snapshot every 250 ms and stamping what it found with the read's time. Round 2 starts from `750bb52` (published `main` still `600873a`, queried with `git ls-remote --symref origin HEAD` at 2026-11-30 20:48 UTC) and replaces that design. The driver now consumes the source worker's accepted changes, each with its receipt time on the worker's clock, and interleaves them with market openings, closes and rule window edges in time order. Boundaries changed in the [native contract](../../src-tauri/src/README.md#observed-paper-runs-issue-91), the [engine contract](../../crates/engine/src/README.md#observed-data-paper-runs-issue-91), the [source policy](../sources/README.md#observed-paper-policy--30-november-2026), the [paper guide](../strategies/paper.md#run-on-observed-market-data) and the [code map](../agents/code-map.md).
+
+| Finding | Correction | Test |
+| --- | --- | --- |
+| R1 Receipt times | `Paper.changes` carries each change's receipt; `Observed::step` orders changes, openings, closes and deadlines by time, changes first at one instant | `a_book_change_queued_at_an_opening_is_applied_before_it` |
+| R2 Coverage per input | Every input that advances the clock carries every heard stream's coverage; the engine accepts coverage for any connected stream and keeps readiness when coverage rides on new values | `rolling_history_on_coinbase_and_brti_warms_up_and_buys` |
+| R3 Time-only rules | `ValidatedStrategy::deadlines` (window edges) and each close are inputs; a read with nothing due submits nothing | `a_one_second_purchase_window_is_not_missed` |
+| 1 Rollover read as loss | Continuity counters exclude the worker's own rollover (`Paper.rolled`); the stale-view fence is unchanged | `a_healthy_rollover_through_the_worker_enters_the_successor` |
+| 2 Disputed result paid | The incoming result is compared with the deferred one before either pays (run input and explicit check) | `a_result_contradicting_a_deferred_one_pays_nothing` |
+| 3 Slow read as sleep | The result read precedes the end-of-pass clock sample; a wall-clock jump during it is still checked | `result_reads_and_floor_strike_rereads_are_ordinary_metadata_work` |
+| 4 Stop on a quiet feed | `Advance` at each close | `stop_after_this_market_stops_at_close_on_a_quiet_feed` |
+| 5 Go replay drained | A matching committed Go returns first; eligibility is a peek (`paper_frame(None)`) | `a_go_retry_returns_the_running_run_and_drains_nothing` |
+| 6 Opening reference | Lacking `floor_strike` re-read at most every 15 s; every reference binding initialized; a changed one revokes the market | the metadata test above; `a_late_floor_strike_is_sent_once_and_a_changed_one_blocks_purchases` |
+| 7 Starvation past 64 | `paper_unsettled(.., after)` cursor; the driver advances it once the reader tried the page; the explicit check reads the next page | `the_unsettled_scan_pages_past_sixty_four_older_holdings` |
+| 8 Provider close | `final_result` returns the close; a result settles only when it matches the recorded close | `a_result_settles_only_when_its_close_matches` |
+| 9 Go checks data | Each requirement and the execution book need an accepted value of that source and field, plus a heard stream | `go_names_the_input_without_accepted_data` |
+| 10 Capacity after a missed opening | The engine rotates on a `RegisterMarket` that would not fit; the driver restarts after it | `a_run_rotates_at_capacity_even_after_a_missed_opening` |
+| 11 Change buffer | Reserved (6 × 128 × 2 KiB) while a run reads and handed off with each read; loss honored on the first read; records built only when claimed | `an_overflow_on_the_first_read_drops_that_read` |
+| 12 Snapshot failure | Clears the buffer and marks it lost; the driver disconnects at its own last time | `an_unreadable_view_loses_the_buffer` |
+| 13 Silent explicit check | `kalshi_disconnected` with holdings pending and no Kalshi | `the_explicit_check_settles_in_one_call_or_names_the_missing_source` |
+| 14 Kalshi `last_trade` | Recorded limit in the source policy and paper guide; not loosened | `go_names_the_input_without_accepted_data` |
+| 15 Trims | Replay market query inside the scripted branch; `clock_multiplier` removed; `Stream::source`, `Stream::provider` and `STREAMS` public, native `STREAMS`, `STREAM_SOURCE`, `STREAM_PROVIDER`, `SOURCE_STREAMS`, `stream_source` and the token literal deleted; `required_sources` folded into the Go check | compile, frontend tests |
+
+Native observed tests feed raw provider messages through the real decoders and `SourceWorker`. Two cases set what the worker cannot produce synchronously on the read itself: the sleep/wake rebase's loss flags and final results read over HTTP (the HTTP path has its own test). Every new native test was run against the old behaviours reintroduced and failed. The earlier hand-built-frame tests were replaced.
+
+### Round-2 checks
+
+Run on the round-2 source, 2026-11-30.
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed. |
+| `cargo test --workspace --locked` | Native 159 passed, one previously ignored (about 55 s, the capacity test about 36 s of it); engine 248 passed, two ignored (`interruptions` and `observed` about 3 minutes each). |
+| `cargo test -p metten-engine --release --locked --test strategy -- --ignored` | Two passed. |
+| `npm run lint`, `npm run check`, `npm run build` | Passed; 53 frontend tests. |
+| `tests/credential-runner.test.py`, `tests/check-staged.test.py`, `tests/paper-runner.test.py` | 8, 5 and 7 passed. |
+| `npm run tauri build -- --bundles app`, `scripts/verify-paper.py` | Built; the packaged synthetic paper check passed. It does not exercise observed data. |
+
+### Round-2 limits
+
+- A reconnect's fresh snapshot that arrives in the same read as the loss is dropped with it, so a quiet book waits for its next change (`shortcut:` in `Observed::step`).
+- A `held_for` or rolling value that turns true with time alone is evaluated at the next change or lease renewal, about every 5 s; only window edges and closes are scheduled.
+- A Kalshi `market_lifecycle_v2` message for a tracked market is still a metadata loss under the worker's existing policy.
+- The capacity test takes about 36 s and the whole native suite about 25 s more in a debug build.
+
 ## Limits
 
-- No real Kalshi, Coinbase or Kraken connection was made. The real Kalshi check of `floor_strike` against the market rules text, and of the final-result status values (`finalized`, `settled`), remains with the lead before merge.
-- Changes take the poll's time (up to 250 ms late), so one that arrived just before an opening applies after it.
-- An input carries one stream's coverage, so a strategy with history on two streams has the second uncovered between its changes.
-- More than 64 unsettled holdings past close are read 64 at a time, oldest first.
+- No real Kalshi, Coinbase or Kraken connection was made. The real Kalshi check of `floor_strike` against the market rules text (when it appears and whether it changes), and of the final-result status values (`finalized`, `settled`), remains with the lead before merge.
 - Paper outcomes do not prove live acceptance or fills.

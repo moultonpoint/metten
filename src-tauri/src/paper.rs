@@ -18,9 +18,10 @@ pub fn decode(body: &tauri::ipc::InvokeBody) -> Result<Request, Failure> {
     bounded_response(value, 16384)?;
     Ok(request)
 }
-/// Reads the native source owner's latest published facts, first asking it to read these
-/// markets' final results; `None` when no sources are running.
-pub type Observe = Arc<dyn Fn(&[String]) -> Option<Frame> + Send + Sync>;
+/// Reads the native source owner's latest published facts (`SourceView::paper_frame`): with the
+/// markets whose final results are wanted, the driver's read of every change since its last; with
+/// `None`, a peek that changes nothing. `None` when no sources are running.
+pub type Observe = Arc<dyn Fn(Option<&[String]>) -> Option<Frame> + Send + Sync>;
 #[derive(Default)]
 pub struct NativePaper {
     stop: Arc<AtomicBool>,
@@ -28,6 +29,8 @@ pub struct NativePaper {
     manual: bool,
     manual_driver: Option<Driver>,
     pub observe: Option<Observe>,
+    /// Where the next explicit check's page of unsettled holdings starts.
+    check_cursor: Option<String>,
 }
 struct Playback {
     run_id: i64,
@@ -150,14 +153,16 @@ impl NativePaper {
                 let result = (|| {
                     let mut driver = driver;
                     if let Some((observe, mut observed)) = observed {
-                        // Observed data at real time: poll the source owner four times a second.
+                        // Observed data at real time: read the source owner four times a second.
                         while !stopped.load(Ordering::SeqCst)
                             && driver.summary.control_state != "stopped"
                         {
                             thread::sleep(Duration::from_millis(250));
-                            // No source owner: every feed is lost.
-                            let frame = observe(&observed.wanted).unwrap_or_else(|| Frame {
-                                now_utc: utc_now().unwrap_or_default(),
+                            // No readable source owner: every feed is lost at the run's own last
+                            // time, never on another clock.
+                            let frame = observe(Some(&observed.wanted)).unwrap_or_else(|| Frame {
+                                now_utc: observed.go_utc + driver.virtual_ms as i64,
+                                lost: [true; 6],
                                 ..Frame::default()
                             });
                             observed.step(&mut driver, frame, &stopped)?;
@@ -222,24 +227,46 @@ pub fn dispatch(
             observed,
         } => {
             let utc = utc_now()?;
+            // A retried Go resolves to its committed run before anything is checked.
+            let replay = engine
+                .paper_latest()?
+                .is_some_and(|run| run.start_uuid == start_uuid);
             let (mut start, scenario) = if observed {
-                // Go is blocked with a specific reason when a required source lacks its own
-                // access or recent data.
+                // Go is blocked with a specific reason when a required input lacks its own access
+                // or recent accepted data; the execution book is always required. A peek: the
+                // running run's changes stay with it.
                 let frame = state
                     .observe
                     .as_ref()
-                    .and_then(|observe| observe(&[]))
+                    .and_then(|observe| observe(None))
                     .unwrap_or_default();
-                for source in required_sources(&engine, version_id)? {
-                    let (stream, code) = match source {
-                        strategy::Source::Kalshi => (source::Stream::Book, "kalshi_disconnected"),
-                        strategy::Source::Brti => (source::Stream::Brti, "brti_disconnected"),
-                        strategy::Source::Coinbase => {
-                            (source::Stream::Coinbase, "coinbase_disconnected")
-                        }
-                        strategy::Source::Kraken => (source::Stream::Kraken, "kraken_disconnected"),
+                let book = strategy::SourceRequirement {
+                    input_id: String::new(),
+                    source: strategy::Source::Kalshi,
+                    instrument: "current_contract".into(),
+                    field: "buyable_ask".into(),
+                    unit: strategy::RuleUnit::ContractCents,
+                    side: None,
+                    startup_ms: 0,
+                    implicit: true,
+                };
+                for r in rules(&engine, version_id)?
+                    .source_requirements()
+                    .iter()
+                    .chain([&book])
+                    .filter(|_| !replay)
+                {
+                    let code = match r.source {
+                        strategy::Source::Kalshi => "kalshi_disconnected",
+                        strategy::Source::Brti => "brti_disconnected",
+                        strategy::Source::Coinbase => "coinbase_disconnected",
+                        strategy::Source::Kraken => "kraken_disconnected",
                     };
-                    if !frame.open[source as usize] || !frame.heard(stream as usize, i64::MIN) {
+                    // The opening reference arrives with each market's metadata, after Go.
+                    let data = r.instrument == "current_market"
+                        || (frame.heard(stream(r), i64::MIN)
+                            && frame.accepted.contains(&(r.source, r.field.clone())));
+                    if !frame.open[r.source as usize] || !data {
                         return Err(Failure::new(code));
                     }
                 }
@@ -305,8 +332,9 @@ pub fn dispatch(
             {
                 return Err(Failure::new("run_active"));
             }
-            // Ask for every closed holding's result and wait a bounded time for the reads; a
-            // result that has not arrived stays pending for a later check.
+            // Ask for one page of closed holdings' results and wait a bounded time for the reads;
+            // a result that has not arrived stays pending for a later check, which reads the next
+            // page.
             let go: i64 = engine
                 .paper_summary(run_id)?
                 .go_utc_ms
@@ -315,19 +343,28 @@ pub fn dispatch(
             let deadline = Instant::now() + Duration::from_secs(8);
             let results = loop {
                 let at = u64::try_from(utc_now()? - go).map_err(|_| Failure::new("range"))?;
-                let pending = engine.paper_unsettled(run_id, at as i64)?;
+                let pending =
+                    engine.paper_unsettled(run_id, at as i64, state.check_cursor.as_deref())?;
                 let wanted: Vec<_> = pending.iter().map(|m| m.0.clone()).collect();
-                let found = state
+                let frame = state
                     .observe
                     .as_ref()
-                    .and_then(|observe| observe(&wanted))
-                    .map(|frame| frame.results);
-                let results = settlements(&pending, found.as_deref().unwrap_or_default(), at);
-                if found.is_none()
-                    || results.len() == pending.len()
+                    .and_then(|observe| observe(Some(&wanted)))
+                    .filter(|frame| frame.open[strategy::Source::Kalshi as usize]);
+                // Results are read from Kalshi: without it a pending holding cannot settle.
+                let Some(frame) = frame.filter(|_| !pending.is_empty()) else {
+                    if pending.is_empty() {
+                        state.check_cursor = None;
+                        break Vec::new();
+                    }
+                    return Err(Failure::new("kalshi_disconnected"));
+                };
+                let results = settlements(&pending, &frame.results, at, go);
+                if results.len() == pending.len()
                     || Instant::now() >= deadline
                     || state.stop.load(Ordering::SeqCst)
                 {
+                    state.check_cursor = pending.get(63).map(|m| m.0.clone());
                     break results;
                 }
                 thread::sleep(Duration::from_millis(250));
@@ -369,8 +406,8 @@ pub fn dispatch(
                         .is_some_and(|r| r.run_id == p.run_id.to_string())
                 })
                 .and_then(|p| *p.error.lock().unwrap());
-            let (origin, clock) = origin(run.as_ref().map(|r| r.scenario_revision.as_str()));
-            json!({"kind":"snapshot","run":run,"qualification":qualification,"effective_paused":paused,"stop_after_market":stop_after,"effective_generation":generation.to_string(),"playback_error":error,"origin":origin,"clock_multiplier":clock})
+            let origin = origin(run.as_ref().map(|r| r.scenario_revision.as_str()));
+            json!({"kind":"snapshot","run":run,"qualification":qualification,"effective_paused":paused,"stop_after_market":stop_after,"effective_generation":generation.to_string(),"playback_error":error,"origin":origin})
         }
         Request::History {
             run_id,
@@ -380,7 +417,7 @@ pub fn dispatch(
             let origins: Vec<_> = page
                 .markets
                 .iter()
-                .map(|m| origin(Some(&m.scenario_revision)).0)
+                .map(|m| origin(Some(&m.scenario_revision)))
                 .collect();
             let mut value = json!({"kind":"history","page":page});
             if let Some(markets) = value["page"]["markets"].as_array_mut() {
@@ -395,7 +432,7 @@ pub fn dispatch(
             paper_market_id,
         } => {
             let run = engine.paper_summary(run_id)?;
-            let (origin, _) = origin(Some(&run.scenario_revision));
+            let origin = origin(Some(&run.scenario_revision));
             let settlement = if origin == "observed_kalshi" {
                 "the market's final Kalshi result, read after close; no settlement fee"
             } else {
@@ -424,15 +461,15 @@ pub fn dispatch(
     Ok(value)
 }
 fn reply_value(reply: Reply) -> Value {
-    let (origin, clock) = origin(Some(&reply.summary.scenario_revision));
-    json!({"kind":"snapshot","run":reply.summary,"effective_paused":reply.effective_paused,"effective_generation":reply.effective_generation.to_string(),"completion_revision":reply.completion_revision,"origin":origin,"clock_multiplier":clock})
+    let origin = origin(Some(&reply.summary.scenario_revision));
+    json!({"kind":"snapshot","run":reply.summary,"effective_paused":reply.effective_paused,"effective_generation":reply.effective_generation.to_string(),"completion_revision":reply.completion_revision,"origin":origin})
 }
-/// Each run's data origin and clock, from its immutable recorded provenance.
-fn origin(revision: Option<&str>) -> (&'static str, &'static str) {
+/// Each run's data origin, from its immutable recorded provenance; the origin names its clock.
+fn origin(revision: Option<&str>) -> &'static str {
     if revision == Some(OBSERVED_REVISION) {
-        ("observed_kalshi", "1")
+        "observed_kalshi"
     } else {
-        ("synthetic_controlled", "20")
+        "synthetic_controlled"
     }
 }
 fn utc_now() -> Result<i64, Failure> {
@@ -444,40 +481,31 @@ fn utc_now() -> Result<i64, Failure> {
     )
     .map_err(|_| Failure::new("range"))
 }
-fn requirements(
-    engine: &Engine,
-    version: i64,
-) -> Result<Vec<strategy::SourceRequirement>, Failure> {
+fn rules(engine: &Engine, version: i64) -> Result<metten_engine::ValidatedStrategy, Failure> {
     match engine.strategies(metten_engine::StrategyRequest::Detail {
         version_id: version,
     }) {
         Ok(metten_engine::StrategyResponse::Detail { version }) => {
             metten_engine::ValidatedStrategy::parse(version.json.as_deref().unwrap_or_default())
-                .map(|rules| rules.source_requirements())
                 .map_err(|_| Failure::new("unsupported_input"))
         }
         _ => Err(Failure::new("unsupported_input")),
     }
 }
-fn required_sources(engine: &Engine, version: i64) -> Result<Vec<strategy::Source>, Failure> {
-    let mut sources = vec![strategy::Source::Kalshi];
-    for r in requirements(engine, version)? {
-        if !sources.contains(&r.source) {
-            sources.push(r.source);
-        }
-    }
-    Ok(sources)
-}
-/// Final results read after close for pending holdings, as settlement inputs available `at`.
+/// Final results read after close for pending holdings, as settlement inputs available `at`. A
+/// result counts only when the provider's close matches the recorded one.
 fn settlements(
     pending: &[(String, String, u64)],
-    found: &[(String, strategy::Side)],
+    found: &[(String, strategy::Side, i64)],
     at: u64,
+    go_utc: i64,
 ) -> Vec<SettlementManifestEntry> {
     pending
         .iter()
         .filter_map(|(ticker, contract, close)| {
-            let (_, side) = found.iter().find(|(t, _)| t == ticker)?;
+            let (_, side, _) = found.iter().find(|(t, _, provider_close)| {
+                t == ticker && provider_close.checked_sub(go_utc) == i64::try_from(*close).ok()
+            })?;
             Some(SettlementManifestEntry {
                 source_market_id: ticker.clone(),
                 source_contract_id: contract.clone(),
@@ -497,25 +525,33 @@ fn settlements(
         .collect()
 }
 
-/// One poll of the native source owner (times in UTC ms on its clock).
+/// One read of the native source owner (times in UTC ms on its clock).
 #[derive(Clone, Default)]
 pub struct Frame {
-    /// The source owner's clock when read; heard times use the same clock.
+    /// The source owner's clock when read; heard and receipt times use the same clock.
     pub now_utc: i64,
     /// Access per `strategy::Source as usize`: connected, enabled and its stream not blocked.
     pub open: [bool; 4],
     /// Per `sources::Stream as usize`: the last frame proving that stream connected and in
     /// sequence (decision 7).
     pub heard_utc: [Option<i64>; 6],
-    /// Revocation counters per stream; any change is a gap or loss.
+    /// Continuity counters per stream: any change is a gap or loss. The source owner's own market
+    /// rollover is not one.
     pub epochs: [u64; 6],
-    /// Per stream: accepted changes were dropped, or the clock was rebased, since the last poll.
+    /// Per stream: accepted changes were dropped, the reader stopped or the clock was rebased
+    /// since the last read.
     pub lost: [bool; 6],
+    /// (source, field) of every value the source owner has accepted since its stream's last loss.
+    pub accepted: Vec<(strategy::Source, String)>,
     pub markets: Vec<FrameMarket>,
-    /// Every accepted change since the last poll, oldest first: (stream, values).
-    pub changes: Vec<(usize, Vec<FrameValue>)>,
-    /// Final results read after close.
-    pub results: Vec<(String, strategy::Side)>,
+    /// Every accepted change since the last read, oldest first: (receipt UTC ms, stream, values).
+    pub changes: Vec<(i64, usize, Vec<FrameValue>)>,
+    /// Final results read after close: (market, winner, provider close UTC ms).
+    pub results: Vec<(String, strategy::Side, i64)>,
+    /// The result reader has tried every wanted market since that list last changed.
+    pub rotated: bool,
+    /// The memory reserved for `changes`, released when this read is dropped.
+    pub charge: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
 }
 impl Frame {
     /// Decision 7: the stream was heard within the last 10 seconds, and after `after_utc`.
@@ -550,24 +586,32 @@ const HEARD_MS: i64 = 10_000;
 const WINDOW_MS: u64 = 900_000;
 /// The paper guide: an opening seen later than this was missed, and its market is not entered.
 const LATE_OPENING_MS: u64 = 1000;
-const STREAMS: [source::Stream; 6] = [
-    source::Stream::Book,
-    source::Stream::Trades,
-    source::Stream::Brti,
-    source::Stream::Metadata,
-    source::Stream::Coinbase,
-    source::Stream::Kraken,
-];
-/// Per stream, the `strategy::Source as usize` whose access it needs, and its provider.
-const STREAM_SOURCE: [usize; 6] = [0, 0, 1, 0, 2, 3];
-const STREAM_PROVIDER: [usize; 6] = [0, 0, 0, 0, 1, 2];
-const PROVIDERS: [(source::Provider, source::Stream, usize); 3] = [
-    (source::Provider::Kalshi, source::Stream::Book, 0),
-    (source::Provider::Coinbase, source::Stream::Coinbase, 2),
-    (source::Provider::Kraken, source::Stream::Kraken, 3),
+/// Per provider: its connection stream and the source whose access it needs.
+const PROVIDERS: [(source::Provider, source::Stream, strategy::Source); 3] = [
+    (
+        source::Provider::Kalshi,
+        source::Stream::Book,
+        strategy::Source::Kalshi,
+    ),
+    (
+        source::Provider::Coinbase,
+        source::Stream::Coinbase,
+        strategy::Source::Coinbase,
+    ),
+    (
+        source::Provider::Kraken,
+        source::Stream::Kraken,
+        strategy::Source::Kraken,
+    ),
 ];
 const KRAKEN: usize = source::Stream::Kraken as usize;
 const METADATA: usize = source::Stream::Metadata as usize;
+fn provider_of(stream: usize) -> usize {
+    source::STREAMS[stream].provider() as usize
+}
+fn access(stream: usize) -> usize {
+    source::STREAMS[stream].source() as usize
+}
 
 /// What the driver last sent for one binding.
 struct Sent {
@@ -583,26 +627,33 @@ struct Sent {
     book: Option<Book>,
 }
 
-/// Translates polled source facts into an observed run's inputs. It owns only what it already
-/// sent; the run's SourceState decides usability, the engine decides purchases.
+/// Translates the source owner's accepted changes, at their receipt times, into an observed run's
+/// inputs. It owns only what it already sent; the run's SourceState decides usability, the engine
+/// decides purchases.
 struct Observed {
     go_utc: i64,
     requirements: Vec<strategy::SourceRequirement>,
+    /// Rule window edges, ms after each market's open: evaluated there with no new evidence.
+    deadlines: Vec<u64>,
     catalog: Vec<strategy::BindingDescriptor>,
     epoch_ms: u64,
     open: [bool; 3],
-    epochs: [u64; 6],
+    /// The continuity counters last read; `None` before the first read.
+    epochs: Option<[u64; 6]>,
     /// Per stream: start of its continuously heard interval (run ms), and when it was last lost
     /// (UTC ms); only frames heard after a loss count again.
     span: [Option<u64>; 6],
     lost_utc: [i64; 6],
-    /// Markets registered in the run's current source state: (ticker, open ms after Go).
-    markets: Vec<(String, u64)>,
+    /// Markets registered in the run's current source state: (ticker, open ms after Go, the
+    /// opening reference first sent).
+    markets: Vec<(String, u64, Option<strategy::Decimal>)>,
     verified: Vec<String>,
     sent: Vec<Sent>,
     number: u64,
     settled: Vec<String>,
+    /// The page of unsettled holdings whose results are wanted, and where the next page starts.
     wanted: Vec<String>,
+    cursor: Option<String>,
 }
 fn stream(r: &strategy::SourceRequirement) -> usize {
     (match (r.source, r.field.as_str()) {
@@ -623,16 +674,23 @@ fn market_of(binding: &strategy::BindingDescriptor) -> Option<&str> {
         | strategy::BindingScope::Contract { market_id, .. } => Some(market_id),
     }
 }
+/// When something is due within one read, in time order.
+enum Due {
+    Change(usize),
+    Opening(String),
+    Advance,
+}
 impl Observed {
     fn new(engine: &Engine, run: &RunSummary) -> Result<Self, Failure> {
-        let version = positive_id(&run.strategy_version_id)?;
+        let rules = rules(engine, positive_id(&run.strategy_version_id)?)?;
         Ok(Self {
             go_utc: run.go_utc_ms.parse().map_err(|_| Failure::new("storage"))?,
-            requirements: requirements(engine, version)?,
+            requirements: rules.source_requirements(),
+            deadlines: rules.deadlines(),
             catalog: engine.paper_catalog(positive_id(&run.run_id)?)?,
             epoch_ms: 0,
             open: [false; 3],
-            epochs: [0; 6],
+            epochs: None,
             span: [None; 6],
             lost_utc: [i64::MIN; 6],
             markets: Vec::new(),
@@ -641,6 +699,7 @@ impl Observed {
             number: 0,
             settled: Vec::new(),
             wanted: Vec::new(),
+            cursor: None,
         })
     }
     /// A rotated run (decision 10) starts a fresh source state: prepare everything again.
@@ -660,114 +719,82 @@ impl Observed {
         let b = self.catalog.iter().find(|b| b.binding_id == binding)?;
         self.requirements.iter().find(|r| r.input_id == b.input_id)
     }
+    /// Closed markets are retired: nothing at or after their close names them again.
+    fn retire(&mut self, at: u64) {
+        self.markets.retain(|(_, open, _)| open + WINDOW_MS > at);
+        let markets = &self.markets;
+        self.verified
+            .retain(|t| markets.iter().any(|(m, ..)| m == t));
+        let catalog = &self.catalog;
+        self.sent.retain(|x| {
+            catalog.iter().any(|b| {
+                b.binding_id == x.binding
+                    && market_of(b).is_none_or(|id| markets.iter().any(|(m, ..)| m == id))
+            })
+        });
+    }
+    /// Quiet coverage up to `at` for every binding of a stream heard continuously since its span
+    /// began (decision 7). Kraken supplies only its latest price, never history.
+    fn coverage(&self, at: u64, frame: &Frame) -> Vec<strategy::CoverageFact> {
+        self.sent
+            .iter()
+            .filter_map(|x| {
+                let s = x.stream;
+                let start = self.span[s].filter(|_| {
+                    s != KRAKEN
+                        && self.open[provider_of(s)]
+                        && frame.open[access(s)]
+                        && frame.heard(s, self.lost_utc[s])
+                })?;
+                let from = start.max(x.since);
+                (from < at).then_some(strategy::CoverageFact {
+                    binding_id: x.binding,
+                    start_ms: from,
+                    end_ms: at,
+                })
+            })
+            .collect()
+    }
+    /// One source update at `at` on `stream`, or a quiet certificate on the first covered stream.
+    /// An input that advances the clock carries every heard stream's coverage, so rolling history
+    /// on several streams warms up together.
     fn update(
         &self,
         driver: &mut Driver,
+        frame: &Frame,
         at: u64,
-        stream: usize,
+        stream: Option<usize>,
         updates: Vec<source::BindingUpdate>,
-        coverage: Vec<strategy::CoverageFact>,
         stop: &AtomicBool,
     ) -> Result<(), Failure> {
-        let token = driver.context.tokens[stream];
+        let coverage = if driver.virtual_ms < at {
+            self.coverage(at, frame)
+        } else {
+            Vec::new()
+        };
+        let Some(s) = stream.or_else(|| {
+            let first = coverage.first()?;
+            self.sent
+                .iter()
+                .find(|x| x.binding == first.binding_id)
+                .map(|x| x.stream)
+        }) else {
+            return Ok(());
+        };
+        if updates.is_empty() && coverage.is_empty() {
+            return Ok(());
+        }
+        let token = driver.context.tokens[s];
         driver.event(
             at,
             source::SourceEvent::Update {
-                stream: STREAMS[stream],
+                stream: source::STREAMS[s],
                 token,
                 updates,
                 coverage,
             },
             stop,
         )
-    }
-    /// Before the first input at `at`: renew each heard stream's leases (and the books bound to
-    /// them, under the same observation identity) and certify its quiet coverage up to `at`.
-    /// The first of these advances the evaluator's clock, so history streams go first.
-    // shortcut: an input carries one stream's coverage, so with history on two streams the second
-    // is uncovered between changes; let the engine take multi-stream coverage when one needs both.
-    fn cover(
-        &mut self,
-        driver: &mut Driver,
-        at: u64,
-        frame: &Frame,
-        renew: bool,
-        stop: &AtomicBool,
-    ) -> Result<(), Failure> {
-        if driver.virtual_ms >= at {
-            return Ok(());
-        }
-        let mut streams: Vec<usize> = (0..6).collect();
-        streams.sort_by_key(|&s| {
-            !self
-                .requirements
-                .iter()
-                .any(|r| stream(r) == s && r.startup_ms > 0)
-        });
-        for s in streams {
-            let (Some(heard), true) = (
-                frame.heard_utc[s],
-                frame.open[STREAM_SOURCE[s]] && frame.heard(s, self.lost_utc[s]),
-            ) else {
-                continue;
-            };
-            let lease = u64::try_from(heard - self.go_utc + HEARD_MS).unwrap_or(0);
-            let mut updates = Vec::new();
-            let mut coverage = Vec::new();
-            let mut books = Vec::new();
-            for i in 0..self.sent.len() {
-                if self.sent[i].stream != s {
-                    continue;
-                }
-                let binding = self.sent[i].binding;
-                let (Some(descriptor), Some(unit)) = (
-                    self.catalog
-                        .iter()
-                        .find(|b| b.binding_id == binding)
-                        .cloned(),
-                    self.requirement(binding).map(|r| r.unit),
-                ) else {
-                    continue;
-                };
-                let x = &mut self.sent[i];
-                if renew && lease > x.lease {
-                    x.lease = lease;
-                    updates.push(source::BindingUpdate {
-                        binding: descriptor,
-                        unit,
-                        value: None,
-                        valid_until_ms: Some(lease),
-                    });
-                    if let Some(book) = x
-                        .book
-                        .as_mut()
-                        .filter(|b| b.source_generation == driver.context.generation)
-                    {
-                        book.valid_until_ms = lease;
-                        books.push(book.clone());
-                    }
-                }
-                // Kraken supplies only its latest price, never history.
-                if let Some(start) = self.span[s].filter(|_| s != KRAKEN) {
-                    let from = start.max(x.since);
-                    if from < at {
-                        coverage.push(strategy::CoverageFact {
-                            binding_id: binding,
-                            start_ms: from,
-                            end_ms: at,
-                        });
-                    }
-                }
-            }
-            if updates.is_empty() && coverage.is_empty() {
-                continue;
-            }
-            self.update(driver, at, s, updates, coverage, stop)?;
-            for book in books {
-                driver.submit(at, Payload::Book(book), stop)?;
-            }
-        }
-        Ok(())
     }
     fn step(
         &mut self,
@@ -779,104 +806,63 @@ impl Observed {
             return Ok(());
         };
         if at < driver.virtual_ms {
-            // Only a clock rebase steps back: the next poll treats every feed as lost.
-            self.epochs = [0; 6];
+            // Only a clock rebase steps back: the next read treats every feed as lost.
+            self.epochs = Some([0; 6]);
             return Ok(());
         }
         self.reset_if_rotated(driver, stop)?;
         let run = driver.context.run_id;
-        // A closed feed, a gap, a revocation or dropped changes since the last poll end the
-        // connection for paper, dated at the last input so nothing covers the hole (U3); this
-        // poll's changes from that provider may straddle the hole and are dropped.
+        let last = driver.virtual_ms;
+        // A closed feed, a gap, a revocation, dropped changes or a rebase since the last read end
+        // the connection for paper, dated at the last input so nothing covers the hole (U3). This
+        // read's changes from that provider may straddle the hole and are dropped, even on the
+        // first read.
+        // shortcut: a reconnect's fresh snapshot in the same read is dropped too, so a quiet book
+        // waits for its next change; record each change's continuity counter if that matters.
         let mut lost = [false; 3];
         for (p, (provider, connection, source)) in PROVIDERS.into_iter().enumerate() {
-            let streams = (0..6).filter(|&s| STREAM_PROVIDER[s] == p);
-            lost[p] = self.open[p]
-                && (!frame.open[source]
-                    || streams
-                        .clone()
-                        .any(|s| frame.epochs[s] != self.epochs[s] || frame.lost[s]));
+            let streams = (0..6).filter(|&s| provider_of(s) == p);
+            lost[p] = (self.open[p] && !frame.open[source as usize])
+                || streams
+                    .clone()
+                    .any(|s| frame.lost[s] || self.epochs.is_some_and(|e| e[s] != frame.epochs[s]));
             if !lost[p] {
                 continue;
             }
             for s in streams {
                 self.lost_utc[s] = frame.now_utc;
             }
-            let token = driver.context.tokens[connection as usize];
-            driver.event(
-                driver.virtual_ms,
-                source::SourceEvent::Connection {
-                    provider,
-                    token,
-                    state: source::Connection::Disconnected,
-                },
-                stop,
-            )?;
-            self.open[p] = false;
-            self.sent.retain(|x| STREAM_PROVIDER[x.stream] != p);
-            if p == 0 {
-                self.verified.clear();
+            if self.open[p] {
+                let token = driver.context.tokens[connection as usize];
+                driver.event(
+                    last,
+                    source::SourceEvent::Connection {
+                        provider,
+                        token,
+                        state: source::Connection::Disconnected,
+                    },
+                    stop,
+                )?;
+                self.open[p] = false;
+                self.sent.retain(|x| provider_of(x.stream) != p);
+                if p == 0 {
+                    self.verified.clear();
+                }
             }
         }
-        self.epochs = frame.epochs;
+        self.epochs = Some(frame.epochs);
         for s in 0..6 {
-            if frame.open[STREAM_SOURCE[s]] && frame.heard(s, self.lost_utc[s]) {
+            if frame.open[access(s)] && frame.heard(s, self.lost_utc[s]) {
                 self.span[s].get_or_insert(at);
             } else {
                 self.span[s] = None;
             }
         }
-        // Exact openings first, with quiet coverage through each, so the engine retires the
-        // closed market before a successor registers.
-        // shortcut: changes take the poll's time (up to 250 ms late), so one that arrived just
-        // before an opening applies after it; submit at receipt time if that ever matters.
-        let mut openings: Vec<_> = self
-            .markets
-            .iter()
-            .filter(|(_, open)| {
-                driver.virtual_ms < *open && *open <= at && at - *open <= LATE_OPENING_MS
-            })
-            .cloned()
-            .collect();
-        openings.sort_by_key(|(_, open)| *open);
-        for (ticker, open) in openings {
-            self.cover(driver, open, &frame, false, stop)?;
-            driver.event(
-                open,
-                source::SourceEvent::Boundary { market_id: ticker },
-                stop,
-            )?;
-            if driver.context.epoch_ms != self.epoch_ms {
-                // Rotated (decision 10): this poll describes the old state; start afresh.
-                return Ok(());
-            }
-        }
-        // Closed markets are retired: nothing at `at` names them again.
-        self.markets.retain(|(_, open)| open + WINDOW_MS > at);
-        let markets = &self.markets;
-        self.verified
-            .retain(|t| markets.iter().any(|(m, _)| m == t));
-        let catalog = &self.catalog;
-        self.sent.retain(|x| {
-            catalog.iter().any(|b| {
-                b.binding_id == x.binding
-                    && market_of(b).is_none_or(|id| markets.iter().any(|(m, _)| m == id))
-            })
-        });
-        // Renew leases before they lapse while their feed is heard.
-        if self.sent.iter().any(|x| {
-            x.lease < at + HEARD_MS as u64 / 2
-                && frame.open[STREAM_SOURCE[x.stream]]
-                && frame.heard(x.stream, self.lost_utc[x.stream])
-        }) {
-            self.cover(driver, at, &frame, true, stop)?;
-        }
         for (p, (provider, connection, source)) in PROVIDERS.into_iter().enumerate() {
-            if !self.open[p] && frame.open[source] {
-                self.cover(driver, at, &frame, true, stop)?;
+            if !self.open[p] && frame.open[source as usize] {
                 let token = driver.context.tokens[connection as usize];
                 driver.event(
-                    at,
+                    last,
                     source::SourceEvent::Connection {
                         provider,
                         token,
@@ -893,14 +879,15 @@ impl Observed {
             let Ok(open) = u64::try_from(m.open_utc - self.go_utc) else {
                 continue;
             };
-            let known = self.markets.iter().any(|(t, _)| *t == m.ticker);
-            // A replaced schedule never re-verifies the registered one: purchases stay blocked.
-            let replaced = self
-                .markets
-                .iter()
-                .any(|(t, o)| *t == m.ticker && *o != open);
+            let known = self.markets.iter().find(|(t, ..)| *t == m.ticker).cloned();
+            // A replaced schedule, or an opening reference changed after it was sent (decision
+            // 9), never re-verifies the registered market: purchases stay blocked.
+            let replaced = known.as_ref().is_some_and(|(_, o, reference)| {
+                *o != open || reference.is_some_and(|r| m.opening != Some(r))
+            });
             if !m.verified || replaced || !self.open[0] || open + WINDOW_MS <= at {
-                if known && (!m.verified || replaced) && self.verified.contains(&m.ticker) {
+                if known.is_some() && (!m.verified || replaced) && self.verified.contains(&m.ticker)
+                {
                     self.verified.retain(|t| *t != m.ticker);
                     // Revoked metadata revokes the market's prices too: restart them from scratch.
                     let catalog = &self.catalog;
@@ -909,9 +896,8 @@ impl Observed {
                             b.binding_id == x.binding && market_of(b) == Some(m.ticker.as_str())
                         })
                     });
-                    self.cover(driver, at, &frame, true, stop)?;
                     driver.event(
-                        at,
+                        last,
                         source::SourceEvent::Metadata {
                             token: metadata,
                             market_id: m.ticker.clone(),
@@ -922,15 +908,12 @@ impl Observed {
                 }
                 continue;
             }
-            if !known {
+            if known.is_none() {
                 if self.markets.len() == 2 {
                     continue;
                 }
-                self.cover(driver, at, &frame, true, stop)?;
-                // Retires a closed market whose opening was missed before its successor arrives.
-                driver.submit(at, Payload::Advance, stop)?;
                 driver.event(
-                    at,
+                    last,
                     source::SourceEvent::RegisterMarket {
                         token: metadata,
                         descriptor: strategy::MarketDescriptor {
@@ -945,13 +928,16 @@ impl Observed {
                     },
                     stop,
                 )?;
-                self.markets.push((m.ticker.clone(), open));
+                if driver.context.epoch_ms != self.epoch_ms {
+                    // Rotated at capacity (decision 10): the next read starts afresh.
+                    return Ok(());
+                }
+                self.markets.push((m.ticker.clone(), open, None));
                 self.catalog = driver.catalog(stop)?;
             }
             if !self.verified.contains(&m.ticker) {
-                self.cover(driver, at, &frame, true, stop)?;
                 driver.event(
-                    at,
+                    last,
                     source::SourceEvent::Metadata {
                         token: metadata,
                         market_id: m.ticker.clone(),
@@ -961,176 +947,303 @@ impl Observed {
                 )?;
                 self.verified.push(m.ticker.clone());
             }
-            // Decision 9: the opening reference, as soon as Kalshi shows it.
-            let reference = self.catalog.iter().find(|b| {
-                market_of(b) == Some(m.ticker.as_str())
-                    && self
+            // Decision 9: every opening reference binding of the market, as soon as Kalshi shows it.
+            let Some(value) = m.opening else {
+                continue;
+            };
+            let updates: Vec<_> = self
+                .catalog
+                .iter()
+                .filter(|b| {
+                    market_of(b) == Some(m.ticker.as_str())
+                        && !self.sent.iter().any(|x| x.binding == b.binding_id)
+                })
+                .filter_map(|b| {
+                    let r = self
                         .requirement(b.binding_id)
-                        .is_some_and(|r| r.field == "opening_reference")
-                    && !self.sent.iter().any(|x| x.binding == b.binding_id)
-            });
-            if let (Some(binding), Some(value)) = (reference.cloned(), m.opening) {
-                let unit = self
-                    .requirement(binding.binding_id)
-                    .map_or(strategy::RuleUnit::UsdPerBtc, |r| r.unit);
-                self.cover(driver, at, &frame, true, stop)?;
-                let update = source::BindingUpdate {
-                    binding: binding.clone(),
-                    unit,
-                    value: Some(source::ValueUpdate::Initialize(value)),
-                    valid_until_ms: Some(open + WINDOW_MS),
-                };
-                self.update(driver, at, METADATA, vec![update], vec![], stop)?;
+                        .filter(|r| r.field == "opening_reference")?;
+                    Some(source::BindingUpdate {
+                        binding: b.clone(),
+                        unit: r.unit,
+                        value: Some(source::ValueUpdate::Initialize(value)),
+                        valid_until_ms: Some(open + WINDOW_MS),
+                    })
+                })
+                .collect();
+            if updates.is_empty() {
+                continue;
+            }
+            let sent: Vec<_> = updates.iter().map(|u| u.binding.binding_id).collect();
+            self.update(driver, &frame, last, Some(METADATA), updates, stop)?;
+            for binding in sent {
                 self.sent.push(Sent {
-                    binding: binding.binding_id,
+                    binding,
                     stream: METADATA,
                     value,
                     quantity: None,
                     identity: String::new(),
-                    since: at,
+                    since: last,
                     lease: open + WINDOW_MS,
                     book: None,
                 });
             }
-        }
-        // Every accepted change in arrival order, each applied before the next is evaluated.
-        // Decision 8: a book change is an observation only when the bound price or its
-        // quantity changes; other feeds observe each new provider identity.
-        for (s, values) in std::mem::take(&mut frame.changes) {
-            let p = STREAM_PROVIDER[s];
-            if lost[p]
-                || !self.open[p]
-                || !frame.open[STREAM_SOURCE[s]]
-                || !frame.heard(s, self.lost_utc[s])
-            {
-                continue;
+            if let Some(market) = self.markets.iter_mut().find(|(t, ..)| *t == m.ticker) {
+                market.2 = Some(value);
             }
-            let lease =
-                u64::try_from(frame.heard_utc[s].unwrap_or_default() - self.go_utc + HEARD_MS)
-                    .unwrap_or(0);
+        }
+        // Every accepted change at its receipt time, with each opening, close and rule deadline,
+        // in time order. At the same time changes come first: no evaluation spends a book whose
+        // change is due.
+        let changes = std::mem::take(&mut frame.changes);
+        let mut due: Vec<(u64, u8, Due)> = changes
+            .iter()
+            .enumerate()
+            .map(|(i, (utc, _, _))| {
+                let t = u64::try_from(utc - self.go_utc).unwrap_or(0);
+                (t.clamp(last, at), 0, Due::Change(i))
+            })
+            .collect();
+        for (ticker, open, _) in &self.markets {
+            if last < *open && *open <= at && at - open <= LATE_OPENING_MS {
+                due.push((*open, 1, Due::Opening(ticker.clone())));
+            }
+            for t in self
+                .deadlines
+                .iter()
+                .map(|d| open + d)
+                .chain([open + WINDOW_MS])
+            {
+                if last < t && t <= at {
+                    due.push((t, 2, Due::Advance));
+                }
+            }
+        }
+        due.sort_by_key(|(t, rank, _)| (*t, *rank));
+        for (t, _, item) in due {
+            self.retire(t);
+            match item {
+                Due::Change(i) => {
+                    let (_, s, values) = &changes[i];
+                    self.change(driver, &frame, t, *s, values, lost[provider_of(*s)], stop)?;
+                }
+                Due::Opening(ticker) => {
+                    self.update(driver, &frame, t, None, vec![], stop)?;
+                    driver.event(t, source::SourceEvent::Boundary { market_id: ticker }, stop)?;
+                    if driver.context.epoch_ms != self.epoch_ms {
+                        // Rotated (decision 10): this read describes the old state; start afresh.
+                        return Ok(());
+                    }
+                }
+                Due::Advance => {
+                    self.update(driver, &frame, t, None, vec![], stop)?;
+                    if driver.virtual_ms < t {
+                        driver.submit(t, Payload::Advance, stop)?;
+                    }
+                }
+            }
+        }
+        self.retire(at);
+        // Renew leases before they lapse while their feed is heard, with the books bound to them
+        // under the same observation.
+        for s in 0..6 {
+            let Some(heard) = frame.heard_utc[s]
+                .filter(|_| frame.open[access(s)] && frame.heard(s, self.lost_utc[s]))
+            else {
+                continue;
+            };
+            let lease = u64::try_from(heard - self.go_utc + HEARD_MS).unwrap_or(0);
             let mut updates = Vec::new();
-            let mut entries: Vec<Sent> = Vec::new();
             let mut books = Vec::new();
-            for v in values {
-                if v.market
-                    .as_ref()
-                    .is_some_and(|m| !self.verified.contains(m))
-                {
+            for i in 0..self.sent.len() {
+                let x = &self.sent[i];
+                if x.stream != s || x.lease >= at + HEARD_MS as u64 / 2 || lease <= x.lease {
                     continue;
                 }
-                // Every catalog binding whose requirement and scope this value supplies.
-                for binding in &self.catalog {
-                    let Some(r) = self
-                        .requirements
+                let (Some(binding), Some(unit)) = (
+                    self.catalog
                         .iter()
-                        .find(|r| r.input_id == binding.input_id)
-                    else {
-                        continue;
-                    };
-                    let scoped = match &binding.scope {
-                        strategy::BindingScope::Underlying => v.market.is_none(),
-                        strategy::BindingScope::Contract {
-                            market_id, side, ..
-                        } => v.market.as_ref() == Some(market_id) && v.side == Some(*side),
-                        strategy::BindingScope::Market { .. } => false,
-                    };
-                    if r.source != v.source || r.field != v.field || !scoped {
-                        continue;
-                    }
-                    let previous = self.sent.iter().find(|x| x.binding == binding.binding_id);
-                    let book = matches!(v.field, "bid" | "buyable_ask");
-                    if previous.is_some_and(|x| {
-                        if book {
-                            (x.value, x.quantity) == (v.value, v.quantity)
-                        } else {
-                            x.identity == v.identity
-                        }
-                    }) {
-                        continue;
-                    }
-                    let (value, number) = match previous {
-                        None => (source::ValueUpdate::Initialize(v.value), 0),
-                        Some(_) => {
-                            self.number = self
-                                .number
-                                .checked_add(1)
-                                .ok_or_else(|| Failure::new("resource_limit"))?;
-                            (
-                                source::ValueUpdate::Observation {
-                                    number: self.number,
-                                    value: v.value,
-                                },
-                                self.number,
-                            )
-                        }
-                    };
-                    updates.push(source::BindingUpdate {
-                        binding: binding.clone(),
-                        unit: r.unit,
-                        value: Some(value),
-                        valid_until_ms: Some(lease),
-                    });
-                    if v.field == "buyable_ask"
-                        && let (
-                            Some(side),
-                            Some(market),
-                            Some(quantity),
-                            strategy::BindingScope::Contract { contract_id, .. },
-                        ) = (v.side, &v.market, v.quantity, &binding.scope)
-                    {
-                        books.push(Book {
-                            source_market_id: market.clone(),
-                            source_contract_id: contract_id.clone(),
-                            side,
-                            binding_id: binding.binding_id,
-                            source_generation: 0,
-                            value_transaction: 0,
-                            observation_number: number,
-                            ask: v.value,
-                            available_millionths: u64::try_from(quantity.millionths()).unwrap_or(0),
-                            accepted_ms: at,
-                            valid_until_ms: lease,
-                        });
-                    }
-                    entries.push(Sent {
-                        binding: binding.binding_id,
-                        stream: s,
-                        value: v.value,
-                        quantity: v.quantity,
-                        identity: v.identity.clone(),
-                        since: previous.map_or(at, |x| x.since),
-                        lease,
-                        book: None,
-                    });
+                        .find(|b| b.binding_id == x.binding)
+                        .cloned(),
+                    self.requirement(x.binding).map(|r| r.unit),
+                ) else {
+                    continue;
+                };
+                let x = &mut self.sent[i];
+                x.lease = lease;
+                updates.push(source::BindingUpdate {
+                    binding,
+                    unit,
+                    value: None,
+                    valid_until_ms: Some(lease),
+                });
+                if let Some(book) = x
+                    .book
+                    .as_mut()
+                    .filter(|b| b.source_generation == driver.context.generation)
+                {
+                    book.valid_until_ms = lease;
+                    books.push(book.clone());
                 }
             }
             if updates.is_empty() {
                 continue;
             }
-            self.cover(driver, at, &frame, true, stop)?;
-            self.update(driver, at, s, updates, vec![], stop)?;
-            for entry in entries {
-                self.sent.retain(|x| x.binding != entry.binding);
-                self.sent.push(entry);
-            }
-            for mut book in books {
-                book.value_transaction = driver.context.last_value_transaction;
-                book.source_generation = driver.context.generation;
-                driver.submit(at, Payload::Book(book.clone()), stop)?;
-                if let Some(x) = self.sent.iter_mut().find(|x| x.binding == book.binding_id) {
-                    x.book = Some(book);
-                }
+            self.update(driver, &frame, at, Some(s), updates, stop)?;
+            for book in books {
+                driver.submit(at, Payload::Book(book), stop)?;
             }
         }
-        // Holdings settle only from each market's final result, read after close.
-        let pending = driver.engine.paper_unsettled(run, at as i64)?;
+        // Holdings settle only from each market's final result, read after close, one page of
+        // up to 64 at a time: once the reader has tried every wanted market, the next page.
+        if frame.rotated && !self.wanted.is_empty() {
+            self.cursor = self.wanted.get(63).cloned();
+        }
+        let pending = driver
+            .engine
+            .paper_unsettled(run, at as i64, self.cursor.as_deref())?;
         self.wanted = pending.iter().map(|m| m.0.clone()).collect();
         self.settled.retain(|t| self.wanted.contains(t));
-        for entry in settlements(&pending, &frame.results, at) {
+        for entry in settlements(&pending, &frame.results, at, self.go_utc) {
             if !self.settled.contains(&entry.source_market_id) {
-                self.cover(driver, at, &frame, true, stop)?;
                 self.settled.push(entry.source_market_id.clone());
                 driver.submit(at, Payload::Settlement(entry), stop)?;
+            }
+        }
+        Ok(())
+    }
+    /// One accepted change at its receipt time `at`. Decision 8: a book change is an observation
+    /// only when the bound price or its quantity changes; other feeds observe each new provider
+    /// identity.
+    #[allow(clippy::too_many_arguments)]
+    fn change(
+        &mut self,
+        driver: &mut Driver,
+        frame: &Frame,
+        at: u64,
+        s: usize,
+        values: &[FrameValue],
+        lost: bool,
+        stop: &AtomicBool,
+    ) -> Result<(), Failure> {
+        if lost
+            || !self.open[provider_of(s)]
+            || !frame.open[access(s)]
+            || !frame.heard(s, self.lost_utc[s])
+        {
+            return Ok(());
+        }
+        let lease = at + HEARD_MS as u64;
+        let mut updates = Vec::new();
+        let mut entries: Vec<Sent> = Vec::new();
+        let mut books = Vec::new();
+        for value in values {
+            if value
+                .market
+                .as_ref()
+                .is_some_and(|m| !self.verified.contains(m))
+            {
+                continue;
+            }
+            // Every catalog binding whose requirement and scope this value supplies.
+            for binding in &self.catalog {
+                let Some(r) = self
+                    .requirements
+                    .iter()
+                    .find(|r| r.input_id == binding.input_id)
+                else {
+                    continue;
+                };
+                let scoped = match &binding.scope {
+                    strategy::BindingScope::Underlying => value.market.is_none(),
+                    strategy::BindingScope::Contract {
+                        market_id, side, ..
+                    } => value.market.as_ref() == Some(market_id) && value.side == Some(*side),
+                    strategy::BindingScope::Market { .. } => false,
+                };
+                if r.source != value.source || r.field != value.field || !scoped {
+                    continue;
+                }
+                let previous = self.sent.iter().find(|x| x.binding == binding.binding_id);
+                let book = matches!(value.field, "bid" | "buyable_ask");
+                if previous.is_some_and(|x| {
+                    if book {
+                        (x.value, x.quantity) == (value.value, value.quantity)
+                    } else {
+                        x.identity == value.identity
+                    }
+                }) {
+                    continue;
+                }
+                let (update, number) = match previous {
+                    None => (source::ValueUpdate::Initialize(value.value), 0),
+                    Some(_) => {
+                        self.number = self
+                            .number
+                            .checked_add(1)
+                            .ok_or_else(|| Failure::new("resource_limit"))?;
+                        (
+                            source::ValueUpdate::Observation {
+                                number: self.number,
+                                value: value.value,
+                            },
+                            self.number,
+                        )
+                    }
+                };
+                updates.push(source::BindingUpdate {
+                    binding: binding.clone(),
+                    unit: r.unit,
+                    value: Some(update),
+                    valid_until_ms: Some(lease),
+                });
+                if value.field == "buyable_ask"
+                    && let (
+                        Some(side),
+                        Some(market),
+                        Some(quantity),
+                        strategy::BindingScope::Contract { contract_id, .. },
+                    ) = (value.side, &value.market, value.quantity, &binding.scope)
+                {
+                    books.push(Book {
+                        source_market_id: market.clone(),
+                        source_contract_id: contract_id.clone(),
+                        side,
+                        binding_id: binding.binding_id,
+                        source_generation: 0,
+                        value_transaction: 0,
+                        observation_number: number,
+                        ask: value.value,
+                        available_millionths: u64::try_from(quantity.millionths()).unwrap_or(0),
+                        accepted_ms: at,
+                        valid_until_ms: lease,
+                    });
+                }
+                entries.push(Sent {
+                    binding: binding.binding_id,
+                    stream: s,
+                    value: value.value,
+                    quantity: value.quantity,
+                    identity: value.identity.clone(),
+                    since: previous.map_or(at, |x| x.since),
+                    lease,
+                    book: None,
+                });
+            }
+        }
+        if updates.is_empty() {
+            return Ok(());
+        }
+        self.update(driver, frame, at, Some(s), updates, stop)?;
+        for entry in entries {
+            self.sent.retain(|x| x.binding != entry.binding);
+            self.sent.push(entry);
+        }
+        for mut book in books {
+            book.value_transaction = driver.context.last_value_transaction;
+            book.source_generation = driver.context.generation;
+            driver.submit(at, Payload::Book(book.clone()), stop)?;
+            if let Some(x) = self.sent.iter_mut().find(|x| x.binding == book.binding_id) {
+                x.book = Some(book);
             }
         }
         Ok(())
@@ -1233,7 +1346,7 @@ impl Driver {
                         .parse()
                         .map_err(|_| Failure::new("storage"))?,
                 },
-                provider_identity: Some(origin(Some(&self.summary.scenario_revision)).0.into()),
+                provider_identity: Some(origin(Some(&self.summary.scenario_revision)).into()),
                 provider_time_utc: None,
                 event,
             }),
@@ -1785,7 +1898,6 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-    const GO: i64 = 1_795_046_400_000;
     const WINDOW: i64 = 900_000;
     fn save(engine: &Engine, text: &str) -> i64 {
         match engine
@@ -1805,7 +1917,7 @@ mod tests {
     fn price(text: &str) -> strategy::Decimal {
         strategy::Decimal::parse(text).unwrap()
     }
-    /// A strategy buying `side` once every condition holds.
+    /// A strategy buying `side` once every condition holds, during `during` when given.
     fn rules(inputs: &str, measurements: &str, side: &str, conditions: &str) -> String {
         format!(
             r#"{{"format":2,"name":"Observed driver test","inputs":[{inputs}],"measurements":[{measurements}],"purchase_options":[{{"id":"buy","side":{{"type":"fixed","side":"{side}"}},"when":{{"type":"all","conditions":[{conditions}]}}}}]}}"#
@@ -1827,80 +1939,32 @@ mod tests {
             r#"{{"type":"compare","left":{{"reference":"{reference}"}},"comparison":"{comparison}","right":{{"value":"{value}","unit":"{unit}"}}}}"#
         )
     }
-    /// Market `n` opens `n` windows after Go, plus one second.
-    fn open(n: i64) -> i64 {
-        1000 + n * WINDOW
+    /// Buys YES while its ask is at most 50.
+    fn yes_at_most_50() -> String {
+        rules(
+            &ask_input("yes_ask", "yes"),
+            "",
+            "yes",
+            &compare("yes_ask", "at_most", "50", "contract_cents"),
+        )
+    }
+    /// Market `n` opens `n` windows after Go, plus five seconds (worker ms; Go is worker time 0).
+    fn open(n: i64) -> u64 {
+        (5000 + n * WINDOW) as u64
     }
     fn ticker(n: i64) -> String {
         format!("KXBTC15M-M{n}")
     }
-    /// The source owner `now` ms after Go: Kalshi connected and its book heard then, listing
-    /// markets `markets` verified with their opening reference.
-    fn poll(now: i64, markets: &[i64]) -> Frame {
-        let mut heard_utc = [None; 6];
-        heard_utc[source::Stream::Book as usize] = Some(GO + now);
-        Frame {
-            now_utc: GO + now,
-            open: [true, false, false, false],
-            heard_utc,
-            epochs: [1; 6],
-            lost: [false; 6],
-            markets: markets
-                .iter()
-                .map(|n| FrameMarket {
-                    ticker: ticker(*n),
-                    contract: ticker(*n),
-                    open_utc: GO + open(*n),
-                    verified: true,
-                    opening: Some(price("97000")),
-                })
-                .collect(),
-            changes: Vec::new(),
-            results: Vec::new(),
+    fn descriptor(n: i64) -> strategy::MarketDescriptor {
+        strategy::MarketDescriptor {
+            series_id: "KXBTC15M".into(),
+            market_id: ticker(n),
+            contract_id: ticker(n),
+            open_ms: open(n) as i64,
+            close_ms: (open(n) as i64) + WINDOW,
         }
     }
-    /// `frame` with `stream` (Brti or Coinbase) also connected and heard at `heard` ms after Go.
-    fn hearing(mut frame: Frame, stream: source::Stream, heard: i64) -> Frame {
-        frame.open[STREAM_SOURCE[stream as usize]] = true;
-        frame.heard_utc[stream as usize] = Some(GO + heard);
-        frame
-    }
-    /// One accepted book change of market `n`: (ask, quantity shown) on each side.
-    fn asks(n: i64, yes: (&str, &str), no: (&str, &str)) -> (usize, Vec<FrameValue>) {
-        let ask = |side, (value, quantity): (&str, &str)| FrameValue {
-            source: strategy::Source::Kalshi,
-            field: "buyable_ask",
-            side: Some(side),
-            market: Some(ticker(n)),
-            value: price(value),
-            quantity: Some(price(quantity)),
-            identity: String::new(),
-        };
-        (
-            source::Stream::Book as usize,
-            vec![ask(strategy::Side::Yes, yes), ask(strategy::Side::No, no)],
-        )
-    }
-    /// One accepted underlying price: a Coinbase trade or a BRTI tick named `identity`.
-    fn underlying(stream: source::Stream, value: &str, identity: &str) -> (usize, Vec<FrameValue>) {
-        let (source, field) = match stream {
-            source::Stream::Brti => (strategy::Source::Brti, "index_value"),
-            _ => (strategy::Source::Coinbase, "last_trade"),
-        };
-        (
-            stream as usize,
-            vec![FrameValue {
-                source,
-                field,
-                side: None,
-                market: None,
-                value: price(value),
-                quantity: None,
-                identity: identity.into(),
-            }],
-        )
-    }
-    fn observed_start(version: i64) -> Start {
+    fn observed_start(version: i64, go: i64) -> Start {
         Start {
             start_uuid: "00000000-0000-4000-8000-000000000009".into(),
             strategy_version_id: version,
@@ -1919,11 +1983,181 @@ mod tests {
             scenario_revision: OBSERVED_REVISION.into(),
             markets: Vec::new(),
             settlement_manifest: Vec::new(),
-            go_utc_ms: GO,
+            go_utc_ms: go,
         }
     }
-    /// An observed run that went at GO, with its native driver.
-    struct Observing {
+    use crate::providers::{Fence, Intake, Provider, SourceWorker, memory::Memory};
+    /// A source worker as the app runs it: the display requirements, every source enabled, Kalshi
+    /// connected with its book subscribed.
+    struct Sources {
+        worker: SourceWorker,
+        memory: Memory,
+        /// One fence per provider (Kalshi, Coinbase, Kraken), so one provider's failure is its own.
+        fences: [Fence; 3],
+        /// Kalshi book and BRTI sequence numbers, and the last Coinbase trade ID.
+        seq: [u64; 3],
+    }
+    impl Sources {
+        fn new() -> Self {
+            let memory = Memory::default();
+            let worker =
+                SourceWorker::new(source::SourceState::display().unwrap(), memory.clone()).unwrap();
+            let mut sources = Self {
+                worker,
+                memory,
+                fences: std::array::from_fn(|_| Fence::new()),
+                seq: [0, 0, 9],
+            };
+            sources.connect(Provider::Kalshi, 0);
+            sources.kalshi(
+                r#"{"type":"subscribed","msg":{"sid":1,"channel":"orderbook_delta"}}"#,
+                0,
+            );
+            sources
+        }
+        /// The source worker's clock 0 in UTC ms: the run's Go.
+        fn go(&self) -> i64 {
+            self.worker
+                .snapshot(0)
+                .unwrap()
+                .paper_frame(None)
+                .unwrap()
+                .now_utc
+        }
+        fn connect(&mut self, provider: Provider, at: u64) {
+            let stream = match provider {
+                Provider::Kalshi => source::Stream::Book,
+                Provider::Coinbase => source::Stream::Coinbase,
+                Provider::Kraken => source::Stream::Kraken,
+            };
+            let token = self.worker.tokens()[stream as usize];
+            self.worker
+                .connection(provider, token, source::Connection::Open, at)
+                .unwrap();
+        }
+        /// One raw provider message, received at `at` (worker ms), through the real decoder.
+        fn feed(
+            &mut self,
+            provider: Provider,
+            bytes: &str,
+            at: u64,
+        ) -> Result<(), crate::providers::Failure> {
+            let fence = &self.fences[provider as usize];
+            let mut item = Intake::new(
+                provider,
+                fence,
+                self.memory.copy(bytes.as_bytes()).unwrap(),
+                tokio::time::Instant::now(),
+            );
+            item.source_tokens = Some(self.worker.tokens());
+            item.receipt_ms = Some(at);
+            self.worker.process(item, at, 0, |_| Ok(()))
+        }
+        fn kalshi(&mut self, bytes: &str, at: u64) {
+            self.feed(Provider::Kalshi, bytes, at).unwrap();
+        }
+        /// A Kalshi book snapshot of market `n` showing these buyable asks: (cents, quantity).
+        fn book(&mut self, n: i64, yes: (u32, &str), no: (u32, &str), at: u64) {
+            self.seq[0] += 1;
+            // Buying YES at its ask sells NO to the best NO bid, and the other way round.
+            let bytes = format!(
+                r#"{{"type":"orderbook_snapshot","sid":1,"seq":{},"msg":{{"market_ticker":"{}","yes_dollars_fp":[["0.{:02}","{}"]],"no_dollars_fp":[["0.{:02}","{}"]]}}}}"#,
+                self.seq[0],
+                ticker(n),
+                100 - no.0,
+                no.1,
+                100 - yes.0,
+                yes.1
+            );
+            self.kalshi(&bytes, at);
+        }
+        /// BRTI subscribed and listed on the shared Kalshi socket.
+        fn brti(&mut self, at: u64) {
+            self.kalshi(
+                r#"{"type":"subscribed","msg":{"sid":2,"channel":"cfbenchmarks_value"}}"#,
+                at,
+            );
+            self.seq[1] += 1;
+            let list = format!(
+                r#"{{"type":"cfbenchmarks_value_indexlist","sid":2,"seq":{},"msg":{{"index_ids":["BRTI"]}}}}"#,
+                self.seq[1]
+            );
+            self.kalshi(&list, at);
+        }
+        /// One BRTI tick: a new provider time with `value`.
+        fn tick(&mut self, value: &str, at: u64) {
+            self.seq[1] += 1;
+            let bytes = format!(
+                r#"{{"type":"cfbenchmarks_value","sid":2,"seq":{},"msg":{{"index_id":"BRTI","data":"{{\"id\":\"BRTI\",\"time\":{},\"value\":\"{value}\"}}"}}}}"#,
+                self.seq[1], self.seq[1]
+            );
+            self.kalshi(&bytes, at);
+        }
+        /// Coinbase connected and subscribed, with its initial trade at `value`.
+        fn coinbase(&mut self, value: &str, at: u64) {
+            self.connect(Provider::Coinbase, at);
+            self.feed(Provider::Coinbase, r#"{"type":"subscriptions","channels":[{"name":"matches","product_ids":["BTC-USD"]},{"name":"heartbeat","product_ids":["BTC-USD"]}]}"#, at).unwrap();
+            self.seq[2] += 1;
+            self.trade("last_match", value, at).unwrap();
+        }
+        fn trade(
+            &mut self,
+            kind: &str,
+            value: &str,
+            at: u64,
+        ) -> Result<(), crate::providers::Failure> {
+            let bytes = format!(
+                r#"{{"type":"{kind}","product_id":"BTC-USD","trade_id":{},"price":"{value}","time":"2026-11-30T00:00:00Z"}}"#,
+                self.seq[2]
+            );
+            self.feed(Provider::Coinbase, &bytes, at)
+        }
+        /// The next consecutive Coinbase trade.
+        fn matched(&mut self, value: &str, at: u64) {
+            self.seq[2] += 1;
+            self.trade("match", value, at).unwrap();
+        }
+        /// A Coinbase heartbeat naming the last trade: the quiet interval is proven (decision 7).
+        fn heartbeat(&mut self, at: u64) {
+            let bytes = format!(
+                r#"{{"type":"heartbeat","product_id":"BTC-USD","last_trade_id":{}}}"#,
+                self.seq[2]
+            );
+            self.feed(Provider::Coinbase, &bytes, at).unwrap();
+        }
+        /// The source owner lists markets `n`, verified by discovery, with `floor_strike` when
+        /// given.
+        fn list(&mut self, markets: &[i64], floor_strike: Option<&str>, at: u64) {
+            let token = self.worker.tokens()[source::Stream::Metadata as usize];
+            let descriptors: Vec<_> = markets.iter().map(|n| descriptor(*n)).collect();
+            self.worker
+                .install_markets(&descriptors, token, at, |_| Ok(()))
+                .unwrap();
+            if let Some(value) = floor_strike {
+                self.reference(markets, value, at);
+            }
+        }
+        fn reference(&mut self, markets: &[i64], value: &str, at: u64) {
+            let references: Vec<_> = markets.iter().map(|n| (ticker(*n), price(value))).collect();
+            self.worker.install_references(&references, at).unwrap();
+        }
+        /// The source owner's read at `at`, after its own clock reached it.
+        fn frame(&mut self, at: u64, wanted: Option<&[String]>) -> Frame {
+            self.worker.observe_stops(at).unwrap();
+            self.worker.advance(at, |_| Ok(())).unwrap();
+            self.worker
+                .snapshot(at)
+                .unwrap()
+                .paper_frame(wanted)
+                .unwrap()
+        }
+    }
+    /// How long before the source worker's clock 0 the run went: its markets close in the past,
+    /// so an explicit check on the real clock finds them closed. Reads move with it.
+    const BEHIND: i64 = 7_200_000;
+    /// An observed run whose driver reads a real source worker; run time equals worker time.
+    struct Live {
+        sources: Sources,
         engine: Arc<Engine>,
         driver: Driver,
         observed: Observed,
@@ -1931,13 +2165,17 @@ mod tests {
         stop: AtomicBool,
         _workspace: Workspace,
     }
-    impl Observing {
-        /// Runs `strategy`, or the learning example when `None`.
+    impl Live {
+        /// Runs `strategy`, or the learning example when `None`, from worker time 0; the first
+        /// read starts the source owner recording changes for it.
         fn new(strategy: Option<&str>) -> Self {
+            let mut sources = Sources::new();
             let workspace = Workspace::new();
             let engine = Arc::new(Engine::open(workspace.0.join("session.sqlite")).unwrap());
             let version = strategy.map_or_else(|| learning(&engine), |text| save(&engine, text));
-            let reply = engine.paper_start(observed_start(version)).unwrap();
+            let reply = engine
+                .paper_start(observed_start(version, sources.go() - BEHIND))
+                .unwrap();
             let driver = Driver::new(
                 engine.clone(),
                 reply.context.unwrap(),
@@ -1946,7 +2184,9 @@ mod tests {
                 Scenario::default(),
             );
             let observed = Observed::new(&engine, &reply.summary).unwrap();
+            sources.frame(0, Some(&[]));
             Self {
+                sources,
                 run: driver.context.run_id,
                 engine,
                 driver,
@@ -1955,29 +2195,35 @@ mod tests {
                 _workspace: workspace,
             }
         }
-        fn step(&mut self, frame: Frame) {
-            let now = frame.now_utc - GO;
+        /// The driver's read at `at`, as the playback thread makes it.
+        fn read(&mut self, at: u64) {
+            self.read_with(at, |_| ());
+        }
+        /// A read whose frame `change` alters first: only for what the worker cannot produce
+        /// synchronously (a sleep/wake rebase, final results read over HTTP).
+        fn read_with(&mut self, at: u64, change: impl FnOnce(&mut Frame)) {
+            let mut frame = self.sources.frame(at, Some(&self.observed.wanted));
+            for utc in [&mut frame.now_utc]
+                .into_iter()
+                .chain(frame.heard_utc.iter_mut().flatten())
+                .chain(frame.changes.iter_mut().map(|c| &mut c.0))
+                .chain(frame.markets.iter_mut().map(|m| &mut m.open_utc))
+            {
+                *utc -= BEHIND;
+            }
+            change(&mut frame);
             if let Err(error) = self.observed.step(&mut self.driver, frame, &self.stop) {
-                panic!("step {now} ms after Go: {error:?}");
+                panic!("read at {at}: {error:?}");
             }
         }
-        /// Lists market `n` just before its opening, while `running` is still listed, with asks
-        /// YES 35 and NO 70 when `ready`, then polls just after its exact opening. A ready market
-        /// is entered there; one without prices is not.
-        fn open_market(&mut self, n: i64, running: &[i64], ready: bool) {
-            let listed = [running, &[n]].concat();
-            self.step(Frame {
-                changes: if ready {
-                    vec![asks(n, ("35", "100"), ("70", "100"))]
-                } else {
-                    vec![]
-                },
-                ..poll(open(n) - 1000, &listed)
-            });
-            self.step(poll(open(n) + 200, &[n]));
-        }
-        fn enter(&mut self, n: i64, running: &[i64]) {
-            self.open_market(n, running, true);
+        /// Reads every `step` ms after `from` through `to`, after `feed` at each read's time.
+        fn hold(&mut self, from: u64, to: u64, step: u64, mut feed: impl FnMut(&mut Sources, u64)) {
+            let mut at = from;
+            while at < to {
+                at = (at + step).min(to);
+                feed(&mut self.sources, at);
+                self.read(at);
+            }
         }
         fn receipt(&self, n: i64) -> Option<MarketReceipt> {
             self.engine
@@ -1998,11 +2244,16 @@ mod tests {
         fn state(&self) -> String {
             self.engine.paper_summary(self.run).unwrap().control_state
         }
-        /// The source updates the driver confirmed on `stream`: (time, values, coverage).
+        /// Source updates the driver confirmed: (time, stream, values, coverage).
+        #[allow(clippy::type_complexity)]
         fn updates(
             &self,
-            stream: source::Stream,
-        ) -> Vec<(u64, Vec<source::BindingUpdate>, Vec<strategy::CoverageFact>)> {
+        ) -> Vec<(
+            u64,
+            source::Stream,
+            Vec<source::BindingUpdate>,
+            Vec<strategy::CoverageFact>,
+        )> {
             self.driver
                 .log
                 .iter()
@@ -2010,15 +2261,13 @@ mod tests {
                     Payload::Source(source::Envelope {
                         event:
                             source::SourceEvent::Update {
-                                stream: s,
+                                stream,
                                 updates,
                                 coverage,
                                 ..
                             },
                         ..
-                    }) if *s == stream => {
-                        Some((input.virtual_ms, updates.clone(), coverage.clone()))
-                    }
+                    }) => Some((input.virtual_ms, *stream, updates.clone(), coverage.clone())),
                     _ => None,
                 })
                 .collect()
@@ -2033,216 +2282,351 @@ mod tests {
                 })
                 .collect()
         }
-    }
-    /// Learning example: in market 0's purchase window (60–120 s after open) the NO ask moves
-    /// from 70 to 25 (four shown) and back to 70 between two polls. Every accepted change is an
-    /// ordered observation, so the 25 is seen and bought.
-    #[test]
-    fn observed_ask_moving_and_returning_between_polls_is_still_observed() {
-        let mut h = Observing::new(None);
-        h.enter(0, &[]);
-        assert!(h.participated(0));
-        // Inside the checkpoint window the remembered side is YES (35 < 40).
-        h.step(poll(open(0) + 30_000, &[0]));
-        h.step(Frame {
-            changes: vec![
-                asks(0, ("35", "100"), ("25", "4")),
-                asks(0, ("35", "100"), ("70", "100")),
-            ],
-            ..poll(open(0) + 61_000, &[0])
-        });
-        assert_eq!(h.bought(0), ("4".into(), "1".into()));
-        let no: Vec<_> = h
-            .updates(source::Stream::Book)
-            .into_iter()
-            .flat_map(|(_, updates, _)| updates)
-            .filter(|u| {
+        fn disconnects(&self) -> usize {
+            self.events(|e| {
                 matches!(
-                    u.binding.scope,
-                    strategy::BindingScope::Contract {
-                        side: strategy::Side::No,
+                    e,
+                    source::SourceEvent::Connection {
+                        state: source::Connection::Disconnected,
                         ..
                     }
-                ) && matches!(u.value, Some(source::ValueUpdate::Observation { .. }))
+                )
             })
-            .map(|u| match u.value {
-                Some(source::ValueUpdate::Observation { value, .. }) => value.to_string(),
-                _ => unreachable!(),
-            })
-            .collect();
-        assert_eq!(no, ["25", "70"]);
+            .len()
+        }
+        /// The binding of `input` (and of market `n` when given).
+        fn binding(&self, input: &str, n: Option<i64>) -> u32 {
+            self.observed
+                .catalog
+                .iter()
+                .find(|b| b.input_id == input && market_of(b) == n.map(ticker).as_deref())
+                .unwrap()
+                .binding_id
+        }
     }
-    /// One poll holds a book change (the YES ask's quantity drops from 100 to 1) and then a
-    /// Coinbase trade that makes the rule true. They apply in arrival order, so the purchase
-    /// is evaluated against the book shown at that moment and fills one contract, not ten.
+    /// The worker rolls market 0 over into prepared market 1: it fences its stale views, which for
+    /// paper is continuity, not a Kalshi loss. Market 1's metadata and book stay current, and the
+    /// run enters it at its opening.
     #[test]
-    fn observed_poll_applies_book_and_rule_inputs_in_arrival_order() {
-        let text = rules(
-            &[
-                ask_input("yes_ask", "yes"),
-                underlying_input("coinbase", "coinbase", "last_trade"),
-            ]
-            .join(","),
-            "",
-            "yes",
-            &[
-                compare("coinbase", "at_least", "90000", "usd_per_btc"),
-                compare("yes_ask", "at_most", "50", "contract_cents"),
-            ]
-            .join(","),
-        );
-        let mut h = Observing::new(Some(&text));
-        let at = open(0) - 1000;
-        h.step(hearing(
-            Frame {
-                changes: vec![
-                    asks(0, ("40", "100"), ("60", "100")),
-                    underlying(source::Stream::Coinbase, "89000", "1"),
-                ],
-                ..poll(at, &[0])
-            },
-            source::Stream::Coinbase,
-            at,
-        ));
-        let at = open(0) + 200;
-        h.step(hearing(poll(at, &[0]), source::Stream::Coinbase, at));
+    fn a_healthy_rollover_through_the_worker_enters_the_successor() {
+        let mut h = Live::new(None);
+        h.sources.list(&[0, 1], None, 0);
+        h.sources.book(0, (35, "100"), (70, "100"), 0);
+        h.sources.book(1, (35, "100"), (70, "100"), 0);
+        h.read(open(0) - 1000);
+        h.read(open(0) + 200);
         assert!(h.participated(0));
-        let at = open(0) + 5000;
-        h.step(hearing(
-            Frame {
-                changes: vec![
-                    asks(0, ("40", "1"), ("60", "100")),
-                    underlying(source::Stream::Coinbase, "91000", "2"),
-                ],
-                ..poll(at, &[0])
-            },
-            source::Stream::Coinbase,
-            at,
-        ));
-        assert_eq!(h.bought(0), ("1".into(), "1".into()));
+        // Only the successor's book keeps arriving; the run's own values renew while it is heard.
+        h.hold(open(0) + 200, open(1) - 800, 4000, |s, at| {
+            s.book(1, (35, "100"), (70, "100"), at)
+        });
+        h.sources.book(1, (35, "100"), (70, "100"), open(1) - 500);
+        h.read(open(1) + 200);
+        assert_eq!(h.disconnects(), 0);
+        assert!(h.participated(1));
+        assert_ne!(h.state(), "stopped");
     }
-    /// A YES ask observed once stays unchanged while the book keeps being heard (deeper
-    /// changes). The rule first qualifies 20 s later, after that observation's first lease, and
-    /// fills against the renewed book. A retry needs a newer observation (decision 8).
+    /// A book change received just before an opening is applied before the boundary that could
+    /// spend it, though the read comes after: the entry fill uses the new quantity.
     #[test]
-    fn observed_unchanged_ask_keeps_its_book_current_but_a_retry_needs_a_new_observation() {
+    fn a_book_change_queued_at_an_opening_is_applied_before_it() {
+        let mut h = Live::new(Some(&yes_at_most_50()));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (40, "100"), (60, "100"), 0);
+        h.read(1000);
+        h.sources.book(0, (40, "3"), (60, "100"), open(0) - 100);
+        h.read(open(0) + 200);
+        assert_eq!(h.bought(0), ("3".into(), "1".into()));
+    }
+    /// Learning example: in market 0's purchase window (60–120 s after open) the NO ask moves
+    /// from 70 to 25 (four shown) and back to 70 between two reads. Every accepted change is an
+    /// ordered observation at its receipt time, so the 25 is seen and bought.
+    #[test]
+    fn an_ask_moving_and_returning_between_reads_is_still_observed() {
+        let mut h = Live::new(None);
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (35, "100"), (70, "100"), 0);
+        h.read(open(0) - 1000);
+        h.read(open(0) + 200);
+        assert!(h.participated(0));
+        // Inside the checkpoint window the remembered side is YES (35 < 40).
+        h.hold(open(0) + 200, open(0) + 60_000, 4000, |s, at| {
+            s.book(0, (35, "100"), (70, "100"), at)
+        });
+        h.sources.book(0, (35, "100"), (25, "4"), open(0) + 60_500);
+        h.sources
+            .book(0, (35, "100"), (70, "100"), open(0) + 60_600);
+        h.read(open(0) + 61_000);
+        assert_eq!(h.bought(0), ("4".into(), "1".into()));
+    }
+    /// Rolling history on two streams, Coinbase and BRTI, warms up together: every input that
+    /// advances the clock carries coverage for every heard stream, so both histories are complete
+    /// at the opening and the rule buys there.
+    #[test]
+    fn rolling_history_on_coinbase_and_brti_warms_up_and_buys() {
         let text = rules(
             &[
                 ask_input("yes_ask", "yes"),
                 underlying_input("coinbase", "coinbase", "last_trade"),
+                underlying_input("brti", "brti", "index_value"),
             ]
             .join(","),
-            "",
+            &[
+                r#"{"id":"coinbase_average","operation":"rolling_average","of":{"reference":"coinbase"},"lookback_seconds":2}"#,
+                r#"{"id":"brti_average","operation":"rolling_average","of":{"reference":"brti"},"lookback_seconds":2}"#,
+            ]
+            .join(","),
             "yes",
             &[
-                compare("coinbase", "at_least", "90000", "usd_per_btc"),
+                r#"{"type":"compare","left":{"reference":"coinbase"},"comparison":"at_least","right":{"reference":"coinbase_average"}}"#.to_string(),
+                r#"{"type":"compare","left":{"reference":"brti"},"comparison":"at_least","right":{"reference":"brti_average"}}"#.to_string(),
                 compare("yes_ask", "at_most", "50", "contract_cents"),
             ]
             .join(","),
         );
-        let mut h = Observing::new(Some(&text));
-        let both = |at: i64, changes| {
-            hearing(
-                Frame {
-                    changes,
-                    ..poll(at, &[0])
-                },
-                source::Stream::Coinbase,
-                at,
-            )
+        let mut h = Live::new(Some(&text));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (40, "100"), (60, "100"), 0);
+        h.sources.coinbase("97000", 0);
+        h.sources.brti(0);
+        h.sources.tick("97000", 0);
+        h.hold(0, open(0) + 500, 500, |s, at| {
+            s.heartbeat(at);
+            s.tick("97000", at);
+            s.book(0, (40, "100"), (60, "100"), at);
+        });
+        let covered = |h: &Live, binding: u32| {
+            h.updates()
+                .iter()
+                .flat_map(|(_, _, _, coverage)| coverage)
+                .any(|c| c.binding_id == binding)
         };
-        h.step(both(
-            open(0) - 1000,
-            vec![
-                asks(0, ("60", "100"), ("40", "100")),
-                underlying(source::Stream::Coinbase, "89000", "1"),
-            ],
-        ));
-        h.step(both(open(0) + 200, vec![]));
-        let observed = open(0) + 2000;
-        h.step(both(observed, vec![asks(0, ("40", "4"), ("60", "100"))]));
-        let mut at = observed;
-        while at < observed + 20_000 {
-            at += 4000;
-            // Deeper book changes: heard, but the bound ask and its quantity are unchanged.
-            h.step(both(at, vec![asks(0, ("40", "4"), ("60", "100"))]));
-        }
-        h.step(both(
-            at + 1000,
-            vec![underlying(source::Stream::Coinbase, "91000", "2")],
-        ));
-        assert_eq!(h.bought(0), ("4".into(), "1".into()));
-        for later in 2..6 {
-            at += 4000;
-            h.step(both(
-                at,
-                vec![underlying(
-                    source::Stream::Coinbase,
-                    "91500",
-                    &later.to_string(),
-                )],
-            ));
-        }
-        assert_eq!(h.bought(0), ("4".into(), "1".into()));
+        assert!(covered(&h, h.binding("coinbase", None)));
+        assert!(covered(&h, h.binding("brti", None)));
+        assert_eq!(h.bought(0), ("10".into(), "1".into()));
     }
-    /// A strategy reading both `yes_ask` and `no_ask` receives both from one book change.
+    /// A purchase window one second long, with no change and no lease renewal inside it, is
+    /// evaluated at its start: the rule's deadline is an input of its own.
     #[test]
-    fn observed_yes_and_no_ask_inputs_are_both_supplied() {
-        let text = rules(
-            &[ask_input("yes_ask", "yes"), ask_input("no_ask", "no")].join(","),
-            "",
-            "no",
-            &[
-                compare("no_ask", "at_most", "30", "contract_cents"),
-                compare("yes_ask", "at_least", "60", "contract_cents"),
-            ]
-            .join(","),
+    fn a_one_second_purchase_window_is_not_missed() {
+        let text = format!(
+            r#"{{"format":2,"name":"Short window","inputs":[{}],"purchase_options":[{{"id":"buy","during":{{"start_seconds":60,"end_seconds":61}},"side":{{"type":"fixed","side":"yes"}},"when":{}}}]}}"#,
+            ask_input("yes_ask", "yes"),
+            compare("yes_ask", "at_most", "50", "contract_cents"),
         );
-        let mut h = Observing::new(Some(&text));
-        h.step(Frame {
-            changes: vec![asks(0, ("65", "100"), ("35", "100"))],
-            ..poll(open(0) - 1000, &[0])
+        let mut h = Live::new(Some(&text));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (40, "100"), (60, "100"), 0);
+        h.read(open(0) - 1000);
+        h.read(open(0) + 200);
+        assert!(h.participated(0));
+        // Reads 4 s apart straddle [60 s, 61 s) without landing in it.
+        h.hold(open(0) + 2000, open(0) + 66_000, 4000, |s, at| {
+            s.book(0, (40, "100"), (60, "100"), at)
         });
-        let first = &h.updates(source::Stream::Book)[0].1;
-        let mut inputs: Vec<_> = first.iter().map(|u| u.binding.input_id.as_str()).collect();
-        inputs.sort_unstable();
-        assert_eq!(inputs, ["no_ask", "yes_ask"]);
-        h.step(poll(open(0) + 200, &[0]));
-        h.step(Frame {
-            changes: vec![asks(0, ("66", "100"), ("28", "5"))],
-            ..poll(open(0) + 2000, &[0])
-        });
-        assert_eq!(h.bought(0), ("5".into(), "1".into()));
+        assert!(!h.driver.log.iter().any(|i| {
+            (open(0) + 60_000..open(0) + 61_000).contains(&i.virtual_ms)
+                && i.virtual_ms != open(0) + 60_000
+        }));
+        assert_eq!(h.bought(0), ("10".into(), "1".into()));
     }
-    /// Kalshi shows `floor_strike` only after the market is verified: the opening reference is
-    /// supplied when it first appears (decision 9), once.
+    /// Stop after this market on a quiet feed with no successor: the market's close is an input,
+    /// so the run stops there.
     #[test]
-    fn observed_opening_reference_is_sent_when_it_first_appears() {
+    fn stop_after_this_market_stops_at_close_on_a_quiet_feed() {
+        let mut h = Live::new(None);
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (35, "100"), (70, "100"), 0);
+        h.read(open(0) - 1000);
+        h.read(open(0) + 200);
+        assert!(h.participated(0));
+        h.engine
+            .paper_control(h.run, Control::StopAfterMarket)
+            .unwrap();
+        // Nothing arrives at all: no change, no successor, no heard feed.
+        h.hold(open(0) + 200, open(1) + 1000, 60_000, |_, _| ());
+        assert_eq!(h.state(), "stopped");
+        assert!(
+            h.driver
+                .log
+                .iter()
+                .any(|i| i.virtual_ms == open(1) && matches!(i.payload, Payload::Advance))
+        );
+    }
+    /// Kalshi shows `floor_strike` after the market is verified: the opening reference is sent
+    /// once, when it first appears (decision 9). If it later changes, the market is treated as
+    /// replaced: unverified, never re-verified, and nothing is bought in it.
+    #[test]
+    fn a_late_floor_strike_is_sent_once_and_a_changed_one_blocks_purchases() {
         let text = rules(
             &[ask_input("yes_ask", "yes"), OPENING_INPUT.to_string()].join(","),
             "",
             "yes",
-            &compare("opening", "at_least", "1", "usd_per_btc"),
+            &[
+                compare("opening", "at_least", "1", "usd_per_btc"),
+                compare("yes_ask", "at_most", "50", "contract_cents"),
+            ]
+            .join(","),
         );
-        let mut h = Observing::new(Some(&text));
-        let mut early = poll(open(0) - 3000, &[0]);
-        early.markets[0].opening = None;
-        h.step(early);
-        let references = |h: &Observing| {
-            h.updates(source::Stream::Metadata)
+        let references = |h: &Live| {
+            h.updates()
                 .into_iter()
-                .flat_map(|(_, updates, _)| updates)
+                .filter(|(_, s, _, _)| *s == source::Stream::Metadata)
+                .flat_map(|(_, _, updates, _)| updates)
                 .count()
         };
-        assert_eq!(references(&h), 0);
-        h.step(poll(open(0) - 2000, &[0]));
-        h.step(poll(open(0) - 1000, &[0]));
-        assert_eq!(references(&h), 1);
+        let unverified = |h: &Live| {
+            h.events(|e| {
+                matches!(
+                    e,
+                    source::SourceEvent::Metadata {
+                        verified: false,
+                        ..
+                    }
+                )
+            })
+            .len()
+        };
+        for changed in [false, true] {
+            let mut h = Live::new(Some(&text));
+            h.sources.list(&[0], None, 0);
+            h.sources.book(0, (40, "100"), (60, "100"), 0);
+            h.read(1000);
+            assert_eq!(references(&h), 0);
+            h.sources.reference(&[0], "97000", 1500);
+            h.read(2000);
+            h.read(3000);
+            assert_eq!(references(&h), 1);
+            if changed {
+                h.sources.reference(&[0], "97100.5", 3500);
+            }
+            h.sources.book(0, (40, "100"), (60, "100"), open(0) - 500);
+            h.read(open(0) - 100);
+            h.read(open(0) + 200);
+            assert_eq!(unverified(&h), usize::from(changed), "changed {changed}");
+            assert_eq!(h.participated(0), !changed, "changed {changed}");
+            assert_eq!(references(&h), 1);
+        }
+    }
+    /// The first read that finds Coinbase open also finds its buffer overflowed: every change of
+    /// that read is dropped, not the first 128 applied as if continuous. The next trade
+    /// initializes the price.
+    #[test]
+    fn an_overflow_on_the_first_read_drops_that_read() {
+        let text = rules(
+            &[
+                ask_input("yes_ask", "yes"),
+                underlying_input("coinbase", "coinbase", "last_trade"),
+            ]
+            .join(","),
+            "",
+            "yes",
+            &compare("coinbase", "at_least", "1", "usd_per_btc"),
+        );
+        let mut h = Live::new(Some(&text));
+        h.sources.coinbase("97000", 10);
+        for i in 0..129 {
+            h.sources.matched(&format!("{}", 97001 + i), 20 + i);
+        }
+        h.sources.heartbeat(200);
+        h.read(300);
+        let coinbase = |h: &Live| {
+            h.updates()
+                .into_iter()
+                .filter(|(_, s, updates, _)| {
+                    *s == source::Stream::Coinbase && updates.iter().any(|u| u.value.is_some())
+                })
+                .count()
+        };
+        assert_eq!(coinbase(&h), 0);
+        h.sources.matched("97500", 400);
+        h.sources.heartbeat(450);
+        h.read(500);
+        assert_eq!(coinbase(&h), 1);
+    }
+    /// Coinbase history is covered from the start of its continuously heard interval. A gap (a
+    /// skipped trade ID fails the feed) ends that interval: no later coverage reaches back
+    /// across the hole.
+    #[test]
+    fn a_coinbase_gap_breaks_coverage() {
+        let text = rules(
+            &[ask_input("yes_ask", "yes"), underlying_input("coinbase", "coinbase", "last_trade")].join(","),
+            r#"{"id":"average","operation":"rolling_average","of":{"reference":"coinbase"},"lookback_seconds":60}"#,
+            "yes",
+            &[
+                r#"{"type":"compare","left":{"reference":"coinbase"},"comparison":"at_least","right":{"reference":"average"}}"#.to_string(),
+                compare("yes_ask", "at_most", "50", "contract_cents"),
+            ]
+            .join(","),
+        );
+        let mut h = Live::new(Some(&text));
+        h.sources.coinbase("97000", 0);
+        h.hold(0, 12_000, 1000, |s, at| s.heartbeat(at));
+        let binding = h.binding("coinbase", None);
+        let starts = |h: &Live, after: u64| {
+            h.updates()
+                .into_iter()
+                .filter(|(t, ..)| *t > after)
+                .flat_map(|(_, _, _, coverage)| coverage)
+                .filter(|c| c.binding_id == binding)
+                .map(|c| c.start_ms)
+                .collect::<Vec<_>>()
+        };
+        assert!(starts(&h, 0).iter().any(|start| *start < 5000));
+        // Trade 12 never arrives: 13 is a gap that fails the feed.
+        h.sources.seq[2] += 2;
+        assert!(h.sources.trade("match", "97001", 12_500).is_err());
+        h.read(13_000);
+        assert_eq!(h.disconnects(), 1);
+        // Reconnected under a new connection, its initial trade restarts the sequence.
+        let token = h.sources.worker.tokens()[source::Stream::Coinbase as usize];
+        h.sources
+            .worker
+            .connection(
+                Provider::Coinbase,
+                token,
+                source::Connection::Disconnected,
+                13_500,
+            )
+            .unwrap();
+        h.sources.fences[Provider::Coinbase as usize] = Fence::new();
+        h.sources.coinbase("97002", 14_000);
+        h.read(15_000);
+        // That read also saw the reconnect's revocation and dropped its trade: the next one
+        // initializes the price again.
+        h.sources.matched("97003", 15_500);
+        h.hold(15_500, 30_000, 1000, |s, at| s.heartbeat(at));
+        let after_gap = starts(&h, 13_000);
+        assert!(!after_gap.is_empty());
+        assert!(
+            after_gap.iter().all(|start| *start >= 13_000),
+            "{after_gap:?}"
+        );
+        assert_ne!(h.state(), "stopped");
+    }
+    /// A read of an unreadable view (here a provider's failed connection not yet observed as
+    /// stopped) fails, clears the buffer and marks every stream lost, so the next read drops
+    /// nothing silently and mixes no changes across the hole.
+    #[test]
+    fn an_unreadable_view_loses_the_buffer() {
+        let mut h = Live::new(Some(&yes_at_most_50()));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (40, "100"), (60, "100"), 0);
+        h.read(1000);
+        h.sources.coinbase("97000", 1100);
+        h.sources.seq[2] += 2;
+        assert!(h.sources.trade("match", "97001", 1200).is_err());
+        h.sources.book(0, (45, "100"), (55, "100"), 1300);
+        let view = h.sources.worker.snapshot(1300).unwrap();
+        assert!(view.paper_frame(Some(&[])).is_err());
+        let frame = h.sources.frame(1400, Some(&[]));
+        assert_eq!(frame.lost, [true; 6]);
+        assert!(frame.changes.is_empty());
     }
     /// BRTI stalls while Kalshi book changes keep arriving: BRTI is heard on its own stream,
     /// so its price lapses and a rule needing it cannot buy until BRTI is heard again.
     #[test]
-    fn observed_stalled_brti_lapses_while_the_book_keeps_arriving() {
+    fn a_stalled_brti_lapses_while_the_book_keeps_arriving() {
         let text = rules(
             &[
                 ask_input("yes_ask", "yes"),
@@ -2257,367 +2641,236 @@ mod tests {
             ]
             .join(","),
         );
-        let mut h = Observing::new(Some(&text));
-        let at = open(0) - 1000;
-        h.step(hearing(
-            Frame {
-                changes: vec![
-                    asks(0, ("60", "100"), ("40", "100")),
-                    underlying(source::Stream::Brti, "91000", "1"),
-                ],
-                ..poll(at, &[0])
-            },
-            source::Stream::Brti,
-            at,
-        ));
-        h.step(hearing(
-            poll(open(0) + 200, &[0]),
-            source::Stream::Brti,
-            open(0) + 200,
-        ));
+        let mut h = Live::new(Some(&text));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (60, "100"), (40, "100"), 0);
+        h.sources.brti(0);
+        h.sources.tick("91000", 0);
+        h.read(open(0) - 1000);
+        h.read(open(0) + 200);
         assert!(h.participated(0));
-        // BRTI last heard at open + 200; the book keeps arriving and its ask now qualifies.
-        let mut at = open(0) + 200;
-        while at < open(0) + 16_000 {
-            at += 4000;
-            h.step(hearing(
-                Frame {
-                    changes: vec![asks(0, ("60", "100"), ("40", "100"))],
-                    ..poll(at, &[0])
-                },
-                source::Stream::Brti,
-                open(0) + 200,
-            ));
-        }
-        h.step(hearing(
-            Frame {
-                changes: vec![asks(0, ("45", "3"), ("55", "100"))],
-                ..poll(at + 1000, &[0])
-            },
-            source::Stream::Brti,
-            open(0) + 200,
-        ));
-        assert!(h.receipt(0).unwrap().attempt_count == "0");
-        let renewed_after_stall = h
-            .updates(source::Stream::Brti)
-            .iter()
-            .any(|(t, _, _)| *t > (open(0) + 200 + HEARD_MS) as u64);
-        assert!(!renewed_after_stall);
+        // BRTI last heard at 0; the book keeps arriving and its ask now qualifies.
+        h.hold(open(0) + 200, open(0) + 16_000, 4000, |s, at| {
+            s.book(0, (60, "100"), (40, "100"), at)
+        });
+        h.sources.book(0, (45, "3"), (55, "100"), open(0) + 17_000);
+        h.read(open(0) + 17_000);
+        assert_eq!(h.receipt(0).unwrap().attempt_count, "0");
         // BRTI heard again with a new tick: the rule buys against the current book.
-        let at = at + 2000;
-        h.step(hearing(
-            Frame {
-                changes: vec![underlying(source::Stream::Brti, "91001", "2")],
-                ..poll(at, &[0])
-            },
-            source::Stream::Brti,
-            at,
-        ));
+        h.sources.tick("91001", open(0) + 19_000);
+        h.read(open(0) + 19_000);
         assert_eq!(h.bought(0), ("3".into(), "1".into()));
     }
-    /// Coinbase history is covered from the start of its continuously heard interval. A gap
-    /// (a skipped trade ID fails the feed and moves its epoch) or dropped changes end that
-    /// interval: no later coverage reaches back across the hole.
+    /// A strategy reading both `yes_ask` and `no_ask` receives both from one book change.
     #[test]
-    fn observed_coinbase_gap_or_dropped_change_breaks_coverage() {
+    fn yes_and_no_ask_inputs_are_both_supplied() {
         let text = rules(
-            &[ask_input("yes_ask", "yes"), underlying_input("coinbase", "coinbase", "last_trade")].join(","),
-            r#"{"id":"average","operation":"rolling_average","of":{"reference":"coinbase"},"lookback_seconds":60}"#,
-            "yes",
+            &[ask_input("yes_ask", "yes"), ask_input("no_ask", "no")].join(","),
+            "",
+            "no",
             &[
-                r#"{"type":"compare","left":{"reference":"coinbase"},"comparison":"at_least","right":{"reference":"average"}}"#.to_string(),
-                compare("yes_ask", "at_most", "50", "contract_cents"),
+                compare("no_ask", "at_most", "30", "contract_cents"),
+                compare("yes_ask", "at_least", "60", "contract_cents"),
             ]
             .join(","),
         );
-        let mut h = Observing::new(Some(&text));
-        let mut trade = 0;
-        let mut feed = |h: &mut Observing, at: i64, change: fn(&mut Frame)| {
-            trade += 1;
-            let mut frame = hearing(
-                Frame {
-                    changes: vec![underlying(
-                        source::Stream::Coinbase,
-                        "90000",
-                        &trade.to_string(),
-                    )],
-                    ..poll(at, &[])
-                },
-                source::Stream::Coinbase,
-                at,
-            );
-            change(&mut frame);
-            h.step(frame);
-        };
-        for at in (0..20_000).step_by(4000) {
-            feed(&mut h, at, |_| ());
-        }
-        let covered = |h: &Observing, after: u64| {
-            h.updates(source::Stream::Coinbase)
-                .into_iter()
-                .filter(|(t, _, _)| *t > after)
-                .flat_map(|(_, _, coverage)| coverage)
-                .map(|c| c.start_ms)
-                .collect::<Vec<_>>()
-        };
-        assert!(covered(&h, 0).iter().any(|start| *start < 16_000));
-        feed(&mut h, 20_000, |f| {
-            f.epochs[source::Stream::Coinbase as usize] = 2
-        });
-        for at in (24_000..40_000).step_by(4000) {
-            feed(&mut h, at, |f| {
-                f.epochs[source::Stream::Coinbase as usize] = 2
-            });
-        }
-        let after_gap = covered(&h, 20_000);
-        assert!(!after_gap.is_empty());
-        assert!(
-            after_gap.iter().all(|start| *start >= 20_000),
-            "{after_gap:?}"
-        );
-        feed(&mut h, 40_000, |f| {
-            f.epochs[source::Stream::Coinbase as usize] = 2;
-            f.lost[source::Stream::Coinbase as usize] = true;
-        });
-        for at in (44_000..60_000).step_by(4000) {
-            feed(&mut h, at, |f| {
-                f.epochs[source::Stream::Coinbase as usize] = 2
-            });
-        }
-        let after_loss = covered(&h, 40_000);
-        assert!(!after_loss.is_empty());
-        assert!(
-            after_loss.iter().all(|start| *start >= 40_000),
-            "{after_loss:?}"
-        );
-        assert_ne!(h.state(), "stopped");
+        let mut h = Live::new(Some(&text));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (65, "100"), (35, "100"), 0);
+        h.read(open(0) - 1000);
+        let first = h
+            .updates()
+            .into_iter()
+            .find(|(_, s, ..)| *s == source::Stream::Book)
+            .unwrap()
+            .2;
+        let mut inputs: Vec<_> = first.iter().map(|u| u.binding.input_id.clone()).collect();
+        inputs.sort_unstable();
+        assert_eq!(inputs, ["no_ask", "yes_ask"]);
+        h.read(open(0) + 200);
+        h.sources.book(0, (66, "100"), (28, "5"), open(0) + 2000);
+        h.read(open(0) + 2000);
+        assert_eq!(h.bought(0), ("5".into(), "1".into()));
     }
-    /// A sleep/wake rebase drops every feed's freshness: the driver disconnects, restarts
-    /// prices as initializations and misses an opening it sees late. A clock that steps back
-    /// submits nothing and counts as a loss on the next poll.
+    /// A sleep/wake rebase drops every feed's freshness: the driver disconnects, restarts prices
+    /// as initializations and misses an opening it sees late. A clock that steps back submits
+    /// nothing and counts as a loss on the next read. The rebase itself is the source owner's
+    /// (its loss flags are set here); everything else comes through the worker.
     #[test]
-    fn observed_sleep_wake_rebase_restarts_feeds_and_misses_a_late_opening() {
-        let mut h = Observing::new(None);
-        h.step(Frame {
-            changes: vec![asks(0, ("35", "100"), ("70", "100"))],
-            ..poll(open(0) - 1000, &[0])
-        });
-        let disconnects = |h: &Observing| {
-            h.events(|e| {
-                matches!(
-                    e,
-                    source::SourceEvent::Connection {
-                        state: source::Connection::Disconnected,
-                        ..
-                    }
-                )
-            })
-            .len()
-        };
+    fn a_sleep_wake_rebase_restarts_feeds_and_misses_a_late_opening() {
+        let mut h = Live::new(None);
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (35, "100"), (70, "100"), 0);
+        h.read(open(0) - 1000);
         // Asleep across the opening; on wake the source owner rebased its clock.
-        h.step(Frame {
-            lost: [true; 6],
-            changes: vec![asks(0, ("35", "100"), ("70", "100"))],
-            ..poll(open(0) + 5000, &[0])
-        });
-        assert_eq!(disconnects(&h), 1);
+        h.sources.book(0, (35, "100"), (70, "100"), open(0) + 4900);
+        h.read_with(open(0) + 5000, |f| f.lost = [true; 6]);
+        assert_eq!(h.disconnects(), 1);
         assert!(
             h.events(|e| matches!(e, source::SourceEvent::Boundary { .. }))
                 .is_empty()
         );
-        h.step(Frame {
-            changes: vec![asks(0, ("35", "100"), ("70", "100"))],
-            ..poll(open(0) + 6000, &[0])
-        });
+        h.sources.book(0, (34, "100"), (70, "100"), open(0) + 5900);
+        h.read(open(0) + 6000);
         assert!(!h.participated(0));
-        let last = h.updates(source::Stream::Book).pop().unwrap();
+        let last = h
+            .updates()
+            .into_iter()
+            .rfind(|(_, s, u, _)| *s == source::Stream::Book && !u.is_empty())
+            .unwrap();
         assert!(
-            last.1
+            last.2
                 .iter()
                 .all(|u| matches!(u.value, Some(source::ValueUpdate::Initialize(_))))
         );
-        // The clock steps back: nothing is submitted, and the next poll counts a loss.
+        // The clock steps back: nothing is submitted, and the next read counts a loss.
         let inputs = h.driver.log.len();
-        h.step(poll(open(0) + 2000, &[0]));
+        h.read_with(open(0) + 7000, |f| f.now_utc -= 5000);
         assert_eq!(h.driver.log.len(), inputs);
-        h.step(poll(open(0) + 7000, &[0]));
-        assert_eq!(disconnects(&h), 2);
+        h.read(open(0) + 8000);
+        assert_eq!(h.disconnects(), 2);
         assert_ne!(h.state(), "stopped");
     }
-    /// Market 1 runs while the source owner discovers market 2. The poll that crosses their
-    /// boundary also lists market 3: the boundary retires market 1 before anything registers,
-    /// market 2 is entered and market 3 is taken on.
+    /// Decision 10, earlier when capacity requires: 15 selected asks and an opening reference
+    /// bind 31 per market, so four markets fit the evaluator's 128. Normally the run rotates at
+    /// the fourth market's boundary. When that opening is missed (seen late) there is no
+    /// boundary, and the next registration, which would not fit, rotates instead of overflowing.
     #[test]
-    fn observed_run_takes_on_successors_across_a_crossing_poll() {
-        let mut h = Observing::new(None);
-        h.enter(1, &[]);
-        assert!(h.participated(1));
-        // Discovered while market 1 runs, prepared and kept current until its opening.
-        let mut at = open(1) + 30_000;
-        h.step(Frame {
-            changes: vec![asks(2, ("35", "100"), ("70", "100"))],
-            ..poll(at, &[1, 2])
-        });
-        while at < open(2) - 4000 {
-            at += 4000;
-            h.step(poll(at, &[1, 2]));
-        }
-        h.step(poll(open(2) + 200, &[2, 3]));
-        assert!(h.participated(2));
-        let catalog = h.engine.paper_catalog(h.run).unwrap();
-        assert!(
-            catalog
-                .iter()
-                .any(|b| market_of(b) == Some(ticker(3).as_str()))
-        );
-        assert_ne!(h.state(), "stopped");
-    }
-    /// Decision 10, earlier if capacity requires: the evaluator's catalog holds 128 bindings.
-    /// With 3 bindings per market the run rotates at the 42nd market's boundary (126 used, 3
-    /// more would not fit), and with 7 at the 18th's; the market at that boundary is not
-    /// entered and the next one is. Without the rotation the next registration stops the run.
-    #[test]
-    fn observed_run_rotates_before_its_catalog_is_full() {
-        for (asks_inputs, rotation) in [(1, 42), (3, 18)] {
-            let inputs: Vec<_> = (0..asks_inputs)
-                .map(|i| ask_input(&format!("ask_{i}"), "selected_side"))
-                .chain([OPENING_INPUT.to_string()])
-                .collect();
-            let conditions: Vec<_> = (0..asks_inputs)
-                .map(|i| compare(&format!("ask_{i}"), "at_most", "5", "contract_cents"))
-                .chain([compare("opening", "at_least", "1", "usd_per_btc")])
-                .collect();
-            let text = rules(&inputs.join(","), "", "yes", &conditions.join(","));
-            let mut h = Observing::new(Some(&text));
-            h.open_market(1, &[], false);
-            for n in 2..=rotation + 1 {
-                if n == rotation {
-                    assert_eq!(h.driver.context.epoch_ms, 0);
-                }
-                // Only the markets around the rotation are priced: entered markets cost the
-                // debug evaluator a step per millisecond.
-                h.open_market(n, &[n - 1], n + 1 >= rotation);
-                assert_ne!(h.state(), "stopped", "market {n}");
-            }
-            assert!(h.driver.context.epoch_ms > 0);
-            assert!(h.participated(rotation - 1));
-            assert!(!h.participated(rotation));
-            assert!(h.participated(rotation + 1));
-        }
-    }
-    /// A holding in market 1 stays unsettled while later markets are entered. The driver wants
-    /// only holdings past close, from the recorder's scan (not a history page), and settles it
-    /// once its result is read. The engine test `the_unsettled_scan_reaches_past_fifty_newer_markets`
-    /// covers a holding older than 50 newer history rows.
-    #[test]
-    fn observed_settlement_wants_closed_holdings_from_the_scan() {
-        // One binding per market keeps the debug evaluator's per-millisecond steps cheap.
+    fn a_run_rotates_at_capacity_even_after_a_missed_opening() {
+        let inputs: Vec<_> = (0..15)
+            .map(|i| ask_input(&format!("ask_{i}"), "selected_side"))
+            .chain([OPENING_INPUT.to_string()])
+            .collect();
         let text = rules(
-            &ask_input("yes_ask", "yes"),
+            &inputs.join(","),
             "",
             "yes",
-            &compare("yes_ask", "at_most", "30", "contract_cents"),
+            &compare("ask_0", "at_most", "5", "contract_cents"),
         );
-        let mut h = Observing::new(Some(&text));
-        h.enter(1, &[]);
-        h.step(Frame {
-            changes: vec![asks(1, ("25", "4"), ("70", "100"))],
-            ..poll(open(1) + 2000, &[1])
-        });
-        assert_eq!(h.bought(1), ("4".into(), "1".into()));
+        for missed in [false, true] {
+            let mut h = Live::new(Some(&text));
+            h.sources.list(&[0, 1], None, 0);
+            h.read(open(0) + 200);
+            for n in 1..=3 {
+                // The successor is listed once its predecessor has closed.
+                h.hold(open(n - 1) + 200, open(n) - 60_000, 300_000, |_, _| ());
+                if n > 1 {
+                    h.sources.list(&[n - 1, n], None, open(n) - 60_000);
+                    h.read(open(n) - 59_000);
+                }
+                assert_eq!(h.driver.context.epoch_ms, 0, "market {n}");
+                let late = if missed && n == 3 { 5000 } else { 200 };
+                h.read(open(n) + late);
+                assert_ne!(h.state(), "stopped", "market {n}");
+            }
+            if missed {
+                h.sources.list(&[3, 4], None, open(3) + 6000);
+                h.read(open(3) + 6000);
+            }
+            assert!(h.driver.context.epoch_ms > 0, "missed {missed}");
+            assert_ne!(h.state(), "stopped", "missed {missed}");
+        }
+    }
+    /// A holding settles only from its market's final result whose provider close matches the
+    /// recorded close. The results are the reader's (read over HTTP after close, covered by the
+    /// source tests); everything else comes through the worker.
+    #[test]
+    fn a_result_settles_only_when_its_close_matches() {
+        let mut h = Live::new(Some(&yes_at_most_50()));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (40, "4"), (60, "100"), 0);
+        h.read(open(0) - 1000);
+        h.read(open(0) + 200);
+        assert_eq!(h.bought(0), ("4".into(), "1".into()));
         // Still open: not wanted yet.
         assert!(h.observed.wanted.is_empty());
-        for n in 2..=3 {
-            h.enter(n, &[n - 1]);
-            assert_eq!(h.observed.wanted, [ticker(1)]);
-        }
+        h.hold(open(0) + 200, open(1) + 1000, 300_000, |_, _| ());
+        assert_eq!(h.observed.wanted, [ticker(0)]);
+        let close = h.observed.go_utc + open(1) as i64;
+        h.read_with(open(1) + 2000, |f| {
+            f.results = vec![(ticker(0), strategy::Side::No, close + 1000)]
+        });
         assert!(h.engine.paper_summary(h.run).unwrap().pending_holdings);
-        h.step(Frame {
-            results: vec![(ticker(1), strategy::Side::No)],
-            ..poll(open(3) + 4000, &[3])
+        h.read_with(open(1) + 3000, |f| {
+            f.results = vec![(ticker(0), strategy::Side::No, close)]
         });
         assert!(!h.engine.paper_summary(h.run).unwrap().pending_holdings);
     }
-    /// The explicit check of a stopped observed run waits a bounded time for the result read
-    /// it asked for and settles in the same call.
+    /// The explicit check of a stopped observed run waits a bounded time for the result read it
+    /// asked for and settles in the same call. With sources stopped and holdings pending it says
+    /// Kalshi is disconnected rather than reporting success.
     #[test]
-    fn observed_explicit_check_settles_in_one_call() {
-        let mut h = Observing::new(None);
-        h.enter(1, &[]);
-        h.step(poll(open(1) + 30_000, &[1]));
-        h.step(Frame {
-            changes: vec![asks(1, ("35", "100"), ("25", "4"))],
-            ..poll(open(1) + 61_000, &[1])
-        });
+    fn the_explicit_check_settles_in_one_call_or_names_the_missing_source() {
+        let mut h = Live::new(Some(&yes_at_most_50()));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (40, "4"), (60, "100"), 0);
+        h.read(open(0) - 1000);
+        h.read(open(0) + 200);
+        assert_eq!(h.bought(0), ("4".into(), "1".into()));
         h.engine
             .paper_control(h.run, Control::StopAfterMarket)
             .unwrap();
-        let _ = h
-            .driver
-            .submit((open(2) + 1000) as u64, Payload::Advance, &h.stop);
+        h.hold(open(0) + 200, open(1) + 1000, 300_000, |_, _| ());
         assert_eq!(h.state(), "stopped");
+        let check = |observe: Option<Observe>| {
+            let mut state = NativePaper {
+                observe,
+                ..NativePaper::default()
+            };
+            dispatch(
+                h.engine.clone(),
+                &mut state,
+                Request::CheckSettlement { run_id: h.run },
+            )
+        };
+        assert_eq!(check(None).unwrap_err().code, "kalshi_disconnected");
+        let frame = h.sources.frame(open(1) + 2000, None);
+        let close = h.observed.go_utc + open(1) as i64;
         let reads = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
         let seen = reads.clone();
-        let mut state = NativePaper {
-            observe: Some(Arc::new(move |wanted: &[String]| {
-                let mut reads = seen.lock().unwrap();
-                reads.push(wanted.to_vec());
-                // The read arrives on the third poll.
-                let results = if reads.len() >= 3 {
-                    vec![(ticker(1), strategy::Side::No)]
-                } else {
-                    vec![]
-                };
-                Some(Frame {
-                    results,
-                    ..Frame::default()
-                })
-            })),
-            ..NativePaper::default()
-        };
-        let reply = dispatch(
-            h.engine.clone(),
-            &mut state,
-            Request::CheckSettlement { run_id: h.run },
-        )
+        let reply = check(Some(Arc::new(move |wanted: Option<&[String]>| {
+            let mut reads = seen.lock().unwrap();
+            reads.push(wanted.unwrap().to_vec());
+            let mut frame = frame.clone();
+            // The read arrives on the third pass.
+            if reads.len() >= 3 {
+                frame.results = vec![(ticker(0), strategy::Side::No, close)];
+            }
+            Some(frame)
+        })))
         .unwrap();
         assert_eq!(reply["run"]["pending_holdings"], false);
-        assert_eq!(reads.lock().unwrap()[0], [ticker(1)]);
-        let rows = h.engine.paper_history(Some(h.run), None).unwrap();
-        assert!(rows.markets.iter().any(|m| m.settled_net.is_some()));
+        assert_eq!(reads.lock().unwrap()[0], [ticker(0)]);
     }
-    /// Go retried with the same id after a lost reply returns the same run, even though the
-    /// run has since discovered markets that the observed Go never named.
+    /// Go retried with the same id after a lost reply returns the running run without reading
+    /// the sources: it neither takes the run's buffered changes nor clears its wanted results,
+    /// and it is never refused for a source that has since gone.
     #[test]
-    fn observed_go_retry_with_the_same_id_returns_the_running_run() {
+    fn a_go_retry_returns_the_running_run_and_drains_nothing() {
+        let mut sources = Sources::new();
+        sources.list(&[0], None, 0);
+        sources.book(0, (35, "100"), (70, "100"), 0);
+        let frame = sources.frame(1000, None);
         let workspace = Workspace::new();
         let engine = Arc::new(Engine::open(workspace.0.join("session.sqlite")).unwrap());
         let version = learning(&engine);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let gone = Arc::new(AtomicBool::new(false));
+        let away = gone.clone();
         let mut state = NativePaper {
-            observe: Some(Arc::new(|_: &[String]| {
-                let now = utc_now().unwrap();
-                let mut frame = poll(0, &[]);
-                frame.now_utc = now;
-                frame.heard_utc[source::Stream::Book as usize] = Some(now);
-                frame.markets = vec![FrameMarket {
-                    ticker: ticker(1),
-                    contract: ticker(1),
-                    open_utc: now + 60_000,
-                    verified: true,
-                    opening: None,
-                }];
-                Some(frame)
+            observe: Some(Arc::new(move |wanted: Option<&[String]>| {
+                seen.lock()
+                    .unwrap()
+                    .push((thread::current().id(), wanted.is_some()));
+                (!away.load(Ordering::SeqCst)).then(|| frame.clone())
             })),
             ..NativePaper::default()
         };
         let go = json!({"operation":"start","origin":"observed","start_uuid":"00000000-0000-4000-8000-00000000000c","version_id":version.to_string(),"settings":{"quantity":"1","minimum_price":"0","maximum_price":"100","starting_balance":"100","maximum_loss":"10","profit_target":null,"resume_next_day":false}});
         let first = dispatch(engine.clone(), &mut state, decode_request(&go).unwrap()).unwrap();
-        let run = positive_id(first["run"]["run_id"].as_str().unwrap()).unwrap();
+        gone.store(true, Ordering::SeqCst);
         let deadline = Instant::now() + Duration::from_secs(5);
-        while engine.paper_catalog(run).map_or(true, |c| c.is_empty()) {
-            assert!(Instant::now() < deadline, "no market discovered");
-            thread::sleep(Duration::from_millis(20));
-        }
         // The running driver may hold the engine briefly; Go reports that as busy.
         let retry = loop {
             match dispatch(engine.clone(), &mut state, decode_request(&go).unwrap()) {
@@ -2628,46 +2881,76 @@ mod tests {
             }
         };
         assert_eq!(retry["run"]["run_id"], first["run"]["run_id"]);
-        assert_ne!(engine.paper_summary(run).unwrap().control_state, "stopped");
+        let here = thread::current().id();
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(thread, read)| *thread != here || !read)
+        );
         assert!(state.stop(Instant::now() + Duration::from_secs(5)));
     }
-    /// Go names each required source that lacks its own access or recent data.
+    /// Go names each required input that lacks its own access or recent accepted data: a
+    /// healthy book does not supply Kalshi's last trade, and a Kraken heartbeat is not a price.
     #[test]
-    fn observed_go_names_the_missing_source() {
+    fn go_names_the_input_without_accepted_data() {
         let workspace = Workspace::new();
         let engine = Arc::new(Engine::open(workspace.0.join("session.sqlite")).unwrap());
-        let version = save(
-            &engine,
-            &rules(
-                &[
-                    ask_input("yes_ask", "yes"),
-                    underlying_input("brti", "brti", "index_value"),
-                ]
-                .join(","),
-                "",
-                "yes",
-                &compare("brti", "at_least", "1", "usd_per_btc"),
-            ),
+        let strategy = |input: String| {
+            save(
+                &engine,
+                &rules(
+                    &[ask_input("yes_ask", "yes"), input].join(","),
+                    "",
+                    "yes",
+                    &compare("yes_ask", "at_most", "50", "contract_cents"),
+                ),
+            )
+        };
+        let brti = strategy(underlying_input("brti", "brti", "index_value"));
+        let trades = strategy(
+            r#"{"id":"trade","source":"kalshi","instrument":"current_contract","field":"last_trade","unit":"contract_cents","side":"yes"}"#.into(),
         );
-        let go = |frame: Option<Frame>| {
+        let kraken = strategy(underlying_input("kraken", "kraken", "last_trade"));
+        let go = |version: i64, frame: Option<Frame>| {
             let mut state = NativePaper {
-                observe: frame
-                    .map(|frame| Arc::new(move |_: &[String]| Some(frame.clone())) as Observe),
+                observe: frame.map(|frame| {
+                    Arc::new(move |_: Option<&[String]>| Some(frame.clone())) as Observe
+                }),
                 ..NativePaper::default()
             };
-            dispatch(engine.clone(), &mut state, decode_request(&json!({"operation":"start","origin":"observed","start_uuid":"00000000-0000-4000-8000-00000000000b","version_id":version.to_string(),"settings":{"quantity":"1","minimum_price":"0","maximum_price":"100","starting_balance":"100","maximum_loss":"10","profit_target":null,"resume_next_day":false}})).unwrap())
-                .unwrap_err()
-                .code
+            let result = dispatch(engine.clone(), &mut state, decode_request(&json!({"operation":"start","origin":"observed","start_uuid":"00000000-0000-4000-8000-00000000000b","version_id":version.to_string(),"settings":{"quantity":"1","minimum_price":"0","maximum_price":"100","starting_balance":"100","maximum_loss":"10","profit_target":null,"resume_next_day":false}})).unwrap());
+            state.stop(Instant::now() + Duration::from_secs(5));
+            result.map(|_| ()).map_err(|e| e.code)
         };
-        assert_eq!(go(None), "kalshi_disconnected");
-        assert_eq!(go(Some(Frame::default())), "kalshi_disconnected");
-        // The shared Kalshi socket is open and its book heard, but BRTI has no access of its own.
-        assert_eq!(go(Some(poll(0, &[]))), "brti_disconnected");
-        // BRTI has access but nothing heard within 10 s.
-        let mut stale = hearing(poll(20_000, &[]), source::Stream::Brti, 0);
-        stale.heard_utc[source::Stream::Book as usize] = Some(GO + 20_000);
-        assert_eq!(go(Some(stale)), "brti_disconnected");
-        assert!(engine.paper_latest().unwrap().is_none());
+        assert_eq!(go(brti, None), Err("kalshi_disconnected"));
+        let mut sources = Sources::new();
+        sources.list(&[0], None, 0);
+        assert_eq!(
+            go(brti, Some(sources.frame(1000, None))),
+            Err("kalshi_disconnected")
+        );
+        sources.book(0, (35, "100"), (70, "100"), 1000);
+        let healthy = sources.frame(1500, None);
+        assert_eq!(go(brti, Some(healthy.clone())), Err("brti_disconnected"));
+        assert_eq!(go(trades, Some(healthy)), Err("kalshi_disconnected"));
+        sources.connect(Provider::Kraken, 1500);
+        sources
+            .feed(Provider::Kraken, r#"{"method":"subscribe","success":true,"result":{"channel":"trade","symbol":"BTC/USD","snapshot":true}}"#, 1500)
+            .unwrap();
+        sources
+            .feed(Provider::Kraken, r#"{"channel":"heartbeat"}"#, 1600)
+            .unwrap();
+        sources.book(0, (35, "100"), (70, "100"), 1600);
+        assert_eq!(
+            go(kraken, Some(sources.frame(1700, None))),
+            Err("kraken_disconnected")
+        );
+        sources
+            .feed(Provider::Kraken, r#"{"channel":"trade","type":"snapshot","data":[{"symbol":"BTC/USD","price":97000.5,"trade_id":13,"timestamp":"2026-11-30T00:00:00Z"}]}"#, 1800)
+            .unwrap();
+        assert_eq!(go(kraken, Some(sources.frame(1900, None))), Ok(()));
     }
     #[test]
     fn packaged_check_logic_uses_native_dispatch_and_shared_engine_without_accounts() {

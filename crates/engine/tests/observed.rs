@@ -253,39 +253,52 @@ fn go_refuses_a_strategy_fitting_fewer_than_four_markets() {
     assert_eq!(go(17), Err("market_capacity"));
 }
 
-/// The settlement scan reads the recorder, not the newest history page: a holding older than
-/// 50 newer participated markets is still listed until it settles.
+/// The settlement scan reads the recorder, not the newest history page, 64 holdings at a time
+/// after a cursor: holdings newer than 64 older unsettled ones (void or not yet final) are reached.
 #[test]
-fn the_unsettled_scan_reaches_past_fifty_newer_markets() {
+fn the_unsettled_scan_pages_past_sixty_four_older_holdings() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("paper.sqlite");
     let engine = Engine::open(&path).unwrap();
     let mut driver = Driver::from_start(&engine, observed(&engine));
     buy_in_market_one(&mut driver);
     let run = driver.context.run_id;
-    // Fifty-one later participated markets, recorded directly: stepping them would cost the
-    // debug evaluator a step per millisecond.
+    // Seventy later holdings, recorded directly as copies of market 1's: stepping them would
+    // cost the debug evaluator a step per millisecond.
     let db = rusqlite::Connection::open(&path).unwrap();
-    for n in 2..=52 {
+    for n in 2..=71 {
         db.execute(
             "INSERT INTO paper_markets(run_id,source_market_id,source_contract_id,series_id,open_utc_ms,close_utc_ms,close_day,participated,reason,summary)
              SELECT ?1,?2,?3,'btc15m',go_utc_ms+?4,go_utc_ms+?4+900000,(go_utc_ms+?4+900000)/86400000,1,'prepared','{}' FROM paper_runs WHERE run_id=?1",
             rusqlite::params![run, market(n), format!("contract-{n}"), open(n) as i64],
         )
         .unwrap();
+        db.execute(
+            "INSERT INTO paper_attempts(run_id,paper_market_id,proposal_ordinal,side,quantity,price,available_millionths,evidence_identity,intent_virtual_ms,reserved,dispatched_virtual_ms,state,outcome_id,filled_quantity,cost,fee)
+             SELECT run_id,(SELECT max(paper_market_id) FROM paper_markets),proposal_ordinal,side,quantity,price,available_millionths,evidence_identity,intent_virtual_ms,reserved,dispatched_virtual_ms,state,outcome_id,filled_quantity,cost,fee
+             FROM paper_attempts WHERE run_id=?1 AND state IN ('full','partial') LIMIT 1",
+            [run],
+        )
+        .unwrap();
     }
     let page = engine.paper_history(Some(run), None).unwrap();
     assert!(page.markets.iter().all(|m| m.source_market_id != market(1)));
-    let later = (open(53) + WINDOW) as i64;
-    let unsettled = engine.paper_unsettled(run, later).unwrap();
+    let later = (open(72) + WINDOW) as i64;
+    let first = engine.paper_unsettled(run, later, None).unwrap();
+    assert_eq!(first.len(), 64);
     assert_eq!(
-        unsettled,
-        [(market(1), "contract-1".to_string(), open(1) + WINDOW)]
+        first[0],
+        (market(1), "contract-1".to_string(), open(1) + WINDOW)
     );
+    let rest = engine
+        .paper_unsettled(run, later, Some(&first[63].0))
+        .unwrap();
+    let tickers: Vec<_> = rest.into_iter().map(|m| m.0).collect();
+    assert_eq!(tickers, (65..=71).map(market).collect::<Vec<_>>());
     // Not yet closed by the scan's time: not listed.
     assert!(
         engine
-            .paper_unsettled(run, (open(1) + WINDOW - 1) as i64)
+            .paper_unsettled(run, (open(1) + WINDOW - 1) as i64, None)
             .unwrap()
             .is_empty()
     );

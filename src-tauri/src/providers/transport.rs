@@ -1011,7 +1011,7 @@ impl Progress {
         self.pending_ids
             .iter()
             .position(|pending| *pending == Some(id))
-            .map(|i| super::source::SOURCE_STREAMS[i])
+            .map(|i| metten_engine::sources::STREAMS[i])
     }
     pub fn unsubscribed(&mut self, sid: u32) {
         for slot in &mut self.unsubscribe_ids {

@@ -94,7 +94,7 @@ export type PaperRequest =
 export interface PaperSnapshot {
   kind: 'snapshot'; run: PaperRun | null; qualification?: { version_id: string; proof: PaperQualification | null } | null; effective_paused: boolean; stop_after_market?: boolean;
   effective_generation: string; playback_error?: string | null; completion_revision?: string | null;
-  origin: PaperOrigin; clock_multiplier: '20' | '1';
+  origin: PaperOrigin;
 }
 export type PaperOrigin = 'synthetic_controlled' | 'observed_kalshi';
 export type PaperResponse = PaperSnapshot

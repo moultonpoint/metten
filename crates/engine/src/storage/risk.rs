@@ -261,7 +261,7 @@ pub(super) fn transition_allows_entry(
                            THEN s.settlement_id ELSE 0 END)
          FROM paper_settlements s JOIN run_risk p USING(run_id)
          JOIN paper_runs r USING(run_id) CROSS JOIN go
-         WHERE p.scope=0 AND s.close_day>=go.start/?2 AND s.close_day<?3
+         WHERE p.scope=0 AND s.close_day>=go.start/?2 AND s.close_day<=?3
          ORDER BY 1 DESC",
         )
         .map_err(paper_storage)?;

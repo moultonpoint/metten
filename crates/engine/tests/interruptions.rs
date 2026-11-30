@@ -701,15 +701,17 @@ fn fresh_go_cannot_record_an_opening_before_the_qualifying_settlement() {
 
 #[test]
 fn transition_after_a_live_daily_stop_requires_next_day_resumption() {
-    assert_live_stop_resumption(true);
+    assert_live_stop_resumption(&[]);
 }
 
 #[test]
 fn transition_after_reaching_authorized_live_limits_requires_next_day_resumption() {
-    assert_live_stop_resumption(false);
+    assert_live_stop_resumption(&[Yes]);
+    assert_live_stop_resumption(&[Yes, No]);
+    assert_live_stop_resumption(&[No, Yes]);
 }
 
-fn assert_live_stop_resumption(recorded_stop: bool) {
+fn assert_live_stop_resumption(winners: &[rules::Side]) {
     const DAY_MS: i64 = 86_400_000;
     const MIDNIGHT: i64 = 20_779 * DAY_MS;
     for resume_next_day in [false, true] {
@@ -723,55 +725,80 @@ fn assert_live_stop_resumption(recorded_stop: bool) {
         let limits = start.settings.limits.as_mut().unwrap();
         limits.resume_next_day = resume_next_day;
         let db = rusqlite::Connection::open(&path).unwrap();
-        if recorded_stop {
+        if winners.is_empty() {
             db.execute(
                 "INSERT INTO daily_stops(scope,utc_day,reason) VALUES(0,?1,'daily_loss')",
                 [MIDNIGHT / DAY_MS - 1],
             )
             .unwrap();
-        } else {
+        } else if winners[0] == Yes {
             limits.maximum_loss = 10 * DOLLAR;
+        } else {
+            limits.profit_target = Some(10 * DOLLAR);
+        }
+        let mut settled_net = 0;
+        for (index, &winner) in winners.iter().enumerate() {
             let mut earlier = two_windows(&engine);
-            earlier.start_uuid.replace_range(35.., "3");
-            earlier.go_utc_ms = start.go_utc_ms - 902000;
-            earlier.settings.quantity = 80;
+            earlier
+                .start_uuid
+                .replace_range(35.., if index == 0 { "3" } else { "4" });
+            let go_lead = 902_000 + 900_000 * (winners.len() - index - 1) as i64;
+            earlier.go_utc_ms = start.go_utc_ms - go_lead;
+            let quantity = if winner == Yes { 80 } else { 30 };
+            earlier.settings.quantity = quantity;
             earlier.settings.limits = Some(DailyLimits {
                 maximum_loss: 100 * DOLLAR,
                 profit_target: None,
                 resume_next_day: false,
             });
-            let settlement = a_settlement(Yes, 901000);
+            // For the recovery cases, both delayed results arrive after Go and before A opens.
+            let settled_at = if winners.len() == 1 {
+                901_000
+            } else {
+                go_lead as u64 + 250 * (index as u64 + 1)
+            };
+            let settlement = a_settlement(winner, settled_at);
             earlier.settlement_manifest.push(settlement.clone());
-            let mut loss = Driver::from_start(&engine, earlier);
-            enter_a(&mut loss);
-            buy_a(&mut loss, 80_000_000);
-            let run = loss.context.run_id;
+            let mut live = Driver::from_start(&engine, earlier);
+            enter_a(&mut live);
+            buy_a(&mut live, quantity * 1_000_000);
+            let run = live.context.run_id;
             engine.paper_control(run, Control::StopAfterMarket).unwrap();
-            loss.input(901000, Payload::Settlement(settlement));
-            loss.input(901000, Payload::Advance);
-            // Treat this controlled settlement as an earlier workspace live result.
-            let net: i64 = loss
+            live.input(settled_at, Payload::Settlement(settlement));
+            if live.summary.control_state != "stopped" {
+                live.input(settled_at, Payload::Advance);
+            }
+            let net: i64 = live
                 .summary
                 .daily_risk
                 .unwrap()
                 .settled_net
                 .parse()
                 .unwrap();
-            assert!(net < -10 * DOLLAR && net > -100 * DOLLAR);
+            let magnitude = if winner == Yes { -net } else { net };
+            assert!(magnitude > 10 * DOLLAR && magnitude < 100 * DOLLAR);
+            settled_net += net;
+            // Seed the workspace live ledger with the controlled settlement.
             db.execute("UPDATE run_risk SET scope=0 WHERE run_id=?1", [run])
                 .unwrap();
-            assert_eq!(
-                db.query_row("SELECT count(*) FROM daily_stops WHERE scope=0", [], |r| {
-                    r.get::<_, i64>(0)
-                })
-                .unwrap(),
-                0
-            );
         }
+        if winners.len() > 1 {
+            assert!(settled_net.abs() < 10 * DOLLAR);
+        }
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM daily_stops WHERE scope=0", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap(),
+            i64::from(winners.is_empty())
+        );
         let mut driver = Driver::from_start(&engine, start);
         enter_a(&mut driver);
         assert_eq!(driver.summary.control_state, "active");
-        assert!(driver.summary.transition_market.is_none());
+        assert_eq!(
+            driver.summary.transition_market, None,
+            "same-day opening after {winners:?}, resumption: {resume_next_day}"
+        );
         driver.source(
             902000,
             src::SourceEvent::Boundary {
@@ -781,7 +808,8 @@ fn assert_live_stop_resumption(recorded_stop: bool) {
         assert_eq!(driver.summary.control_state, "active");
         assert_eq!(
             driver.summary.transition_market.as_deref(),
-            resume_next_day.then_some("KXBTC15M-PAPER-B")
+            resume_next_day.then_some("KXBTC15M-PAPER-B"),
+            "next-day opening after {winners:?}, resumption: {resume_next_day}"
         );
     }
 }

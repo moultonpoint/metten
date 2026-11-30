@@ -1684,7 +1684,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let engine = Arc::new(Engine::open(dir.path().join("paper.sqlite")).unwrap());
             let mut start = learning_paper_start(&engine);
-            start.scenario_revision = "observed_market_fixture".into();
+            start.scenario_revision = paper::OBSERVED_REVISION.into();
             let mut prior = Driver::from_start(&engine, start.clone());
             prior.prepare();
             prior.input(61000, Payload::Book(prior.book(4_000_000)));

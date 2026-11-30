@@ -125,6 +125,54 @@ fn settled_builtin_example_does_not_qualify() {
     assert!(engine.paper_qualification(version).unwrap().is_none());
 }
 
+/// Qualification is an allowlist: only a run recorded with observed-data provenance counts.
+#[test]
+fn unmarked_runs_never_qualify_and_only_observed_provenance_does() {
+    for (revision, qualifies) in [
+        ("observed_market_fixture", false),
+        ("v1", false),
+        (OBSERVED_REVISION, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+        let version = saved(&engine);
+        let mut start = scenario(version);
+        start.scenario_revision = revision.into();
+        let mut driver = Driver::from_start(&engine, start);
+        assert_eq!(driver.summary.scenario_revision, revision);
+        driver.prepare();
+        driver.input(61000, Payload::Book(driver.book(4_000_000)));
+        driver.input(
+            901000,
+            Payload::Settlement(scenario(version).settlement_manifest.remove(0)),
+        );
+        let history = engine
+            .paper_history(Some(driver.context.run_id), None)
+            .unwrap();
+        assert!(history.markets[0].settled_net.is_some());
+        assert_eq!(
+            engine.paper_qualification(version).unwrap().is_some(),
+            qualifies,
+            "{revision}"
+        );
+    }
+}
+
+/// A Go replay cannot relabel a started run's data origin.
+#[test]
+fn run_provenance_is_immutable_after_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+    let version = saved(&engine);
+    let driver = Driver::from_start(&engine, scenario(version));
+    let mut relabeled = scenario(version);
+    relabeled.scenario_revision = OBSERVED_REVISION.into();
+    assert!(engine.paper_start(relabeled).is_err());
+    let summary = engine.paper_summary(driver.context.run_id).unwrap();
+    assert_eq!(summary.scenario_revision, "controlled_learning_v1");
+    assert!(engine.paper_qualification(version).unwrap().is_none());
+}
+
 #[test]
 fn schema_seven_paper_receipt_qualifies_its_original_version_after_migration() {
     let dir = tempfile::tempdir().unwrap();
@@ -132,7 +180,7 @@ fn schema_seven_paper_receipt_qualifies_its_original_version_after_migration() {
     let engine = Engine::open(&path).unwrap();
     let version = saved(&engine);
     let mut start = scenario(version);
-    start.scenario_revision = "observed_market_fixture".into();
+    start.scenario_revision = OBSERVED_REVISION.into();
     let mut driver = Driver::from_start(&engine, start);
     driver.prepare();
     driver.input(61000, Payload::Book(driver.book(4_000_000)));

@@ -963,7 +963,7 @@ fn paper_qualification(
     version: i64,
     opening_utc_ms: Option<i64>,
 ) -> Result<Option<crate::paper::Qualification>, crate::paper::Failure> {
-    use crate::paper::{LEARNING_SCENARIO_REVISION, SIMULATION_MODEL};
+    use crate::paper::{OBSERVED_REVISION, SIMULATION_MODEL};
     // Reconciliation can dispute the dispatched attempt before the settlement input runs.
     // If both records could explain the conflict, exclude both markets.
     db.query_row(
@@ -978,7 +978,7 @@ fn paper_qualification(
                  CASE WHEN r.completed_result='interrupted' THEN r.completed_receipt END),
                  '$[5][1].source_market_id')
          WHERE r.strategy_version_id=?1 AND p.scope IS NOT 0
-           AND r.simulation_model=?2 AND r.scenario_revision!=?3 AND s.held_quantity>0
+           AND r.simulation_model=?2 AND r.scenario_revision=?3 AND s.held_quantity>0
            AND (?4 IS NULL OR s.effective_virtual_ms<=?4-r.go_utc_ms)
            AND disputed.paper_market_id IS NOT m.paper_market_id
            AND (r.error_code IS NOT 'report_conflict' OR disputed.paper_market_id IS NOT NULL
@@ -988,7 +988,7 @@ fn paper_qualification(
                           WHERE a.paper_market_id=m.paper_market_id
                             AND a.state IN ('intent','dispatched','unknown'))
          ORDER BY r.run_id,m.paper_market_id LIMIT 1",
-        params![version, SIMULATION_MODEL, LEARNING_SCENARIO_REVISION, opening_utc_ms],
+        params![version, SIMULATION_MODEL, OBSERVED_REVISION, opening_utc_ms],
         |r| {
             let amount = |i| r.get::<_, Option<i64>>(i).map(|value| value.map(|n| n.to_string()));
             Ok(crate::paper::Qualification {
@@ -1016,13 +1016,13 @@ fn record_transition_boundary(
     run: i64,
     market: &str,
 ) -> Result<(), crate::paper::Failure> {
-    use crate::paper::{LEARNING_SCENARIO_REVISION, SIMULATION_MODEL};
+    use crate::paper::{OBSERVED_REVISION, SIMULATION_MODEL};
     let target = db
         .query_row(
             "SELECT r.strategy_version_id,m.paper_market_id,m.open_utc_ms,m.close_day
          FROM paper_runs r JOIN paper_markets m USING(run_id)
          WHERE r.run_id=?1 AND m.source_market_id=?2
-           AND r.simulation_model=?3 AND r.scenario_revision!=?4
+           AND r.simulation_model=?3 AND r.scenario_revision=?4
            AND r.auto_transition=1 AND r.transition_market_id IS NULL AND r.error_code IS NULL
            AND r.control_state='active'
            AND NOT EXISTS(SELECT 1 FROM paper_attempts a
@@ -1031,7 +1031,7 @@ fn record_transition_boundary(
                           (a.state IN ('intent','dispatched','unknown')
                            OR (a.paper_market_id!=m.paper_market_id
                              AND a.state IN ('full','partial') AND s.settlement_id IS NULL)))",
-            params![run, market, SIMULATION_MODEL, LEARNING_SCENARIO_REVISION],
+            params![run, market, SIMULATION_MODEL, OBSERVED_REVISION],
             |r| {
                 Ok((
                     r.get::<_, i64>(0)?,

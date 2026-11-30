@@ -176,7 +176,7 @@ fn reconnect(driver: &mut Driver, lost: u64, back: u64, market: &str, contract: 
 /// Two consecutive windows that both open after Go, so a run can enter the first one.
 fn two_windows(engine: &Engine) -> Start {
     let mut start = scenario(saved(engine));
-    start.scenario_revision = "observed_market_fixture".into();
+    start.scenario_revision = OBSERVED_REVISION.into();
     start.markets = ["A", "B"]
         .iter()
         .enumerate()

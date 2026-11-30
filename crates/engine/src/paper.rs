@@ -4,7 +4,10 @@ use crate::strategy::Decimal;
 pub const DOLLAR: i64 = 100_000_000;
 pub const FEE_MODEL: &str = "controlled_general_taker_2026_07_07_m1";
 pub const SIMULATION_MODEL: &str = "controlled_best_ask_finite_ioc_v2";
-pub(crate) const LEARNING_SCENARIO_REVISION: &str = "controlled_learning_v1";
+/// Data-origin provenance of a run on observed Kalshi market data. Qualification and transition
+/// openings accept only this recorded origin (an allowlist); the built-in example, earlier and
+/// unmarked runs never qualify. The run row's origin is immutable once the run starts.
+pub const OBSERVED_REVISION: &str = "observed_kalshi_btc15m_v1";
 
 /// Depth assumption for a run's recorded simulation model; runs recorded before finite IOC
 /// retries keep their original model's description.

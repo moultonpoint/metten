@@ -172,6 +172,19 @@ Connor authorized production read-only metadata/book checks and use of his speci
 
 The official constraints in the access/usage table remain explicit. Criterion3 asks for source availability and documented retention/licensing constraints; it does not itself require obtaining a speculative agreement for future distribution. The owner-only check retained no raw feed archive or secret in source/logs. This is not a legal clearance or a redistribution/retention license: Kalshi own-trading restrictions and the other providers' applicable terms still govern use. No distribution, real-source history guarantee or financial readiness is claimed. The prior request for unspecified agreement paperwork was broader than necessary for this bounded prototype assessment.
 
+## Observed-paper policy — 30 November 2026
+
+Owner decisions 7–9 on [issue #91](https://github.com/moultonpoint/metten/issues/91) settle U1, U2, U3 and U5 for **observed-data paper runs only**. [Issue #16](https://github.com/moultonpoint/metten/issues/16) may revise the numbers after measuring. The Sources screen keeps its display-only labels; the paper driver (`src-tauri/src/paper.rs:Observed`) applies this policy when it translates the source owner's published view into run inputs.
+
+| ID | Observed-paper policy |
+| --- | --- |
+| U1 freshness | A price is usable while its feed is connected, in sequence and was heard from the provider within the last 10 seconds. Its lease ends 10 s after the last such frame. Kalshi and Kraken frames count; for Coinbase only a heartbeat whose `last_trade_id` equals the last accepted trade counts. |
+| U2 book observations | A new observation is an accepted change to the best ask price, or to the quantity at that price, on the bound side (the same rule applies to the bound best bid). Changes deeper in the book are not observations. The driver samples the published book four times a second. |
+| U3 continuity | History coverage runs from the start of the current continuously heard interval to now. A gap, revocation, reconnect or a silence over 10 s starts a new interval; nothing covers the hole. Coinbase rolling measurements rely on the heartbeat rule above. Kraken supplies only its latest price and no history, so Go refuses a strategy needing Kraken history (`kraken_history_unavailable`). |
+| U5 references | The opening reference is the market's Kalshi `floor_strike`. **Pending:** the lead confirms this mapping against Kalshi's rules text in the separately authorized read-only check before any observed run qualifies a version; no code gate enforces that. The settlement reference stays unavailable and Go refuses a strategy that reads it (`settlement_reference_unavailable`). |
+
+U4 and U6–U7 are unchanged. This policy is a paper simulation choice, not proof of provider timeliness, completeness or rights.
+
 ## Feed-interruption limits for display-only sources (issue #9)
 
-Coinbase detects a missing trade only when a heartbeat's `last_trade_id` exceeds the last accepted trade; a skipped trade ID is missed entirely once a later trade advances that watermark (`wire.rs:Trades`). Kraken has no gap detection. Both are display-only, never strategy-usable, and no supported strategy reads them; the owner accepted these limits for issue #9 rather than changing the decoders. Kalshi sequence gaps still revoke and re-snapshot. See [issue-9 evidence](../verification/issue-9.md).
+Coinbase detects a missing trade only when a heartbeat's `last_trade_id` exceeds the last accepted trade; a skipped trade ID is missed entirely once a later trade advances that watermark (`wire.rs:Trades`). A heartbeat naming an older trade is ignored and proves no quiet interval. Kraken has no gap detection. On the Sources screen both remain display-only; observed paper runs use them under the policy above. The owner accepted these limits for issue #9 rather than changing the decoders. Kalshi sequence gaps still revoke and re-snapshot. See [issue-9 evidence](../verification/issue-9.md).

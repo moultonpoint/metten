@@ -480,6 +480,8 @@ pub struct InputContext {
     pub last_value_transaction: u64,
     pub book_token: sources::StreamToken,
     pub metadata_token: sources::StreamToken,
+    /// Every stream's current token, indexed by `sources::Stream as usize`.
+    pub tokens: [sources::StreamToken; 6],
 }
 #[derive(Clone, Debug)]
 pub enum Payload {
@@ -575,6 +577,8 @@ struct Run {
     /// Started before any market was known: markets arrive as the source owner discovers them
     /// and the run continues until stopped, settling from final results supplied after close.
     discovering: bool,
+    /// When the current source state and evaluator started, in virtual ms.
+    epoch_ms: u64,
 }
 impl Owner {
     pub(crate) fn new() -> Self {
@@ -608,24 +612,7 @@ impl Owner {
             let (summary, context) = match job {
                 Job::Start(start, live) => {
                     let mut recorder = lock(store)?;
-                    let version = match recorder
-                        .strategy_detail(start.strategy_version_id)
-                        .map_err(|_| Failure::new("storage"))?
-                    {
-                        crate::StrategyResponse::Detail { version }
-                            if version.summary.status == crate::VersionStatus::Supported =>
-                        {
-                            version
-                        }
-                        _ => return Err(Failure::new("unsupported_input")),
-                    };
-                    let rules = crate::ValidatedStrategy::parse(
-                        version
-                            .json
-                            .as_deref()
-                            .ok_or_else(|| Failure::new("storage"))?,
-                    )
-                    .map_err(|_| Failure::new("unsupported_input"))?;
+                    let rules = saved_rules(&recorder, start.strategy_version_id)?;
                     for r in rules.source_requirements() {
                         if start.scenario_revision != OBSERVED_REVISION
                             && (r.source != strategy::Source::Kalshi
@@ -923,6 +910,7 @@ impl Run {
             last_value_transaction: 0,
             minimum_book_ms: 0,
             discovering,
+            epoch_ms: 0,
         })
     }
     fn context(&self) -> InputContext {
@@ -932,6 +920,15 @@ impl Run {
             last_value_transaction: self.last_value_transaction,
             book_token: self.sources.token(sources::Stream::Book),
             metadata_token: self.sources.token(sources::Stream::Metadata),
+            tokens: [
+                sources::Stream::Book,
+                sources::Stream::Trades,
+                sources::Stream::Brti,
+                sources::Stream::Metadata,
+                sources::Stream::Coinbase,
+                sources::Stream::Kraken,
+            ]
+            .map(|stream| self.sources.token(stream)),
         }
     }
     /// Scheduled markets no longer retained by source state (all are registered at start).
@@ -1054,7 +1051,45 @@ impl Run {
                     self.books.push(book.clone());
                 }
             }
+            let rotate = self.discovering
+                && input.virtual_ms >= self.epoch_ms.saturating_add(ROTATION_MS)
+                && matches!(&input.payload, Payload::Source(e)
+                    if matches!(e.event, sources::SourceEvent::Boundary { .. }));
+            if rotate {
+                let mut start = self.start.clone();
+                start.markets.clear();
+                let fresh = Run::new(
+                    self.id,
+                    start,
+                    saved_rules(&recorder, self.start.strategy_version_id)?,
+                    self.live,
+                )?;
+                self.sources = fresh.sources;
+                self.evaluator = fresh.evaluator;
+                self.evaluator
+                    .start_at(input.virtual_ms)
+                    .map_err(|_| Failure::new("unavailable_evidence"))?;
+                self.bindings = fresh.bindings;
+                self.start.markets.clear();
+                self.books.clear();
+                self.generation = self
+                    .generation
+                    .checked_add(1)
+                    .ok_or_else(|| Failure::new("resource_limit"))?;
+                self.epoch_ms = input.virtual_ms;
+            }
             let mut envelope = match &input.payload {
+                Payload::Source(_) if rotate => sources::Envelope {
+                    clock: sources::Clock {
+                        at_ms: input.virtual_ms,
+                        receipt_ms: input.virtual_ms,
+                        received_through_ms: input.virtual_ms,
+                        completed_frontier_ms: 0,
+                    },
+                    provider_identity: None,
+                    provider_time_utc: None,
+                    event: sources::SourceEvent::Advance,
+                },
                 Payload::Source(envelope) => envelope.clone(),
                 _ => sources::Envelope {
                     clock: sources::Clock {
@@ -1449,6 +1484,30 @@ impl Run {
         Ok(())
     }
 }
+
+fn saved_rules(recorder: &Recorder, version: i64) -> Result<crate::ValidatedStrategy, Failure> {
+    match recorder
+        .strategy_detail(version)
+        .map_err(|_| Failure::new("storage"))?
+    {
+        crate::StrategyResponse::Detail { version }
+            if version.summary.status == crate::VersionStatus::Supported =>
+        {
+            crate::ValidatedStrategy::parse(
+                version
+                    .json
+                    .as_deref()
+                    .ok_or_else(|| Failure::new("storage"))?,
+            )
+            .map_err(|_| Failure::new("unsupported_input"))
+        }
+        _ => Err(Failure::new("unsupported_input")),
+    }
+}
+/// Decision 10: about every 12 hours a continuous observed run restarts its source state and
+/// evaluator at a market boundary, keeping the evaluator's catalog within its 128 markets and
+/// bindings. Warm-up restarts there; recorded history, daily results and provenance continue.
+const ROTATION_MS: u64 = 12 * 60 * 60 * 1000;
 
 /// The run's bindings for one market's contract and market inputs, or (None) its underlying
 /// inputs, numbered from `next`. Scope follows the validated instrument, never a strategy name.

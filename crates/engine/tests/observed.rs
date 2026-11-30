@@ -291,3 +291,352 @@ fn synthetic_runs_accept_no_supplied_results() {
         "invalid_request"
     );
 }
+
+fn save(engine: &Engine, text: &str) -> i64 {
+    match engine
+        .strategies(StrategyRequest::Save {
+            json: text.into(),
+            reviewed_json: text.into(),
+        })
+        .unwrap()
+    {
+        StrategyResponse::Saved { version } => version.id.parse().unwrap(),
+        other => panic!("save failed: {other:?}"),
+    }
+}
+/// Buys YES once Coinbase trades at or above both the market's opening reference and its own
+/// one-minute average. `extra` adds one more input.
+fn underlying_strategy(extra: &str) -> String {
+    format!(
+        r#"{{"format":2,"name":"Underlying above open","inputs":[
+{{"id":"opening","source":"kalshi","instrument":"current_market","field":"opening_reference","unit":"usd_per_btc"}},
+{{"id":"coinbase","source":"coinbase","instrument":"btc_usd","field":"last_trade","unit":"usd_per_btc"}}{extra}],
+"measurements":[{{"id":"average","operation":"rolling_average","of":{{"reference":"coinbase"}},"lookback_seconds":60}}],
+"purchase_options":[{{"id":"yes_above_open","side":{{"type":"fixed","side":"yes"}},"when":{{"type":"all","conditions":[
+{{"type":"compare","left":{{"reference":"coinbase"}},"comparison":"at_least","right":{{"reference":"opening"}}}},
+{{"type":"compare","left":{{"reference":"coinbase"}},"comparison":"at_least","right":{{"reference":"average"}}}}]}}}}]}}"#
+    )
+}
+fn go_refusal(extra: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+    let mut start = observed(&engine);
+    start.strategy_version_id = save(&engine, &underlying_strategy(extra));
+    engine.paper_start(start).unwrap_err().code.to_string()
+}
+
+#[test]
+fn go_names_the_input_observed_paper_cannot_supply() {
+    assert_eq!(
+        go_refusal(
+            r#",{"id":"settle","source":"kalshi","instrument":"current_market","field":"settlement_reference","unit":"usd_per_btc"}"#
+        ),
+        "settlement_reference_unavailable"
+    );
+    let kraken = underlying_strategy(r#",{"id":"kraken","source":"kraken","instrument":"btc_usd","field":"last_trade","unit":"usd_per_btc"}"#)
+        .replace(r#""of":{"reference":"coinbase"}"#, r#""of":{"reference":"kraken"}"#);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+    let mut start = observed(&engine);
+    start.strategy_version_id = save(&engine, &kraken);
+    assert_eq!(
+        engine.paper_start(start).unwrap_err().code,
+        "kraken_history_unavailable"
+    );
+    // Kraken's latest price alone is supplied; the synthetic example still refuses both.
+    let latest = underlying_strategy(
+        r#",{"id":"kraken","source":"kraken","instrument":"btc_usd","field":"last_trade","unit":"usd_per_btc"}"#,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+    let version = save(&engine, &latest);
+    let mut start = observed(&engine);
+    start.strategy_version_id = version;
+    assert!(engine.paper_start(start).is_ok());
+    let mut synthetic = scenario(version);
+    synthetic.start_uuid = "00000000-0000-4000-8000-000000000002".into();
+    assert_eq!(
+        engine.paper_start(synthetic).unwrap_err().code,
+        "unsupported_input"
+    );
+}
+
+fn find(
+    catalog: &[rules::BindingDescriptor],
+    input: &str,
+    market_id: Option<&str>,
+) -> rules::BindingDescriptor {
+    catalog
+        .iter()
+        .find(|b| {
+            b.input_id == input
+                && match &b.scope {
+                    rules::BindingScope::Underlying => market_id.is_none(),
+                    rules::BindingScope::Market { market_id: m }
+                    | rules::BindingScope::Contract { market_id: m, .. } => {
+                        Some(m.as_str()) == market_id
+                    }
+                }
+        })
+        .unwrap()
+        .clone()
+}
+fn value(
+    binding: rules::BindingDescriptor,
+    unit: rules::RuleUnit,
+    v: &str,
+    number: Option<u64>,
+    valid_until: u64,
+) -> src::BindingUpdate {
+    src::BindingUpdate {
+        binding,
+        unit,
+        value: Some(match number {
+            Some(number) => src::ValueUpdate::Observation {
+                number,
+                value: price(v),
+            },
+            None => src::ValueUpdate::Initialize(price(v)),
+        }),
+        valid_until_ms: Some(valid_until),
+    }
+}
+
+/// Opening reference and Coinbase rolling history reach the evaluator; a market opening during
+/// the one-minute warm-up is not entered, and the next prepared one is.
+#[test]
+fn observed_inputs_warm_up_before_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+    let mut start = observed(&engine);
+    start.strategy_version_id = save(&engine, &underlying_strategy(""));
+    let mut driver = Driver::from_start(&engine, start);
+    for provider in [src::Provider::Kalshi, src::Provider::Coinbase] {
+        let token = if provider == src::Provider::Kalshi {
+            driver.context.book_token
+        } else {
+            driver.context.tokens[src::Stream::Coinbase as usize]
+        };
+        driver.source(
+            0,
+            src::SourceEvent::Connection {
+                provider,
+                token,
+                state: src::Connection::Open,
+            },
+        );
+    }
+    let coinbase_token = driver.context.tokens[src::Stream::Coinbase as usize];
+    let coinbase = |driver: &mut Driver, at: u64, number: Option<u64>, from: u64| {
+        let catalog = engine.paper_catalog(driver.context.run_id).unwrap();
+        driver.source(
+            at,
+            src::SourceEvent::Update {
+                stream: src::Stream::Coinbase,
+                token: coinbase_token,
+                updates: vec![value(
+                    find(&catalog, "coinbase", None),
+                    rules::RuleUnit::UsdPerBtc,
+                    "90000",
+                    number,
+                    at + 10_000,
+                )],
+                coverage: (at > from)
+                    .then(|| rules::CoverageFact {
+                        binding_id: find(&catalog, "coinbase", None).binding_id,
+                        start_ms: from,
+                        end_ms: at,
+                    })
+                    .into_iter()
+                    .collect(),
+            },
+        );
+    };
+    let prepare = |driver: &mut Driver, at: u64, n: u64| {
+        register(driver, at, n);
+        let catalog = engine.paper_catalog(driver.context.run_id).unwrap();
+        let m = market(n);
+        driver.source(
+            at,
+            src::SourceEvent::Update {
+                stream: src::Stream::Metadata,
+                token: driver.context.metadata_token,
+                updates: vec![value(
+                    find(&catalog, "opening", Some(&m)),
+                    rules::RuleUnit::UsdPerBtc,
+                    "89000",
+                    None,
+                    open(n) + WINDOW,
+                )],
+                coverage: vec![],
+            },
+        );
+        let asks = catalog
+            .iter()
+            .filter(|b| matches!(&b.scope, rules::BindingScope::Contract { market_id, .. } if *market_id == m))
+            .map(|b| value(b.clone(), rules::RuleUnit::ContractCents, "40", None, at + 10_000))
+            .collect();
+        driver.source(
+            at,
+            src::SourceEvent::Update {
+                stream: src::Stream::Book,
+                token: driver.context.book_token,
+                updates: asks,
+                coverage: vec![],
+            },
+        );
+    };
+    // Warm-up starts at 0; market 0 opens at 1000, before a minute of history exists.
+    coinbase(&mut driver, 0, None, 0);
+    prepare(&mut driver, 0, 0);
+    driver.source(
+        open(0),
+        src::SourceEvent::Boundary {
+            market_id: market(0),
+        },
+    );
+    coinbase(&mut driver, open(0) + 2 * MINUTE, Some(1), 0);
+    let history = engine
+        .paper_history(Some(driver.context.run_id), None)
+        .unwrap();
+    assert!(
+        history.markets.iter().all(|m| !m.participated),
+        "warm-up market entered"
+    );
+    // Market 1 is prepared after warm-up and entered at its exact opening.
+    let mut number = 2;
+    let mut at = open(0) + 3 * MINUTE;
+    while at < open(1) - 5000 {
+        coinbase(&mut driver, at, Some(number), 0);
+        number += 1;
+        at += 5000;
+    }
+    prepare(&mut driver, open(1) - 5000, 1);
+    // Readiness at the opening needs coverage through that instant (decision 7 extends it
+    // while the feed is heard within 10 s), proven strictly before it.
+    coinbase(&mut driver, open(1) - 1000, Some(number), 0);
+    // A quiet interval proof (no new trade) keeps readiness continuous through the opening.
+    let quiet = rules::CoverageFact {
+        binding_id: find(
+            &engine.paper_catalog(driver.context.run_id).unwrap(),
+            "coinbase",
+            None,
+        )
+        .binding_id,
+        start_ms: 0,
+        end_ms: open(1),
+    };
+    driver.source(
+        open(1),
+        src::SourceEvent::Update {
+            stream: src::Stream::Coinbase,
+            token: coinbase_token,
+            updates: vec![],
+            coverage: vec![quiet],
+        },
+    );
+    driver.source(
+        open(1),
+        src::SourceEvent::Boundary {
+            market_id: market(1),
+        },
+    );
+    let history = engine
+        .paper_history(Some(driver.context.run_id), None)
+        .unwrap();
+    let entered = history
+        .markets
+        .iter()
+        .find(|m| m.source_market_id == market(1))
+        .unwrap();
+    assert!(entered.participated);
+}
+
+fn prepared(driver: &mut Driver, n: u64) {
+    register(driver, open(n) - 3000, n);
+    asks(driver, open(n) - 2000, n, "50", "50", None);
+    driver.source(
+        open(n),
+        src::SourceEvent::Boundary {
+            market_id: market(n),
+        },
+    );
+}
+fn participated(engine: &Engine, run: i64, n: u64) -> bool {
+    engine
+        .paper_history(Some(run), None)
+        .unwrap()
+        .markets
+        .iter()
+        .any(|m| m.source_market_id == market(n) && m.participated)
+}
+
+/// One continuous run: a day-one profit target stops entry until UTC midnight, the next day enters
+/// again, and after 12 hours a fresh source state and evaluator start at a market boundary.
+/// The market at that boundary falls in the new warm-up and is not entered; history, daily
+/// results and provenance carry over.
+#[test]
+fn a_continuous_run_rolls_over_at_midnight_and_rotates_after_twelve_hours() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+    let mut start = observed(&engine);
+    start.go_utc_ms = 1_795_046_400_000 - 3_600_000; // one hour before a UTC midnight
+    start.settings.limits = Some(DailyLimits {
+        maximum_loss: 50 * DOLLAR,
+        profit_target: Some(5 * DOLLAR),
+        resume_next_day: true,
+    });
+    let mut driver = Driver::from_start(&engine, start);
+    let run = driver.context.run_id;
+    buy_in_market_one(&mut driver);
+    driver.input(
+        open(2) + 5000,
+        Payload::Settlement(result(1, rules::Side::No, open(2) + 5000)),
+    );
+    assert_eq!(
+        driver
+            .summary
+            .daily_risk
+            .as_ref()
+            .unwrap()
+            .stop_reason
+            .as_deref(),
+        Some("daily_profit")
+    );
+    prepared(&mut driver, 3);
+    assert!(
+        !participated(&engine, run, 3),
+        "entered after the daily stop"
+    );
+    // Market 5 opens after midnight: the new UTC day enters again.
+    driver.input(open(5) - 10_000, Payload::Advance);
+    prepared(&mut driver, 5);
+    assert!(participated(&engine, run, 5));
+    // Twelve hours after Go the boundary rotates: new tokens and generation, no entry there.
+    driver.input(open(48) - 10_000, Payload::Advance);
+    let before = driver.context;
+    prepared(&mut driver, 48);
+    assert_ne!(driver.context.book_token, before.book_token);
+    assert!(driver.context.generation > before.generation);
+    assert!(!participated(&engine, run, 48));
+    // The fresh state connects and prepares again; the next full market is entered.
+    driver.source(
+        open(48) + 1000,
+        src::SourceEvent::Connection {
+            provider: src::Provider::Kalshi,
+            token: driver.context.book_token,
+            state: src::Connection::Open,
+        },
+    );
+    prepared(&mut driver, 49);
+    assert!(participated(&engine, run, 49));
+    assert_eq!(driver.summary.scenario_revision, OBSERVED_REVISION);
+    assert_eq!(driver.context.run_id, run);
+    let history = engine.paper_history(Some(run), None).unwrap();
+    let first = history
+        .markets
+        .iter()
+        .find(|m| m.source_market_id == market(1))
+        .unwrap();
+    assert_eq!(first.winning_side.as_deref(), Some("no"));
+}

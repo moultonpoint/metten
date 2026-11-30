@@ -2915,6 +2915,19 @@ impl Evaluator {
     pub fn snapshot(&self) -> &Decision {
         &self.published
     }
+    /// A replacement evaluator (observed-run rotation) starts its clock at `frontier_ms` instead
+    /// of stepping empty cells from zero. Nothing before it is known, so history warms up again.
+    pub fn start_at(&mut self, frontier_ms: u64) -> Result<(), EvidenceError> {
+        if self.frontier != 0 || self.last_transaction != 0 || self.pending.is_some() {
+            return Err(evidence("invalid_transaction"));
+        }
+        self.frontier = frontier_ms;
+        self.published.evaluated_through_ms = frontier_ms;
+        if self.ready_at.is_some() {
+            self.ready_at = Some(frontier_ms);
+        }
+        Ok(())
+    }
     pub fn begin(&mut self, batch: AdvanceBatch) -> Result<(), EvidenceError> {
         if self.failed {
             return Err(evidence("internal_evaluation_failure"));

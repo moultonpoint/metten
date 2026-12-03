@@ -397,6 +397,50 @@ fn a_result_contradicting_a_deferred_one_pays_nothing() {
 }
 
 #[test]
+fn a_wrong_contract_or_close_cannot_replace_a_valid_deferred_result() {
+    for wrong_close in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paper.sqlite");
+        let probe = Probe::default();
+        let engine = probe.open(&path);
+        let mut start = scenario(saved(&engine));
+        start.scenario_revision = OBSERVED_REVISION.into();
+        let mut driver = Driver::from_start(&engine, start);
+        let run = driver.context.run_id;
+        partial_then_uncertain_retry(&mut driver, &probe);
+        let deferred = scenario(1).settlement_manifest.remove(0);
+        driver.input(901000, Payload::Settlement(deferred.clone()));
+        let db = Connection::open(&path).unwrap();
+        let saved = || -> String {
+            db.query_row(
+                "SELECT json_extract(summary,'$.deferred_entry') FROM paper_markets WHERE run_id=?1 AND source_market_id=?2",
+                rusqlite::params![run, deferred.source_market_id], |row| row.get(0),
+            ).unwrap()
+        };
+        let before = saved();
+        let mut malformed = SettlementManifestEntry {
+            available_ms: 902000,
+            ..deferred.clone()
+        };
+        if wrong_close {
+            malformed.close_ms += 1;
+        } else {
+            malformed.source_contract_id = "other".into();
+        }
+        driver.input(902000, Payload::Settlement(malformed));
+        assert_eq!(saved(), before, "wrong close {wrong_close}");
+        engine.paper_control(run, Control::StopAfterMarket).unwrap();
+        driver.input(902000, Payload::Advance);
+        probe.plan(|p| p.hide_records = false);
+        let settled = engine.paper_check_settlement(run).unwrap().summary;
+        assert_eq!(settled.cash, "10515810000");
+        assert_eq!(count(&path, "SELECT count(*) FROM paper_settlements"), 1);
+        assert_eq!(engine.paper_check_settlement(run).unwrap().summary, settled);
+        assert_eq!(probe.sends(), 2);
+    }
+}
+
+#[test]
 fn recovery_keeps_newer_pause_and_stop_and_resume_waits_for_the_check() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("paper.sqlite");

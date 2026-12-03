@@ -490,6 +490,12 @@ pub struct InputContext {
 #[derive(Clone, Debug)]
 pub enum Payload {
     Source(sources::Envelope),
+    /// A genuine book update and its finite depth are evaluated as one event. The engine fills
+    /// the books' zero generation/transaction placeholders from the accepted source update.
+    SourceBook {
+        envelope: sources::Envelope,
+        books: Vec<Book>,
+    },
     Book(Book),
     Advance,
     Settlement(SettlementManifestEntry),
@@ -634,12 +640,11 @@ impl Owner {
                             return Err(Failure::new("kraken_history_unavailable"));
                         }
                     }
-                    // Decision 10 rotates earlier when markets outgrow the catalog; too few
-                    // markets per rotation would leave little time entered.
+                    // Discovery prepares the current/next pair in one evaluator before rotating.
                     let requirements = rules.source_requirements();
                     if start.scenario_revision == OBSERVED_REVISION
                         && scoped_bindings(&requirements, None, 1).len()
-                            + 4 * market_bindings(&requirements)
+                            + 2 * market_bindings(&requirements)
                             > strategy::BINDINGS
                     {
                         return Err(Failure::new("market_capacity"));
@@ -895,10 +900,10 @@ impl Run {
             let next = bindings.len() as u32 + 1;
             bindings.extend(scoped_bindings(&requirements, Some(market), next));
         }
-        let sources =
+        let mut sources =
             sources::SourceState::new(&rules, &start.markets, &bindings, &granted(&bindings))
                 .map_err(|_| Failure::new("unsupported_input"))?;
-        let evaluator = strategy::Evaluator::new(
+        let mut evaluator = strategy::Evaluator::new(
             rules,
             strategy::RunContext {
                 strategy_version: start.strategy_version_id.to_string(),
@@ -910,6 +915,10 @@ impl Run {
             },
         )
         .map_err(|_| Failure::new("resource_limit"))?;
+        if !live && start.scenario_revision == OBSERVED_REVISION {
+            sources.wait_for_data_at_open();
+            evaluator.wait_for_data_at_open();
+        }
         Ok(Self {
             id,
             generation: 1,
@@ -973,7 +982,7 @@ impl Run {
         if stopped {
             return Err(Failure::new("stopped_context"));
         }
-        if let Payload::Source(envelope) = &input.payload {
+        if let Payload::Source(envelope) | Payload::SourceBook { envelope, .. } = &input.payload {
             let supplied = match &envelope.event {
                 sources::SourceEvent::Connection {
                     provider, token, ..
@@ -1031,6 +1040,59 @@ impl Run {
                 return Err(Failure::new("stale_result"));
             }
         }
+        if let Payload::SourceBook { envelope, books } = &input.payload
+            && let sources::SourceEvent::Update { updates, .. } = &envelope.event
+        {
+            if books.len() > 128 || updates.len() > 128 {
+                return Err(Failure::new("resource_limit"));
+            }
+            for book in books {
+                if updates.iter().any(|update| {
+                    update.binding.binding_id == book.binding_id && update.value.is_none()
+                }) && !self.books.iter().any(|previous| {
+                    previous.binding_id == book.binding_id
+                        && previous.source_market_id == book.source_market_id
+                        && previous.source_contract_id == book.source_contract_id
+                        && previous.side == book.side
+                        && previous.source_generation == book.source_generation
+                        && previous.value_transaction == book.value_transaction
+                        && previous.observation_number == book.observation_number
+                        && previous.ask == book.ask
+                        && previous.available_millionths == book.available_millionths
+                        && previous.accepted_ms == book.accepted_ms
+                }) {
+                    return Err(Failure::new("unavailable_evidence"));
+                }
+            }
+        }
+        if self.discovering
+            && !self.live
+            && matches!(
+                &input.payload,
+                Payload::Source(sources::Envelope {
+                    event: sources::SourceEvent::RegisterMarket { .. },
+                    ..
+                })
+            )
+            && self.bindings.len() + market_bindings(self.sources.requirements())
+                > strategy::BINDINGS
+            && self.current_market.as_ref().is_some_and(|id| {
+                self.start.markets.iter().any(|m| {
+                    &m.market_id == id && i128::from(m.close_ms) > i128::from(input.virtual_ms)
+                })
+            })
+        {
+            let saved = lock(store)?.paper_summary(self.id)?;
+            let completed: i64 = saved
+                .completed_ordinal
+                .parse()
+                .map_err(|_| Failure::new("storage"))?;
+            if saved.pending_ordinal.is_none() && completed.checked_add(1) == Some(input.ordinal) {
+                // Keep replay/conflict handling below; a new refusal consumes no ordinal.
+                // Rotating during this window would erase its observed checkpoint latches.
+                return Err(Failure::new("market_capacity"));
+            }
+        }
         let canonical = input.canonical()?;
         let at = i64::try_from(input.virtual_ms).map_err(|_| Failure::new("range"))?;
         let replayed = lock(store)?.paper_begin_input(self.id, input.ordinal, &canonical, at)?;
@@ -1056,15 +1118,7 @@ impl Run {
                     || book.valid_until_ms <= book.accepted_ms
                     || !self.bindings.iter().any(|binding| binding.binding_id==book.binding_id && matches!(&binding.scope,strategy::BindingScope::Contract {market_id,contract_id,side} if market_id==&book.source_market_id && contract_id==&book.source_contract_id && side==&book.side))
                 { return Err(Failure::new("unavailable_evidence")); }
-                if let Some(previous) = self
-                    .books
-                    .iter_mut()
-                    .find(|b| b.binding_id == book.binding_id)
-                {
-                    *previous = book.clone();
-                } else {
-                    self.books.push(book.clone());
-                }
+                self.books.push(book.clone());
             }
             // Decision 10: rotate about every 12 hours, or earlier when the next market's
             // bindings would not fit the evaluator's catalog.
@@ -1075,8 +1129,12 @@ impl Run {
             let rotate = self.discovering
                 && match &input.payload {
                     Payload::Source(e) => match e.event {
-                        sources::SourceEvent::Boundary { .. } => {
-                            full || input.virtual_ms >= self.epoch_ms.saturating_add(ROTATION_MS)
+                        sources::SourceEvent::Boundary { ref market_id } => {
+                            self.sources.verified_opening(market_id, input.virtual_ms)
+                                && input.virtual_ms > self.epoch_ms
+                                && (full
+                                    || input.virtual_ms
+                                        >= self.epoch_ms.saturating_add(ROTATION_MS))
                         }
                         sources::SourceEvent::RegisterMarket { .. } => full,
                         _ => false,
@@ -1085,17 +1143,50 @@ impl Run {
                 };
             if rotate {
                 let rules = saved_rules(&recorder, self.start.strategy_version_id)?;
+                // Retain known schedules and verification; values/history warm again.
+                let retained = self
+                    .sources
+                    .snapshot(input.virtual_ms)
+                    .map_err(|_| Failure::new("unavailable_evidence"))?
+                    .markets
+                    .into_iter()
+                    .filter(|m| i128::from(m.descriptor.close_ms) > i128::from(input.virtual_ms))
+                    .collect::<Vec<_>>();
+                let mut fresh_start = self.start.clone();
+                fresh_start.markets = retained.iter().map(|m| m.descriptor.clone()).collect();
                 // Release the old evaluator before allocating its replacement.
                 self.evaluator = None;
-                self.start.markets.clear();
-                let fresh = Run::new(self.id, self.start.clone(), rules, self.live)?;
-                self.sources = fresh.sources;
-                self.evaluator = fresh.evaluator;
-                self.evaluator()?
+                let mut fresh = Run::new(self.id, fresh_start, rules, self.live)?;
+                fresh
+                    .evaluator()?
                     .start_at(input.virtual_ms)
                     .map_err(|_| Failure::new("unavailable_evidence"))?;
+                for market in retained.iter().filter(|m| m.verified) {
+                    fresh
+                        .sources
+                        .apply(sources::Envelope {
+                            clock: sources::Clock {
+                                at_ms: input.virtual_ms,
+                                receipt_ms: input.virtual_ms,
+                                received_through_ms: input.virtual_ms,
+                                completed_frontier_ms: input.virtual_ms,
+                            },
+                            provider_identity: None,
+                            provider_time_utc: None,
+                            event: sources::SourceEvent::Metadata {
+                                token: fresh.sources.token(sources::Stream::Metadata),
+                                market_id: market.descriptor.market_id.clone(),
+                                verified: true,
+                            },
+                        })
+                        .map_err(|_| Failure::new("unavailable_evidence"))?;
+                }
+                self.sources = fresh.sources;
+                self.evaluator = fresh.evaluator;
+                self.start.markets = fresh.start.markets;
                 self.bindings = fresh.bindings;
                 self.books.clear();
+                self.last_value_transaction = 0;
                 self.generation = self
                     .generation
                     .checked_add(1)
@@ -1103,18 +1194,9 @@ impl Run {
                 self.epoch_ms = input.virtual_ms;
             }
             let mut envelope = match &input.payload {
-                Payload::Source(_) if rotate => sources::Envelope {
-                    clock: sources::Clock {
-                        at_ms: input.virtual_ms,
-                        receipt_ms: input.virtual_ms,
-                        received_through_ms: input.virtual_ms,
-                        completed_frontier_ms: 0,
-                    },
-                    provider_identity: None,
-                    provider_time_utc: None,
-                    event: sources::SourceEvent::Advance,
-                },
-                Payload::Source(envelope) => envelope.clone(),
+                Payload::Source(envelope) | Payload::SourceBook { envelope, .. } => {
+                    envelope.clone()
+                }
                 _ => sources::Envelope {
                     clock: sources::Clock {
                         at_ms: input.virtual_ms,
@@ -1130,12 +1212,15 @@ impl Run {
             // The engine numbers a discovered market's bindings from the strategy's requirements.
             let mut registered = None;
             if let sources::SourceEvent::RegisterMarket {
+                token,
                 descriptor,
                 bindings,
                 capabilities,
-                ..
             } = &mut envelope.event
             {
+                if rotate {
+                    *token = self.sources.token(sources::Stream::Metadata);
+                }
                 let next = self
                     .bindings
                     .iter()
@@ -1147,7 +1232,18 @@ impl Run {
                 *capabilities = granted(bindings);
                 registered = Some((descriptor.clone(), bindings.clone()));
             }
+            let frontier = self
+                .evaluator
+                .as_ref()
+                .unwrap()
+                .snapshot()
+                .evaluated_through_ms;
+            let initial_admission = self.sources.admission(frontier);
             let previous = self.sources.token(sources::Stream::Book);
+            // A control-clock jump cannot replay missed opportunities. Only explicit received
+            // coverage authorizes purchases at intermediate instants.
+            let covered_clock = matches!(&envelope.event, sources::SourceEvent::Update { coverage, .. }
+                if coverage.iter().any(|fact| fact.start_ms <= frontier && fact.end_ms == input.virtual_ms));
             let effect = self
                 .sources
                 .apply(envelope)
@@ -1175,6 +1271,21 @@ impl Run {
             }) {
                 self.last_value_transaction = transaction.number;
             }
+            if let Payload::SourceBook { envelope, books } = &input.payload {
+                let sources::SourceEvent::Update { updates, .. } = &envelope.event else {
+                    unreachable!()
+                };
+                for book in books {
+                    let mut book = book.clone();
+                    book.source_generation = self.generation;
+                    if updates.iter().any(|update| {
+                        update.binding.binding_id == book.binding_id && update.value.is_some()
+                    }) {
+                        book.value_transaction = self.last_value_transaction;
+                    }
+                    self.books.push(book);
+                }
+            }
             // Only an exact-opening boundary enters a market; a late promotion is display-only.
             let entered = effect.batch.transactions.iter().find_map(|t| {
                 t.changes.iter().find_map(|c| match c {
@@ -1185,267 +1296,322 @@ impl Run {
                 })
             });
             self.evaluator()?
-                .begin(effect.batch)
+                .begin_actionable(effect.batch, initial_admission)
                 .map_err(|_| Failure::new("unavailable_evidence"))?;
             let source_view = self
                 .sources
                 .snapshot(input.virtual_ms)
                 .map_err(|_| Failure::new("unavailable_evidence"))?;
-            let market = source_view.current_market.clone();
-            if market != self.current_market {
-                if self.current_market.is_some() && fence.lock().unwrap().stop_after_market {
-                    self.open = false;
-                }
-                self.current_market = market;
-                self.participating = false;
-            }
-            // The durable record owns confirmed fills; the evaluator sees only this projection.
-            let objective = match &self.current_market {
-                None => None,
-                Some(market) => {
-                    let (confirmed, locked_side, attempted, unresolved) =
-                        recorder.paper_objective(self.id, market)?;
-                    Some(strategy::ObjectiveView {
-                        market_id: market.clone(),
-                        requested_quantity: self.start.settings.quantity,
-                        confirmed_quantity: confirmed,
-                        locked_side,
-                        attempt_state: if unresolved {
-                            strategy::AttemptState::Unknown
-                        } else if attempted {
-                            strategy::AttemptState::Finished
-                        } else {
-                            strategy::AttemptState::None
-                        },
-                        safeguards: strategy::Safeguards {
-                            allowed: !unresolved && confirmed < self.start.settings.quantity,
-                            yes: strategy::PriceRange {
-                                minimum: self.start.settings.minimum_price,
-                                maximum: self.start.settings.maximum_price,
-                            },
-                            no: strategy::PriceRange {
-                                minimum: self.start.settings.minimum_price,
-                                maximum: self.start.settings.maximum_price,
-                            },
-                        },
-                    })
-                }
-            };
-            let purchasable = objective.as_ref().is_some_and(|o| o.safeguards.allowed);
-            let decision = loop {
-                match self
-                    .evaluator()?
-                    .process_slice(strategy::SliceControl::Continue, objective.clone())
-                {
-                    strategy::SliceResult::Pending { .. } => {
-                        if fence.lock().unwrap().quit {
+            loop {
+                let mut objective = None;
+                let mut objective_ready = false;
+                let (decision, complete, purchasable) = loop {
+                    let market_changed = self.evaluator.as_ref().unwrap().current_market()
+                        != self.current_market.as_deref();
+                    if market_changed {
+                        let market = self.evaluator()?.current_market().map(str::to_owned);
+                        if self.current_market.is_some() && fence.lock().unwrap().stop_after_market
+                        {
                             self.open = false;
-                            return Err(Failure::new("stopped_context"));
                         }
-                        continue;
+                        self.current_market = market;
+                        self.participating = false;
                     }
-                    strategy::SliceResult::Complete(decision) => break decision,
-                    _ => return Err(Failure::new("unavailable_evidence")),
-                }
-            };
-            if !self.participating {
-                let fence = fence.lock().unwrap();
-                if fence.stop_after_market || fence.quit || fence.input_stopped {
-                    self.open = false;
-                }
-                if let Some(market) = self.current_market.as_ref()
-                    && self.open
-                    && entered.as_ref() == Some(market)
-                    && decision.phase == "Active"
-                {
-                    let safe_to_resume = !fence.purchases_blocked()
-                        && !recorder.paper_has_unconfirmed_purchase(self.id)?
-                        && (!self.live
-                            || self
-                                .live_funds
-                                .as_ref()
-                                .is_some_and(|funds| funds.contains(&at)));
-                    if recorder.paper_allow_entry(self.id, market, at, safe_to_resume)? {
-                        self.participating = true;
-                        if self.start.auto_transition && !self.live && safe_to_resume {
-                            transition_market = Some(market.as_str());
+                    // The durable record owns confirmed fills; the evaluator sees only this projection.
+                    if !objective_ready || market_changed {
+                        objective = match &self.current_market {
+                            None => None,
+                            Some(market) => {
+                                let (confirmed, locked_side, attempted, unresolved) =
+                                    recorder.paper_objective(self.id, market)?;
+                                Some(strategy::ObjectiveView {
+                                    market_id: market.clone(),
+                                    requested_quantity: self.start.settings.quantity,
+                                    confirmed_quantity: confirmed,
+                                    locked_side,
+                                    attempt_state: if unresolved {
+                                        strategy::AttemptState::Unknown
+                                    } else if attempted {
+                                        strategy::AttemptState::Finished
+                                    } else {
+                                        strategy::AttemptState::None
+                                    },
+                                    safeguards: strategy::Safeguards {
+                                        allowed: !unresolved
+                                            && confirmed < self.start.settings.quantity,
+                                        yes: strategy::PriceRange {
+                                            minimum: self.start.settings.minimum_price,
+                                            maximum: self.start.settings.maximum_price,
+                                        },
+                                        no: strategy::PriceRange {
+                                            minimum: self.start.settings.minimum_price,
+                                            maximum: self.start.settings.maximum_price,
+                                        },
+                                    },
+                                })
+                            }
+                        };
+
+                        objective_ready = true;
+                    }
+                    let purchasable = objective.as_ref().is_some_and(|o| o.safeguards.allowed);
+                    let progress = if covered_clock {
+                        self.evaluator()?.process_slice_until_actionable(
+                            strategy::SliceControl::Continue,
+                            objective.clone(),
+                        )
+                    } else {
+                        self.evaluator()?
+                            .process_slice(strategy::SliceControl::Continue, objective.clone())
+                    };
+                    match progress {
+                        strategy::SliceResult::Pending { .. } => {
+                            if fence.lock().unwrap().quit {
+                                self.open = false;
+                                return Err(Failure::new("stopped_context"));
+                            }
                         }
-                    } else if self
-                        .start
-                        .settings
-                        .limits
-                        .is_some_and(|limits| !limits.resume_next_day)
-                    {
+                        strategy::SliceResult::Actionable(decision) => {
+                            break (decision, false, purchasable);
+                        }
+                        strategy::SliceResult::Complete(decision) => {
+                            break (decision, true, purchasable);
+                        }
+                        _ => return Err(Failure::new("unavailable_evidence")),
+                    }
+                };
+                // Closing a quiet market can complete in the same slice that clears it.
+                let market = self.evaluator()?.current_market().map(str::to_owned);
+                if market != self.current_market {
+                    if self.current_market.is_some() && fence.lock().unwrap().stop_after_market {
                         self.open = false;
                     }
+                    self.current_market = market;
+                    self.participating = false;
                 }
-            }
-            if let Some(market) = self
-                .current_market
-                .as_ref()
-                .filter(|_| decision.phase == "Active" && self.open && self.participating)
-            {
-                recorder.paper_decision(self.id, market, &decision)?;
-                recorder.paper_market_progress(
-                    self.id,
-                    market,
-                    decision
+                let at = i64::try_from(decision.evaluated_through_ms)
+                    .map_err(|_| Failure::new("range"))?;
+                if !self.participating {
+                    let fence = fence.lock().unwrap();
+                    if fence.stop_after_market || fence.quit || fence.input_stopped {
+                        self.open = false;
+                    }
+                    if let Some(market) = self.current_market.as_ref()
+                        && self.open
+                        && entered.as_ref() == Some(market)
+                        && (decision.phase == "Active" || self.discovering && !self.live)
+                    {
+                        let safe_to_resume = !fence.purchases_blocked()
+                            && !recorder.paper_has_unconfirmed_purchase(self.id)?
+                            && (!self.live
+                                || self
+                                    .live_funds
+                                    .as_ref()
+                                    .is_some_and(|funds| funds.contains(&at)));
+                        if recorder.paper_allow_entry(self.id, market, at, safe_to_resume)? {
+                            self.participating = true;
+                            if self.discovering && !self.live && decision.phase != "Active" {
+                                recorder.paper_market_progress(
+                                    self.id,
+                                    market,
+                                    "unavailable_evidence",
+                                    false,
+                                )?;
+                            }
+                            if self.start.auto_transition
+                                && !self.live
+                                && safe_to_resume
+                                && decision.phase == "Active"
+                            {
+                                transition_market = Some(market.clone());
+                            }
+                        } else if self
+                            .start
+                            .settings
+                            .limits
+                            .is_some_and(|limits| !limits.resume_next_day)
+                        {
+                            self.open = false;
+                        }
+                    }
+                }
+                if let Some(market) = self
+                    .current_market
+                    .as_ref()
+                    .filter(|_| decision.phase == "Active" && self.open && self.participating)
+                {
+                    recorder.paper_decision(self.id, market, &decision)?;
+                    recorder.paper_market_progress(
+                        self.id,
+                        market,
+                        decision
+                            .leaves
+                            .iter()
+                            .find(|leaf| {
+                                decision
+                                    .witnesses
+                                    .first()
+                                    .and_then(|w| w.option_id.as_ref())
+                                    == Some(&leaf.option_id)
+                            })
+                            .map_or("unavailable_evidence", |leaf| {
+                                leaf.purchase_block.unwrap_or(leaf.reason)
+                            }),
+                        decision.leaves.iter().any(|l| l.qualified_side.is_some()),
+                    )?;
+                }
+                if self.open
+                    && self.participating
+                    && purchasable
+                    && fence.lock().unwrap().purchases_blocked()
+                    && decision
                         .leaves
                         .iter()
-                        .find(|leaf| {
-                            decision
-                                .witnesses
-                                .first()
-                                .and_then(|w| w.option_id.as_ref())
-                                == Some(&leaf.option_id)
-                        })
-                        .map_or("unavailable_evidence", |leaf| {
-                            leaf.purchase_block.unwrap_or(leaf.reason)
-                        }),
-                    decision.leaves.iter().any(|l| l.qualified_side.is_some()),
-                )?;
-            }
-            if self.open
-                && self.participating
-                && purchasable
-                && fence.lock().unwrap().purchases_blocked()
-                && decision
-                    .leaves
-                    .iter()
-                    .any(|leaf| leaf.qualified_side.is_some())
-                && let Some(market) = &self.current_market
-            {
-                recorder.paper_market_progress(self.id, market, "purchases_paused", true)?;
-            }
-            if self.open
-                && self.participating
-                && purchasable
-                && let Some(candidate) = decision.candidate
-            {
-                let descriptor = self
-                    .start
-                    .markets
-                    .iter()
-                    .find(|m| m.market_id == candidate.market_id)
-                    .ok_or_else(|| Failure::new("unavailable_evidence"))?;
-                let book = self.books.iter().find(|book| {
-                    book.accepted_ms >= self.minimum_book_ms
-                        && book.matches(
-                            &candidate.market_id,
-                            &descriptor.contract_id,
-                            candidate.side,
-                            self.generation,
-                            decision.evaluated_through_ms,
-                            &candidate.ask,
-                        )
-                });
-                if let Some(book) = book {
-                    let dependencies = source_view
-                        .bindings
+                        .any(|leaf| leaf.qualified_side.is_some())
+                    && let Some(market) = &self.current_market
+                {
+                    recorder.paper_market_progress(self.id, market, "purchases_paused", true)?;
+                }
+                if self.open
+                    && self.participating
+                    && purchasable
+                    && let Some(candidate) = decision.candidate
+                {
+                    let descriptor = self
+                        .start
+                        .markets
                         .iter()
-                        .map(|b| b.binding.binding_id)
-                        .collect::<Vec<_>>();
-                    let stamp = self
-                        .sources
-                        .stamp(&dependencies)
-                        .map_err(|_| Failure::new("unavailable_evidence"))?;
-                    if self.sources.is_current(&stamp) && !fence.lock().unwrap().purchases_blocked()
-                    {
-                        let have_funds = !self.live
-                            || self
-                                .live_funds
-                                .as_ref()
-                                .is_some_and(|funds| funds.contains(&at));
-                        let intent = if have_funds {
-                            recorder.paper_intent(self.id, &candidate, book, at)
-                        } else {
-                            Err(Failure::new("funds_unavailable"))
-                        };
-                        match intent {
-                            Err(error)
-                                if matches!(
-                                    error.code,
-                                    "insufficient_funds"
-                                        | "price"
-                                        | "daily_budget"
-                                        | "funds_unavailable"
-                                ) =>
-                            {
-                                if matches!(error.code, "daily_budget" | "funds_unavailable")
-                                    || error.code == "insufficient_funds"
-                                        && self.start.settings.limits.is_some()
+                        .find(|m| m.market_id == candidate.market_id)
+                        .ok_or_else(|| Failure::new("unavailable_evidence"))?;
+                    let book = self.books.iter().find(|book| {
+                        book.accepted_ms >= self.minimum_book_ms
+                            && book.matches(
+                                &candidate.market_id,
+                                &descriptor.contract_id,
+                                candidate.side,
+                                self.generation,
+                                decision.evaluated_through_ms,
+                                &candidate.ask,
+                            )
+                    });
+                    if let Some(book) = book {
+                        let dependencies = source_view
+                            .bindings
+                            .iter()
+                            .map(|b| b.binding.binding_id)
+                            .collect::<Vec<_>>();
+                        let stamp = self
+                            .sources
+                            .stamp(&dependencies)
+                            .map_err(|_| Failure::new("unavailable_evidence"))?;
+                        if self.sources.is_current(&stamp)
+                            && !fence.lock().unwrap().purchases_blocked()
+                        {
+                            let have_funds = !self.live
+                                || self
+                                    .live_funds
+                                    .as_ref()
+                                    .is_some_and(|funds| funds.contains(&at));
+                            let intent = if have_funds {
+                                recorder.paper_intent(self.id, &candidate, book, at)
+                            } else {
+                                Err(Failure::new("funds_unavailable"))
+                            };
+                            match intent {
+                                Err(error)
+                                    if matches!(
+                                        error.code,
+                                        "insufficient_funds"
+                                            | "price"
+                                            | "daily_budget"
+                                            | "funds_unavailable"
+                                    ) =>
                                 {
-                                    recorder.paper_risk_refusal(
+                                    if matches!(error.code, "daily_budget" | "funds_unavailable")
+                                        || error.code == "insufficient_funds"
+                                            && self.start.settings.limits.is_some()
+                                    {
+                                        recorder.paper_risk_refusal(
+                                            self.id,
+                                            &candidate.market_id,
+                                            error.code,
+                                        )?;
+                                    }
+                                    recorder.paper_market_progress(
                                         self.id,
                                         &candidate.market_id,
                                         error.code,
-                                    )?;
+                                        true,
+                                    )?
                                 }
-                                recorder.paper_market_progress(
-                                    self.id,
-                                    &candidate.market_id,
-                                    error.code,
-                                    true,
-                                )?
-                            }
-                            Err(error) => return Err(error),
-                            Ok(None) => {}
-                            Ok(Some(attempt)) => {
-                                #[cfg(test)]
-                                let barrier = fence.lock().unwrap().dispatch_barrier.take();
-                                #[cfg(test)]
-                                let stop = || {
-                                    if let Some((entered, proceed)) = &barrier {
-                                        let _ = entered.send(());
-                                        let _ =
-                                            proceed.recv_timeout(std::time::Duration::from_secs(5));
-                                    }
-                                };
-                                #[cfg(test)]
-                                stop();
-                                let f = fence.lock().unwrap();
-                                if !f.purchases_blocked() && !f.quit && self.open {
+                                Err(error) => return Err(error),
+                                Ok(None) => {}
+                                Ok(Some(attempt)) => {
+                                    #[cfg(test)]
+                                    let barrier = fence.lock().unwrap().dispatch_barrier.take();
+                                    #[cfg(test)]
+                                    let stop = || {
+                                        if let Some((entered, proceed)) = &barrier {
+                                            let _ = entered.send(());
+                                            let _ = proceed
+                                                .recv_timeout(std::time::Duration::from_secs(5));
+                                        }
+                                    };
                                     #[cfg(test)]
                                     stop();
-                                    // Pause and Quit wait for the marker: either they win, or the order is dispatched.
-                                    let order = recorder.paper_dispatch(self.id, attempt, at)?;
-                                    self.live_funds = None;
-                                    drop(f);
-                                    drop(recorder);
-                                    let reply = venue.submit(&order);
-                                    recorder = lock(store)?;
-                                    match reply {
-                                        Some(fill) => {
-                                            let result = recorder.paper_finish_attempt(
+                                    let f = fence.lock().unwrap();
+                                    if !f.purchases_blocked() && !f.quit && self.open {
+                                        #[cfg(test)]
+                                        stop();
+                                        // Pause and Quit wait for the marker: either they win, or the order is dispatched.
+                                        let order =
+                                            recorder.paper_dispatch(self.id, attempt, at)?;
+                                        self.live_funds = None;
+                                        drop(f);
+                                        drop(recorder);
+                                        let reply = venue.submit(&order);
+                                        recorder = lock(store)?;
+                                        match reply {
+                                            Some(fill) => {
+                                                let result = recorder.paper_finish_attempt(
+                                                    self.id,
+                                                    attempt,
+                                                    Some(fill),
+                                                );
+                                                conflict(&mut recorder, self.id, attempt, result)?
+                                            }
+                                            // Unknown, not zero: the reservation and block remain.
+                                            None => recorder.paper_interrupt(
                                                 self.id,
                                                 attempt,
-                                                Some(fill),
-                                            );
-                                            conflict(&mut recorder, self.id, attempt, result)?
+                                                "no_outcome",
+                                            )?,
                                         }
-                                        // Unknown, not zero: the reservation and block remain.
-                                        None => recorder.paper_interrupt(
-                                            self.id,
-                                            attempt,
-                                            "no_outcome",
-                                        )?,
+                                    } else {
+                                        drop(f);
+                                        recorder.paper_finish_attempt(self.id, attempt, None)?;
                                     }
-                                } else {
-                                    drop(f);
-                                    recorder.paper_finish_attempt(self.id, attempt, None)?;
                                 }
                             }
                         }
+                    } else {
+                        recorder.paper_market_progress(
+                            self.id,
+                            &candidate.market_id,
+                            "evidence_mismatch",
+                            true,
+                        )?;
                     }
-                } else {
-                    recorder.paper_market_progress(
-                        self.id,
-                        &candidate.market_id,
-                        "evidence_mismatch",
-                        true,
-                    )?;
+                }
+                if complete {
+                    break;
                 }
             }
+            // Older quotes remain only for the catch-up instants of this input.
+            let mut retained = std::collections::BTreeSet::new();
+            self.books.reverse();
+            self.books.retain(|book| retained.insert(book.binding_id));
+            self.books.reverse();
         }
         if !self.discovering
             && input.virtual_ms
@@ -1488,7 +1654,7 @@ impl Run {
             }
         }
         // A Stop, Pause, or source loss admitted before this commit wins the boundary.
-        let transition_fence = transition_market.map(|_| fence.lock().unwrap());
+        let transition_fence = transition_market.as_ref().map(|_| fence.lock().unwrap());
         let transition_market = transition_market.filter(|_| {
             transition_fence.as_ref().is_some_and(|fence| {
                 self.open
@@ -1507,7 +1673,7 @@ impl Run {
                 .snapshot()
                 .evaluated_through_ms as i64,
             state,
-            transition_market,
+            transition_market.as_deref(),
         )?;
         Ok(())
     }
@@ -1635,6 +1801,27 @@ impl Input {
     pub(crate) fn canonical(&self) -> Result<String, Failure> {
         use serde_json::json;
         let invalid = || Failure::new("range");
+        if self.ordinal <= 0 || self.virtual_ms > i64::MAX as u64 {
+            return Err(invalid());
+        }
+        let payload = self.canonical_payload(&self.payload)?;
+        let encoded = json!([
+            "paper_input_v1",
+            self.context.run_id.to_string(),
+            self.context.generation.to_string(),
+            self.ordinal.to_string(),
+            self.virtual_ms.to_string(),
+            payload
+        ])
+        .to_string();
+        if encoded.len() > 65536 {
+            return Err(Failure::new("resource_limit"));
+        }
+        Ok(encoded)
+    }
+    fn canonical_payload(&self, payload: &Payload) -> Result<serde_json::Value, Failure> {
+        use serde_json::json;
+        let invalid = || Failure::new("range");
         let text = |s: &String| {
             if s.len() <= 128 && s.capacity() <= 128 {
                 Ok(())
@@ -1642,10 +1829,46 @@ impl Input {
                 Err(invalid())
             }
         };
-        if self.ordinal <= 0 || self.virtual_ms > i64::MAX as u64 {
-            return Err(invalid());
-        }
-        let payload = match &self.payload {
+        Ok(match payload {
+            Payload::SourceBook { envelope, books } => {
+                let sources::SourceEvent::Update {
+                    stream: sources::Stream::Book,
+                    updates,
+                    ..
+                } = &envelope.event
+                else {
+                    return Err(invalid());
+                };
+                if books.is_empty() || books.len() > 128 || books.capacity() > 128 {
+                    return Err(Failure::new("resource_limit"));
+                }
+                let mut encoded = Vec::with_capacity(books.len());
+                for (i, book) in books.iter().enumerate() {
+                    if books[..i].iter().any(|previous| previous.binding_id == book.binding_id)
+                        || !updates.iter().any(|update| {
+                            update.binding.binding_id == book.binding_id
+                                && matches!(&update.binding.scope, strategy::BindingScope::Contract { market_id, contract_id, side }
+                                    if market_id == &book.source_market_id && contract_id == &book.source_contract_id && side == &book.side)
+                                && update.unit == strategy::RuleUnit::ContractCents
+                                && update.valid_until_ms == Some(book.valid_until_ms)
+                                && match update.value {
+                                    Some(sources::ValueUpdate::Initialize(value)) => book.source_generation == 0 && book.value_transaction == 0 && book.accepted_ms == self.virtual_ms && book.observation_number == 0 && book.ask == value,
+                                    Some(sources::ValueUpdate::Observation { number, value }) => book.source_generation == 0 && book.value_transaction == 0 && book.accepted_ms == self.virtual_ms && book.observation_number == number && book.ask == value,
+                                    None => book.source_generation == self.context.generation && book.accepted_ms <= self.virtual_ms,
+                                }
+                        }) {
+                        return Err(Failure::new("unavailable_evidence"));
+                    }
+                    let mut canonical_book = book.clone();
+                    canonical_book.source_generation = self.context.generation;
+                    encoded.push(self.canonical_payload(&Payload::Book(canonical_book))?);
+                }
+                json!([
+                    "source_book",
+                    self.canonical_payload(&Payload::Source(envelope.clone()))?,
+                    encoded
+                ])
+            }
             Payload::Advance => json!(["advance"]),
             Payload::Settlement(entry) => {
                 if entry.close_ms > entry.available_ms || entry.available_ms > self.virtual_ms {
@@ -1826,20 +2049,7 @@ impl Input {
                     event
                 ])
             }
-        };
-        let encoded = json!([
-            "paper_input_v1",
-            self.context.run_id.to_string(),
-            self.context.generation.to_string(),
-            self.ordinal.to_string(),
-            self.virtual_ms.to_string(),
-            payload
-        ])
-        .to_string();
-        if encoded.len() > 65536 {
-            return Err(Failure::new("resource_limit"));
-        }
-        Ok(encoded)
+        })
     }
 }
 

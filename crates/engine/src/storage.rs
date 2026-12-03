@@ -1518,6 +1518,25 @@ impl Recorder {
         if !supplied && !manifest.contains(entry) {
             return settlement_conflict(tx, run);
         }
+        if supplied {
+            let matches: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM paper_markets m JOIN paper_runs r USING(run_id)
+                 WHERE m.run_id=?1 AND m.source_market_id=?2 AND m.source_contract_id=?3
+                 AND m.close_utc_ms-r.go_utc_ms=?4)",
+                    params![
+                        run,
+                        entry.source_market_id,
+                        entry.source_contract_id,
+                        i64::try_from(entry.close_ms).map_err(|_| Failure::new("range"))?
+                    ],
+                    |row| row.get(0),
+                )
+                .map_err(paper_storage)?;
+            if !matches {
+                return Ok(());
+            }
+        }
         // A result conflicting with one already waiting for a purchase check is never chosen.
         let waiting: Option<String> = tx
             .query_row(

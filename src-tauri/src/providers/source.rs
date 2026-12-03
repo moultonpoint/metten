@@ -64,10 +64,19 @@ const PAPER_READER: Duration = Duration::from_secs(10);
 pub struct Paper {
     /// Markets whose final results the run wants, in a fair read order, and how many reads were
     /// tried since that list last changed.
-    wanted: Vec<String>,
-    tried: usize,
+    wanted: Vec<(String, i64)>,
+    tried: Vec<(String, i64)>,
     /// Final results read after close: (market, winner, provider close UTC ms).
-    found: Vec<(String, metten_engine::strategy::Side, i64)>,
+    found: Vec<(String, metten_engine::strategy::Side, i64, i64)>,
+    confirmations: Vec<(u64, usize)>,
+    metadata: Vec<(u64, crate::paper::FrameMarket)>,
+    markets: BTreeMap<String, (u64, crate::paper::FrameMarket)>,
+    values: Vec<(u64, usize, crate::paper::FrameValue)>,
+    pending: BTreeMap<u64, Instant>,
+    receipt_id: u64,
+    epoch_utc_ms: Option<i64>,
+    reader: std::sync::Weak<PaperReader>,
+    reader_id: u64,
     /// Per stream, the last frame proving it connected and in sequence (decision 7), in worker ms;
     /// for Coinbase only a heartbeat naming the last trade counts.
     heard: [Option<u64>; 6],
@@ -83,7 +92,93 @@ pub struct Paper {
     /// While an observed run reads changes: the buffer's reservation and the last read.
     listening: Option<(Arc<tokio::sync::OwnedSemaphorePermit>, Instant)>,
 }
+/// The playback owns its buffer subscription; final drop releases it even on a quiet feed.
+pub struct PaperReader {
+    paper: Arc<std::sync::Mutex<Paper>>,
+    id: u64,
+}
+impl Drop for PaperReader {
+    fn drop(&mut self) {
+        if let Ok(mut paper) = self.paper.lock()
+            && paper.reader_id == self.id
+        {
+            paper.listening = None;
+            paper.changes.clear();
+            paper.confirmations.clear();
+            paper.metadata.clear();
+            paper.counts = [0; 6];
+            paper.lost = [true; 6];
+        }
+    }
+}
+/// Holds back the published paper clock from receipt until decoding (or cancellation) completes.
+pub(super) struct PaperReceipt {
+    paper: Arc<std::sync::Mutex<Paper>>,
+    id: u64,
+}
+impl PaperReceipt {
+    pub(super) fn begin(paper: &Arc<std::sync::Mutex<Paper>>) -> Result<(Self, Instant), Failure> {
+        let mut state = paper.lock().map_err(|_| Failure::Stopped)?;
+        if state.pending.len() >= RAW_SLOTS + 4 {
+            return Err(Failure::Capacity);
+        }
+        let received = Instant::now();
+        state.receipt_id = state.receipt_id.checked_add(1).ok_or(Failure::Capacity)?;
+        let id = state.receipt_id;
+        state.pending.insert(id, received);
+        Ok((
+            Self {
+                paper: paper.clone(),
+                id,
+            },
+            received,
+        ))
+    }
+}
+impl Drop for PaperReceipt {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.paper.lock() {
+            state.pending.remove(&self.id);
+        }
+    }
+}
 impl Paper {
+    fn record_markets(
+        &mut self,
+        snapshot: &metten_engine::sources::SourceSnapshot,
+        at: u64,
+        epoch: i64,
+    ) {
+        use metten_engine::strategy::BindingScope;
+        self.markets.retain(|ticker, _| {
+            snapshot
+                .markets
+                .iter()
+                .any(|m| &m.descriptor.market_id == ticker)
+        });
+        for market in &snapshot.markets {
+            let descriptor = &market.descriptor;
+            let opening = snapshot.bindings.iter().find_map(|b| {
+                (b.requirement.field == "opening_reference"
+                    && matches!(&b.binding.scope,
+                    BindingScope::Market { market_id } if market_id == &descriptor.market_id))
+                .then_some(b.value)
+                .flatten()
+            });
+            let value = crate::paper::FrameMarket {
+                ticker: descriptor.market_id.clone(),
+                contract: descriptor.contract_id.clone(),
+                open_utc: epoch.saturating_add(descriptor.open_ms),
+                verified: market.verified,
+                opening,
+            };
+            self.markets
+                .insert(descriptor.market_id.clone(), (at, value.clone()));
+            if self.claim(metten_engine::sources::Stream::Metadata as usize) {
+                self.metadata.push((at, value));
+            }
+        }
+    }
     /// Claims a slot for one accepted change on `stream` while a run reads; overflow is a loss.
     fn claim(&mut self, stream: usize) -> bool {
         if self
@@ -93,6 +188,8 @@ impl Paper {
         {
             self.listening = None;
             self.changes.clear();
+            self.confirmations.clear();
+            self.metadata.clear();
             self.counts = [0; 6];
             self.lost = [true; 6];
         }
@@ -194,6 +291,11 @@ impl SourceWorker {
                 .snapshot(at)
                 .map_err(|_| Failure::InvalidRequest)?,
             fences: self.links.clone(),
+            paper_rolls: {
+                let mut paper = self.paper.lock().map_err(|_| Failure::Stopped)?;
+                paper.epoch_utc_ms = Some(self.epoch_utc_ms);
+                paper.rolled
+            },
             paper: self.paper.clone(),
             memory: self.memory.clone(),
             epoch: self.epoch,
@@ -229,6 +331,14 @@ impl SourceWorker {
                 self.sids[*stream as usize] = None;
             }
             revoke_gates(&self.gates, provider_streams(provider))?;
+            if let Ok(mut paper) = self.paper.lock() {
+                for stream in provider_streams(provider) {
+                    paper.heard[*stream as usize] = None;
+                }
+                paper.values.retain(|(_, stream, _)| {
+                    metten_engine::sources::STREAMS[*stream].provider() != engine_provider(provider)
+                });
+            }
             if let Some((fence, _)) = &self.links[provider.index()] {
                 fence.revoke();
             }
@@ -396,6 +506,7 @@ impl SourceWorker {
             received_through_ms: at,
             completed_frontier_ms,
         };
+        let self_epoch_utc = self.epoch_utc_ms;
         let state = &mut self.state;
         let number = &mut self.number;
         #[cfg(test)]
@@ -696,23 +807,52 @@ impl SourceWorker {
                 }
                 _ => None,
             };
-            // A change record is built only when an observed run is reading and has room.
-            let claimed = match &event {
-                wire::Event::Prices(p) => paper
-                    .lock()
-                    .is_ok_and(|mut paper| paper.claim(p.stream as usize)),
-                _ => false,
-            };
-            let change = if claimed { paper_change(&event) } else { None };
+            let change = paper_change(&event);
+            let metadata_changed = matches!(event, wire::Event::MetadataChanged);
             accepted =
                 apply_source_event(state, number, event, &tokens, clock, lease, &mut consume)?
                     .or(accepted);
             if let Ok(mut paper) = paper.lock() {
                 if let Some(stream) = heard {
                     paper.heard[stream] = Some(receipt);
+                    if paper.claim(stream) {
+                        paper.confirmations.push((receipt, stream));
+                    }
                 }
                 if let Some((stream, values)) = change {
-                    paper.changes.push((receipt, stream, values));
+                    for value in &values {
+                        paper.values.retain(|(_, s, old)| {
+                            !(*s == stream
+                                && old.field == value.field
+                                && old.side == value.side
+                                && old.market == value.market)
+                        });
+                        paper.values.push((receipt, stream, value.clone()));
+                    }
+                    if paper.claim(stream) {
+                        paper.changes.push((receipt, stream, values));
+                    }
+                } else if heard == Some(metten_engine::sources::Stream::Coinbase as usize) {
+                    // A confirming heartbeat also recovers the exact trade it names after an outage.
+                    let values = paper
+                        .values
+                        .iter()
+                        .filter(|(_, stream, _)| {
+                            *stream == metten_engine::sources::Stream::Coinbase as usize
+                        })
+                        .map(|(_, _, value)| value.clone())
+                        .collect();
+                    if paper.claim(metten_engine::sources::Stream::Coinbase as usize) {
+                        paper.changes.push((
+                            receipt,
+                            metten_engine::sources::Stream::Coinbase as usize,
+                            values,
+                        ));
+                    }
+                }
+                if metadata_changed {
+                    let snapshot = state.snapshot(at).map_err(|_| Failure::Protocol)?;
+                    paper.record_markets(&snapshot, at, self_epoch_utc);
                 }
             }
             if let Some(progress) = &item.progress {
@@ -861,6 +1001,7 @@ pub struct SourceView {
     epochs: [u64; 6],
     gates: [Arc<AtomicU64>; 6],
     paper: Arc<std::sync::Mutex<Paper>>,
+    paper_rolls: [u64; 6],
     memory: memory::Memory,
     #[cfg_attr(test, allow(dead_code))]
     epoch: Instant,
@@ -1397,29 +1538,57 @@ impl SourceView {
     /// final results after close (markets still wanted keep their place in the read rotation, new
     /// ones join at its end) and takes every accepted change since its last read. Without, a peek
     /// that changes nothing (Go's eligibility check).
-    pub fn paper_frame(&self, wanted: Option<&[String]>) -> Result<crate::paper::Frame, Failure> {
+    pub fn paper_frame(
+        &self,
+        wanted: Option<&[(String, i64)]>,
+    ) -> Result<crate::paper::Frame, Failure> {
         use metten_engine::sources::{Connection, STREAMS, Stream};
         use metten_engine::strategy::{BindingScope, Source};
         let mut paper = self.paper.lock().map_err(|_| Failure::Stopped)?;
-        // Checked under the lock: a revocation before any change read here is visible now.
         let snapshot = match self.snapshot() {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                // Changes past an unreadable view cannot be ordered against it: lost, never mixed.
-                paper.changes.clear();
-                paper.counts = [0; 6];
-                paper.lost = [true; 6];
+                // An old view during our own rollover is transient, not lost source evidence.
+                let rollover = self.schedule.borrow().is_none()
+                    && !self.worker_signal.as_ref().is_some_and(|s| *s.borrow())
+                    && self.fences.iter().flatten().all(|(f, g)| f.current(*g))
+                    && self.gates.iter().enumerate().all(|(i, gate)| {
+                        gate.load(Ordering::SeqCst).checked_sub(self.epochs[i])
+                            == paper.rolled[i].checked_sub(self.paper_rolls[i])
+                    });
+                if rollover {
+                    return Ok(crate::paper::Frame {
+                        deferred: true,
+                        ..Default::default()
+                    });
+                }
+                if !rollover {
+                    paper.changes.clear();
+                    paper.confirmations.clear();
+                    paper.metadata.clear();
+                    paper.counts = [0; 6];
+                    paper.lost = [true; 6];
+                }
                 return Err(error);
             }
         };
-        let utc = |ms: i64| self.epoch_utc_ms.saturating_add(ms);
-        #[cfg(not(test))]
-        let now =
-            i64::try_from(self.epoch.elapsed().as_millis()).map_err(|_| Failure::Unavailable)?;
-        // Tests read at the time the view was taken, on the same worker clock as their receipts.
-        #[cfg(test)]
-        let now = i64::try_from(snapshot.at_ms).map_err(|_| Failure::Unavailable)?;
-        // A named source is open on its own access: connected, enabled and its stream not blocked.
+        // Never pass a frame accepted by transport but still awaiting its decoding slot.
+        let mut now = snapshot.at_ms;
+        for pending in paper.pending.values() {
+            let receipt = u64::try_from(pending.saturating_duration_since(self.epoch).as_millis())
+                .map_err(|_| Failure::Unavailable)?;
+            let Some(through) = receipt.checked_sub(1) else {
+                return Ok(crate::paper::Frame {
+                    deferred: true,
+                    ..Default::default()
+                });
+            };
+            now = now.min(through);
+        }
+        let utc = |ms: u64| {
+            self.epoch_utc_ms
+                .saturating_add(i64::try_from(ms).unwrap_or(i64::MAX))
+        };
         let open = |source: Source, stream: Stream| {
             self.enabled[source as usize]
                 && !self.blocked[stream as usize]
@@ -1428,23 +1597,66 @@ impl SourceView {
                     .iter()
                     .any(|(s, c)| *s == source && *c == Connection::Open)
         };
-        let reference = |market: &str| {
-            snapshot.bindings.iter().find_map(|b| {
-                (b.requirement.field == "opening_reference"
-                    && matches!(&b.binding.scope, BindingScope::Market { market_id } if market_id == market))
-                .then_some(b.value)
-                .flatten()
+        let current = |value: &crate::paper::FrameValue| {
+            snapshot.bindings.iter().any(|b| {
+                b.initialized
+                    && b.value == Some(value.value)
+                    && b.requirement.source == value.source
+                    && b.requirement.field == value.field
+                    && match &b.binding.scope {
+                        BindingScope::Underlying => value.market.is_none(),
+                        BindingScope::Contract {
+                            market_id, side, ..
+                        } => value.market.as_ref() == Some(market_id) && value.side == Some(*side),
+                        BindingScope::Market { market_id } => {
+                            value.market.as_ref() == Some(market_id)
+                        }
+                    }
             })
         };
-        let mut accepted: Vec<(Source, String)> = Vec::new();
-        for b in snapshot
-            .bindings
+        let mut seeds: Vec<(i64, usize, Vec<crate::paper::FrameValue>)> = Vec::new();
+        for (_, stream, value) in paper
+            .values
             .iter()
-            .filter(|b| b.initialized && b.value.is_some())
+            .filter(|(receipt, _, value)| *receipt <= now && current(value))
         {
-            let data = (b.requirement.source, b.requirement.field.clone());
-            if !accepted.contains(&data) {
-                accepted.push(data);
+            if let Some((_, _, values)) = seeds.iter_mut().find(|(_, s, _)| s == stream) {
+                values.push(value.clone());
+            } else {
+                seeds.push((utc(now), *stream, vec![value.clone()]));
+            }
+        }
+        let markets: Vec<_> = paper
+            .markets
+            .values()
+            .filter(|(receipt, m)| {
+                *receipt <= now
+                    && snapshot
+                        .markets
+                        .iter()
+                        .any(|s| s.descriptor.market_id == m.ticker)
+            })
+            .map(|(_, m)| {
+                let mut value = m.clone();
+                value.verified &= snapshot
+                    .markets
+                    .iter()
+                    .any(|state| state.descriptor.market_id == value.ticker && state.verified);
+                value
+            })
+            .collect();
+        if let Some(tickers) = wanted {
+            let previous = paper.wanted.clone();
+            paper.wanted.retain(|t| tickers.contains(t));
+            for ticker in tickers.iter().take(64) {
+                if !paper.wanted.contains(ticker) {
+                    paper.wanted.push(ticker.clone());
+                }
+            }
+            if previous.len() != paper.wanted.len()
+                || previous.iter().any(|t| !paper.wanted.contains(t))
+            {
+                paper.tried.clear();
             }
         }
         let mut frame = crate::paper::Frame {
@@ -1455,45 +1667,32 @@ impl SourceView {
                 open(Source::Coinbase, Stream::Coinbase),
                 open(Source::Kraken, Stream::Kraken),
             ],
-            heard_utc: paper.heard.map(|h| h.map(|ms| utc(ms as i64))),
-            // Live counters, less the worker's own rollovers: any other change is a gap or loss.
+            heard_utc: paper.heard.map(|h| h.filter(|ms| *ms <= now).map(utc)),
             epochs: STREAMS.map(|s| {
                 self.gates[s as usize]
                     .load(Ordering::SeqCst)
                     .wrapping_sub(paper.rolled[s as usize])
             }),
-            accepted,
-            markets: snapshot
-                .markets
+            markets,
+            seeds,
+            results: paper
+                .found
                 .iter()
-                .map(|m| crate::paper::FrameMarket {
-                    ticker: m.descriptor.market_id.clone(),
-                    contract: m.descriptor.contract_id.clone(),
-                    open_utc: utc(m.descriptor.open_ms),
-                    verified: m.verified,
-                    opening: reference(&m.descriptor.market_id),
-                })
+                .filter(|(_, _, _, receipt)| *receipt <= utc(now))
+                .cloned()
                 .collect(),
-            results: paper.found.clone(),
-            rotated: paper.tried >= paper.wanted.len(),
+            rotated: !paper.wanted.is_empty()
+                && paper.wanted.iter().all(|request| {
+                    paper.tried.contains(request)
+                        || paper.found.iter().any(|(ticker, _, close, _)| {
+                            ticker == &request.0 && close == &request.1
+                        })
+                }),
             ..Default::default()
         };
-        let Some(tickers) = wanted else {
+        if wanted.is_none() {
             return Ok(frame);
-        };
-        let before = paper.wanted.len();
-        paper.wanted.retain(|t| tickers.contains(t));
-        let mut changed = paper.wanted.len() != before;
-        for ticker in tickers {
-            if !paper.wanted.contains(ticker) && paper.wanted.len() < 64 {
-                paper.wanted.push(ticker.clone());
-                changed = true;
-            }
         }
-        if changed {
-            paper.tried = 0;
-        }
-        // The next window's buffer is reserved before this one is handed off with its charge.
         let next = self
             .memory
             .reserve(6 * PAPER_CHANGES * PAPER_CHANGE_BYTES)
@@ -1502,14 +1701,61 @@ impl SourceView {
         frame.charge = std::mem::replace(&mut paper.listening, next).map(|(charge, _)| charge);
         frame.lost = std::mem::take(&mut paper.lost);
         if paper.listening.is_none() {
-            // No room to listen: the next read reports every change from now on as lost.
             paper.lost = [true; 6];
         }
-        paper.counts = [0; 6];
-        frame.changes = std::mem::take(&mut paper.changes)
-            .into_iter()
-            .map(|(receipt, stream, values)| (utc(receipt as i64), stream, values))
-            .collect();
+        let mut retained = Vec::new();
+        for (receipt, stream, values) in std::mem::take(&mut paper.changes) {
+            if receipt <= now {
+                frame.changes.push((utc(receipt), stream, values));
+            } else {
+                retained.push((receipt, stream, values));
+            }
+        }
+        paper.changes = retained;
+        for (receipt, stream) in std::mem::take(&mut paper.confirmations) {
+            if receipt <= now {
+                frame.confirmations.push((utc(receipt), stream));
+            } else {
+                paper.confirmations.push((receipt, stream));
+            }
+        }
+        for (receipt, market) in std::mem::take(&mut paper.metadata) {
+            if receipt <= now {
+                frame.metadata.push((utc(receipt), market));
+            } else {
+                paper.metadata.push((receipt, market));
+            }
+        }
+        // Initial/recovered epochs may use present evidence, without backdating any price history.
+        for (stream, heard) in paper.heard.iter().enumerate() {
+            if let Some(heard) = heard.filter(|ms| *ms <= now)
+                && !frame.confirmations.contains(&(utc(heard), stream))
+            {
+                frame.confirmations.push((utc(heard), stream));
+            }
+        }
+        let mut counts = [0; 6];
+        for (_, stream, _) in &paper.changes {
+            counts[*stream] += 1;
+        }
+        for (_, stream) in &paper.confirmations {
+            counts[*stream] += 1;
+        }
+        counts[Stream::Metadata as usize] += paper.metadata.len();
+        paper.counts = counts;
+        let reader = match paper.reader.upgrade() {
+            Some(reader) => reader,
+            None => {
+                paper.reader_id = paper.reader_id.checked_add(1).ok_or(Failure::Capacity)?;
+                let reader = Arc::new(PaperReader {
+                    paper: self.paper.clone(),
+                    id: paper.reader_id,
+                });
+                paper.reader = Arc::downgrade(&reader);
+                reader
+            }
+        };
+        frame.reader = Some(reader);
         Ok(frame)
     }
     pub fn snapshot(&self) -> Result<&metten_engine::sources::SourceSnapshot, Failure> {
@@ -1548,8 +1794,13 @@ impl SourceWorker {
             self.epoch_utc_ms = epoch;
             // Rebased receipt times prove nothing: paper freshness and coverage start again.
             if let Ok(mut paper) = self.paper.lock() {
+                paper.epoch_utc_ms = Some(epoch);
                 paper.heard = [None; 6];
                 paper.changes.clear();
+                paper.confirmations.clear();
+                paper.metadata.clear();
+                paper.markets.clear();
+                paper.values.clear();
                 paper.counts = [0; 6];
                 paper.lost = [true; 6];
             }
@@ -1833,6 +2084,7 @@ pub struct SourceHandle {
     outbound: [mpsc::Sender<Control>; 3],
     notices: [watch::Sender<Option<Notice>>; 3],
     pub intake: mpsc::Sender<Intake>,
+    paper: Arc<std::sync::Mutex<Paper>>,
     pub latest: watch::Receiver<Option<Arc<SourceView>>>,
     _base_charge: Arc<tokio::sync::OwnedSemaphorePermit>,
 }
@@ -1845,6 +2097,7 @@ impl Coordinator {
         let base_charge = source._base_charge.clone();
         let memory = source.memory.clone();
         let epoch = source.epoch;
+        let paper = source.paper.clone();
         #[cfg(test)]
         let schedule = source.schedule.clone();
         let channels: [_; 3] = std::array::from_fn(|_| mpsc::channel(7));
@@ -2045,6 +2298,7 @@ impl Coordinator {
             gates,
             fixtures,
             intake: tx,
+            paper,
             latest,
             memory,
             epoch,
@@ -2197,6 +2451,11 @@ impl SourceWorker {
                     .map_err(|_| Failure::Protocol)?,
             )?;
         }
+        let snapshot = self.state.snapshot(at).map_err(|_| Failure::Protocol)?;
+        self.paper
+            .lock()
+            .map_err(|_| Failure::Stopped)?
+            .record_markets(&snapshot, at, self.epoch_utc_ms);
         self.refresh_tickers()?;
         if let Some(progress) = &self.progress {
             progress.send_modify(|p| {
@@ -2279,8 +2538,15 @@ impl SourceWorker {
                     coverage: vec![],
                 },
             ))
-            .map(|_| ())
-            .map_err(|_| Failure::Protocol)
+            .map_err(|_| Failure::Protocol)?;
+        let snapshot = self.state.snapshot(at).map_err(|_| Failure::Protocol)?;
+        let mut paper = self.paper.lock().map_err(|_| Failure::Stopped)?;
+        paper.heard[Stream::Metadata as usize] = Some(at);
+        if paper.claim(Stream::Metadata as usize) {
+            paper.confirmations.push((at, Stream::Metadata as usize));
+        }
+        paper.record_markets(&snapshot, at, self.epoch_utc_ms);
+        Ok(())
     }
     fn refresh_tickers(&mut self) -> Result<(), Failure> {
         use metten_engine::{sources::Stream, strategy::Source};
@@ -2499,6 +2765,7 @@ impl Coordinator {
         };
         let outbound = handle.outbound[provider.index()].clone();
         let intake = handle.intake.clone();
+        let paper = handle.paper.clone();
         let mut latest = handle.latest.clone();
         let metadata_command = handle.command.clone();
         let epoch = handle.epoch;
@@ -2710,13 +2977,14 @@ impl Coordinator {
                         return;
                     }
                 }
-                let service = transport.serve(
+                let service = transport.serve_tracked(
                     connection,
                     controls.receiver.as_mut().unwrap(),
                     intake.clone(),
                     tokens,
                     stop.clone(),
                     Some(watch::channel(transport::Progress::new()).0),
+                    Some(paper.clone()),
                 );
                 let metadata = async {
                     if provider == Provider::Kalshi {
@@ -2942,7 +3210,8 @@ async fn run_metadata(
                     })
                     .map(|m| m.descriptor.clone())
                     .collect();
-                let reread = !lacking.is_empty() && reread_at.is_none_or(|t| instant >= t);
+                let reread =
+                    !missing && !lacking.is_empty() && reread_at.is_none_or(|t| instant >= t);
                 let needs_work = missing || !unverified.is_empty();
                 let retired = previous_count == 2 && snapshot.markets.len() < 2;
                 previous_count = snapshot.markets.len();
@@ -2966,7 +3235,7 @@ async fn run_metadata(
                         reread_at = Some(instant + Duration::from_secs(15));
                     }
                     let revalidated: Vec<_> = unverified.iter().chain(&lacking).cloned().collect();
-                    let result = if !startup && !revalidated.is_empty() {
+                    let result = if !startup && !missing && !revalidated.is_empty() {
                         discovery::revalidate(
                             transport,
                             &mut stop,
@@ -3076,44 +3345,58 @@ async fn read_one_result(
     fence: &Fence,
     view: &SourceView,
 ) -> Result<(), Failure> {
-    let ticker = {
+    let wanted = {
         let Ok(mut paper) = view.paper.lock() else {
             return Ok(());
         };
-        let paper = &mut *paper;
-        let Some(index) = paper
-            .wanted
-            .iter()
-            .position(|t| paper.found.iter().all(|(f, _, _)| f != t))
-        else {
+        let Some(index) = paper.wanted.iter().position(|(ticker, close)| {
+            paper
+                .found
+                .iter()
+                .all(|(found, _, found_close, _)| found != ticker || found_close != close)
+        }) else {
             return Ok(());
         };
-        let ticker = paper.wanted.remove(index);
-        paper.wanted.push(ticker.clone());
-        paper.tried += 1;
-        ticker
+        let wanted = paper.wanted.remove(index);
+        paper.wanted.push(wanted.clone());
+        wanted
     };
-    let bytes = match transport
+    let response = transport
         .get(
-            &Route::Market(ticker.clone()),
+            &Route::Market(wanted.0.clone()),
             stop,
             Instant::now() + Duration::from_secs(10),
             fence,
         )
-        .await
-    {
-        Ok(bytes) => bytes,
-        Err(Failure::Stopped) => return Err(Failure::Stopped),
-        Err(_) => return Ok(()),
-    };
-    if let Ok(Some((side, close))) =
-        discovery::final_result(bytes.as_slice(), &ticker, utc_now_ms()?)
-        && let Ok(mut paper) = view.paper.lock()
-    {
-        if paper.found.len() == 64 {
-            paper.found.remove(0);
+        .await;
+    if matches!(response, Err(Failure::Stopped)) {
+        return Err(Failure::Stopped);
+    }
+    let result = response.ok().and_then(|bytes| {
+        discovery::final_result(bytes.as_slice(), &wanted.0, utc_now_ms().ok()?)
+            .ok()
+            .flatten()
+    });
+    if let Ok(mut paper) = view.paper.lock() {
+        // A completion only acknowledges the exact page/request that was actually tried.
+        if paper.wanted.contains(&wanted) && !paper.tried.contains(&wanted) {
+            paper.tried.push(wanted.clone());
         }
-        paper.found.push((ticker, side, close));
+        if let Some((side, close)) = result
+            && close == wanted.1
+        {
+            if paper.found.len() == 64 {
+                paper.found.remove(0);
+            }
+            let accepted = paper
+                .epoch_utc_ms
+                .unwrap_or(view.epoch_utc_ms)
+                .saturating_add(
+                    i64::try_from(view.epoch.elapsed().as_millis())
+                        .map_err(|_| Failure::Unavailable)?,
+                );
+            paper.found.push((wanted.0, side, close, accepted));
+        }
     }
     Ok(())
 }
@@ -3138,6 +3421,397 @@ fn utc_now_ms() -> Result<i64, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_new_result_page_is_not_already_tried() {
+        let worker = SourceWorker::prepare_display(memory::Memory::default()).unwrap();
+        let frame = worker
+            .snapshot(0)
+            .unwrap()
+            .paper_frame(Some(&[("KXBTC15M-OLD".to_owned(), 0)]))
+            .unwrap();
+        assert!(
+            !frame.rotated,
+            "the old empty page cannot acknowledge a new request"
+        );
+    }
+    fn paper_worker() -> SourceWorker {
+        SourceWorker::prepare(
+            &super::super::tests::all_source_strategy(),
+            &super::super::tests::source_markets(),
+            memory::Memory::default(),
+        )
+        .unwrap()
+    }
+    fn paper_feed(worker: &mut SourceWorker, fence: &Fence, bytes: &str, at: u64) {
+        let mut item = Intake::new(
+            Provider::Coinbase,
+            fence,
+            worker.memory.copy(bytes.as_bytes()).unwrap(),
+            Instant::now(),
+        );
+        item.source_tokens = Some(worker.tokens());
+        item.receipt_ms = Some(at);
+        worker.process(item, at, 0, |_| Ok(())).unwrap();
+    }
+    #[test]
+    fn reader_drop_releases_its_reservation_and_keeps_pending_result_requests() {
+        let worker = paper_worker();
+        let view = worker.snapshot(0).unwrap();
+        let before = worker.memory.used();
+        let peek = view.paper_frame(None).unwrap();
+        assert!(peek.reader.is_none());
+        assert_eq!(worker.memory.used(), before);
+        let wanted = [("KXBTC15M-OLD".to_owned(), 0)];
+        let reading = view.paper_frame(Some(&wanted)).unwrap();
+        assert!(worker.memory.used() > before + 1024 * 1024);
+        drop(reading);
+        assert_eq!(
+            worker.memory.used(),
+            before,
+            "quiet feeds must release a finished reader immediately"
+        );
+        assert_eq!(worker.paper.lock().unwrap().wanted, wanted);
+        assert!(worker.paper.lock().unwrap().listening.is_none());
+    }
+    #[test]
+    fn pending_receipt_holds_the_clock_before_enqueue_and_while_queued() {
+        let mut worker = paper_worker();
+        worker.epoch = Instant::now() - Duration::from_secs(1);
+        let (receipt, at) = PaperReceipt::begin(&worker.paper).unwrap();
+        let ms = u64::try_from(at.duration_since(worker.epoch).as_millis()).unwrap();
+        let view = worker.snapshot(ms + 100).unwrap();
+        let expected = worker.epoch_utc_ms + ms as i64 - 1;
+        assert_eq!(view.paper_frame(Some(&[])).unwrap().now_utc, expected);
+        let (send, mut receive) = intake();
+        let mut item = Intake::new(
+            Provider::Coinbase,
+            &Fence::new(),
+            worker.memory.copy(b"{}").unwrap(),
+            at,
+        );
+        item.paper_receipt = Some(receipt);
+        send.try_send(item).ok().unwrap();
+        assert_eq!(view.paper_frame(Some(&[])).unwrap().now_utc, expected);
+        drop(receive.try_recv().unwrap());
+        assert_eq!(
+            view.paper_frame(Some(&[])).unwrap().now_utc,
+            worker.epoch_utc_ms + ms as i64 + 100
+        );
+    }
+    #[tokio::test]
+    async fn a_real_transport_receipt_holds_back_paper_until_the_worker_processes_it() {
+        use futures_util::{SinkExt, StreamExt};
+        use metten_engine::sources::{Connection, Stream};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let transport = Arc::new(transport::Transport::controlled(
+            listener.local_addr().unwrap(),
+        ));
+        let peer = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            socket.send(tokio_tungstenite::tungstenite::Message::Text(r#"{"type":"last_match","product_id":"BTC-USD","trade_id":1,"price":"97000","time":"2026-11-30T00:00:00Z"}"#.into())).await.unwrap();
+            let _ = socket.next().await;
+        });
+        let mut worker = SourceWorker::prepare(
+            &super::super::tests::all_source_strategy(),
+            &[],
+            transport.memory().clone(),
+        )
+        .unwrap();
+        worker.epoch = Instant::now() - Duration::from_secs(1);
+        worker
+            .connection(
+                Provider::Coinbase,
+                worker.tokens()[Stream::Coinbase as usize],
+                Connection::Open,
+                0,
+            )
+            .unwrap();
+        let _reading = worker.snapshot(0).unwrap().paper_frame(Some(&[])).unwrap();
+        let fence = Fence::new();
+        let (stop, mut stopped) = watch::channel(false);
+        let connection = transport
+            .connect(
+                Provider::Coinbase,
+                None,
+                &mut stopped,
+                Instant::now() + SHUTDOWN,
+                &fence,
+            )
+            .await
+            .unwrap();
+        let (controls, mut control_rx) = mpsc::channel(1);
+        let (intake, mut receive) = intake();
+        let running = transport.clone();
+        let paper = worker.paper.clone();
+        let tokens = worker.tokens();
+        let task = tokio::spawn(async move {
+            let _controls = controls;
+            running
+                .serve_tracked(
+                    connection,
+                    &mut control_rx,
+                    intake,
+                    tokens,
+                    stopped,
+                    None,
+                    Some(paper),
+                )
+                .await
+        });
+        let item = tokio::time::timeout(SHUTDOWN, receive.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let receipt =
+            u64::try_from(item.received_at.duration_since(worker.epoch).as_millis()).unwrap();
+        let held = worker
+            .snapshot(receipt + 100)
+            .unwrap()
+            .paper_frame(Some(&[]))
+            .unwrap();
+        assert!(held.now_utc < worker.epoch_utc_ms + receipt as i64);
+        assert!(held.changes.is_empty());
+        worker.process(item, receipt + 100, 0, |_| Ok(())).unwrap();
+        let complete = worker
+            .snapshot(receipt + 100)
+            .unwrap()
+            .paper_frame(Some(&[]))
+            .unwrap();
+        assert_eq!(complete.now_utc, worker.epoch_utc_ms + receipt as i64 + 100);
+        assert_eq!(complete.changes[0].0, worker.epoch_utc_ms + receipt as i64);
+        assert_eq!(complete.changes[0].2[0].value.to_string(), "97000");
+        stop.send_replace(true);
+        let _ = tokio::time::timeout(SHUTDOWN, task).await.unwrap().unwrap();
+        let _ = tokio::time::timeout(SHUTDOWN, peer).await;
+    }
+    #[test]
+    fn coinbase_trade_does_not_confirm_itself_and_heartbeat_recovers_its_price() {
+        use metten_engine::sources::{Connection, Stream};
+        let mut worker = paper_worker();
+        worker
+            .connection(
+                Provider::Coinbase,
+                worker.tokens()[Stream::Coinbase as usize],
+                Connection::Open,
+                0,
+            )
+            .unwrap();
+        let fence = Fence::new();
+        paper_feed(
+            &mut worker,
+            &fence,
+            r#"{"type":"last_match","product_id":"BTC-USD","trade_id":1,"price":"97000","time":"2026-11-30T00:00:00Z"}"#,
+            1,
+        );
+        paper_feed(
+            &mut worker,
+            &fence,
+            r#"{"type":"heartbeat","product_id":"BTC-USD","last_trade_id":1}"#,
+            2,
+        );
+        let first = worker.snapshot(2).unwrap().paper_frame(Some(&[])).unwrap();
+        assert!(
+            first
+                .seeds
+                .iter()
+                .any(|(_, stream, values)| *stream == Stream::Coinbase as usize
+                    && values.iter().any(|v| v.identity == "1"))
+        );
+        paper_feed(
+            &mut worker,
+            &fence,
+            r#"{"type":"match","product_id":"BTC-USD","trade_id":2,"price":"98000","time":"2026-11-30T00:00:01Z"}"#,
+            9001,
+        );
+        let trade = worker
+            .snapshot(9001)
+            .unwrap()
+            .paper_frame(Some(&[]))
+            .unwrap();
+        let coin = Stream::Coinbase as usize;
+        assert_eq!(trade.heard_utc[coin], Some(worker.epoch_utc_ms + 2));
+        assert!(
+            !trade
+                .confirmations
+                .contains(&(worker.epoch_utc_ms + 9001, coin))
+        );
+        assert!(
+            trade
+                .changes
+                .iter()
+                .any(|(at, stream, values)| *at == worker.epoch_utc_ms + 9001
+                    && *stream == coin
+                    && values[0].identity == "2")
+        );
+        paper_feed(
+            &mut worker,
+            &fence,
+            r#"{"type":"heartbeat","product_id":"BTC-USD","last_trade_id":2}"#,
+            20_001,
+        );
+        let recovered = worker
+            .snapshot(20_001)
+            .unwrap()
+            .paper_frame(Some(&[]))
+            .unwrap();
+        assert!(
+            recovered
+                .confirmations
+                .contains(&(worker.epoch_utc_ms + 20_001, coin))
+        );
+        assert!(recovered.changes.iter().any(|(at, stream, values)| *at
+            == worker.epoch_utc_ms + 20_001
+            && *stream == coin
+            && values[0].identity == "2"
+            && values[0].value.to_string() == "98000"));
+    }
+    #[test]
+    fn metadata_reference_receipts_are_not_backdated() {
+        use metten_engine::sources::Stream;
+        let mut worker = SourceWorker::new(
+            metten_engine::sources::SourceState::display().unwrap(),
+            memory::Memory::default(),
+        )
+        .unwrap();
+        worker
+            .connection(
+                Provider::Kalshi,
+                worker.tokens()[Stream::Book as usize],
+                metten_engine::sources::Connection::Open,
+                0,
+            )
+            .unwrap();
+        let _reading = worker.snapshot(0).unwrap().paper_frame(Some(&[])).unwrap();
+        worker
+            .install_markets(
+                &super::super::tests::source_markets(),
+                worker.tokens()[Stream::Metadata as usize],
+                10,
+                |_| Ok(()),
+            )
+            .unwrap();
+        worker
+            .install_references(
+                &[(
+                    "KXBTC15M-0".to_owned(),
+                    metten_engine::strategy::Decimal::parse("97000").unwrap(),
+                )],
+                100,
+            )
+            .unwrap();
+        let frame = worker
+            .snapshot(100)
+            .unwrap()
+            .paper_frame(Some(&[]))
+            .unwrap();
+        assert!(frame.metadata.iter().any(|(at, m)| m.ticker == "KXBTC15M-0"
+            && m.opening.is_none()
+            && *at == worker.epoch_utc_ms + 10));
+        assert!(frame.metadata.iter().any(|(at, m)| m.ticker == "KXBTC15M-0"
+            && m.opening.is_some()
+            && *at == worker.epoch_utc_ms + 100));
+        assert_eq!(
+            frame.heard_utc[Stream::Metadata as usize],
+            Some(worker.epoch_utc_ms + 100)
+        );
+    }
+    #[test]
+    fn a_stale_view_during_owned_rollover_preserves_queued_paper_changes() {
+        let mut worker = paper_worker();
+        let before = worker.snapshot(899_999).unwrap();
+        let _reading = before.paper_frame(Some(&[])).unwrap();
+        worker
+            .paper
+            .lock()
+            .unwrap()
+            .changes
+            .push((899_999, 0, vec![]));
+        worker.advance(900_001, |_| Ok(())).unwrap();
+        assert!(before.paper_frame(Some(&[])).unwrap().deferred);
+        let after = worker
+            .snapshot(900_001)
+            .unwrap()
+            .paper_frame(Some(&[]))
+            .unwrap();
+        assert!(!after.changes.is_empty());
+        assert!(!after.lost.iter().any(|lost| *lost));
+    }
+    #[tokio::test]
+    async fn a_mismatched_result_close_is_retried_and_only_completions_acknowledge_the_page() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let transport = transport::Transport::controlled(listener.local_addr().unwrap());
+        let mut worker = SourceWorker::prepare_display(transport.memory().clone()).unwrap();
+        worker.epoch_utc_ms -= worker.epoch_utc_ms % 1000;
+        let expected = worker.epoch_utc_ms - 60_000;
+        let wanted = ("KXBTC15M-OLD".to_owned(), expected);
+        let view = worker.snapshot(0).unwrap();
+        assert!(
+            !view
+                .paper_frame(Some(std::slice::from_ref(&wanted)))
+                .unwrap()
+                .rotated
+        );
+        let (requested, request_seen) = tokio::sync::oneshot::channel();
+        let (release, response_allowed) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let mut requested = Some(requested);
+            let mut response_allowed = Some(response_allowed);
+            for close in [expected + 1000, expected] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = vec![];
+                let mut chunk = [0; 1024];
+                while !request.ends_with(b"\r\n\r\n") {
+                    let len = socket.read(&mut chunk).await.unwrap();
+                    assert!(len > 0 && request.len() < 8192);
+                    request.extend_from_slice(&chunk[..len]);
+                }
+                if close == expected {
+                    requested.take().unwrap().send(()).unwrap();
+                    response_allowed.take().unwrap().await.unwrap();
+                }
+                let body = format!(
+                    r#"{{"market":{{"ticker":"KXBTC15M-OLD","close_time":"{}","status":"finalized","result":"yes"}}}}"#,
+                    iso(close)
+                );
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+        });
+        let (_stop, mut stopped) = watch::channel(false);
+        let fence = Fence::new();
+        read_one_result(&transport, &mut stopped, &fence, &view)
+            .await
+            .unwrap();
+        assert!(
+            worker.paper.lock().unwrap().found.is_empty(),
+            "wrong close cannot poison the result cache"
+        );
+        assert!(
+            view.paper_frame(Some(std::slice::from_ref(&wanted)))
+                .unwrap()
+                .rotated
+        );
+        let reading = read_one_result(&transport, &mut stopped, &fence, &view);
+        tokio::pin!(reading);
+        tokio::select! {
+            result = &mut reading => panic!("the controlled response must still be held: {result:?}"),
+            result = tokio::time::timeout(SHUTDOWN, request_seen) => result.unwrap().unwrap(),
+        }
+        // Rebase while the HTTP response is in flight; the request-time SourceView is now stale.
+        let new_epoch = worker.epoch_utc_ms + 1000;
+        view.schedule_loss(ScheduleLoss {
+            epoch: Some(new_epoch),
+            reason: metten_engine::sources::Unavailable::MetadataChanged,
+            terminal: false,
+        });
+        worker.observe_schedule_loss(1).unwrap();
+        release.send(()).unwrap();
+        reading.await.unwrap();
+        assert_eq!(worker.paper.lock().unwrap().found[0].2, expected);
+        assert!(worker.paper.lock().unwrap().found[0].3 >= new_epoch);
+        peer.await.unwrap();
+    }
     #[test]
     fn empty_market_installation_still_rejects_a_backward_clock() {
         let strategy = metten_engine::strategy::ValidatedStrategy::parse(include_str!(
@@ -3424,7 +4098,7 @@ mod tests {
             .borrow()
             .clone()
             .unwrap()
-            .paper_frame(Some(&["KXBTC15M-OLD".to_owned()]))
+            .paper_frame(Some(&[("KXBTC15M-OLD".to_owned(), epoch - 60_000)]))
             .unwrap();
         let (latest, command) = (handle.latest.clone(), handle.command.clone());
         let (stop, stopped) = watch::channel(false);
@@ -3454,7 +4128,11 @@ mod tests {
         owner.shutdown(Instant::now() + SHUTDOWN).await.unwrap();
         peer.abort();
         assert_eq!(
-            frame.results,
+            frame
+                .results
+                .iter()
+                .map(|(ticker, side, close, _)| (ticker.clone(), *side, *close))
+                .collect::<Vec<_>>(),
             [(
                 "KXBTC15M-OLD".to_owned(),
                 metten_engine::strategy::Side::Yes,

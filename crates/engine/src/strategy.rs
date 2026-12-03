@@ -1854,6 +1854,8 @@ pub enum SliceResult {
         evaluated_through_ms: u64,
     },
     Complete(Decision),
+    /// An intermediate actionable instant; the pending batch resumes on the next slice.
+    Actionable(Decision),
     Stopped,
     Rejected(EvidenceError),
     Failed {
@@ -2354,6 +2356,10 @@ struct ConditionPlan {
 }
 #[derive(Default)]
 struct ConditionCursor {
+    readiness_raw: usize,
+    readiness_bad: bool,
+    readiness_done: bool,
+    resetting: bool,
     plan: usize,
     side: usize,
     node: usize,
@@ -2442,6 +2448,11 @@ struct Pending {
     compute_event: Option<ComputeEvent>,
     compute_cursor: usize,
     final_evaluated: bool,
+    checking_action: bool,
+    action_ready: bool,
+    probe_window_edge: bool,
+    initial_admission: Admission,
+    action_spent: std::collections::BTreeMap<u32, u64>,
     conditions: Option<ConditionCursor>,
     output: Option<DecisionCursor>,
     output_objective: Option<ObjectiveView>,
@@ -2472,6 +2483,9 @@ impl Pending {
             || self.catalog_raw.pop().is_some()
             || self.reserved_series.pop().is_some()
         {
+        } else if !self.action_spent.is_empty() {
+            tree_work(self.action_spent.len(), true);
+            self.action_spent.pop_first();
         } else if !self.member_bindings.is_empty() {
             tree_work(self.member_bindings.len(), true);
             self.member_bindings.pop_first();
@@ -2719,6 +2733,9 @@ pub struct Evaluator {
     samples: std::collections::BTreeMap<(String, usize), ConditionSample>,
     condition_plans: Vec<ConditionPlan>,
     leaf_plans: Vec<LeafPlan>,
+    action_changed: bool,
+    wait_for_data_at_open: bool,
+    observed_ready: bool,
     #[cfg(test)]
     fail_after_mutation: bool,
     #[cfg(test)]
@@ -2779,6 +2796,9 @@ impl Evaluator {
             samples: Default::default(),
             condition_plans,
             leaf_plans,
+            action_changed: true,
+            wait_for_data_at_open: false,
+            observed_ready: false,
             #[cfg(test)]
             fail_after_mutation: false,
             #[cfg(test)]
@@ -2928,6 +2948,7 @@ impl Evaluator {
             // Phase-exclusive auxiliary peaks: registration <= 640, numeric <= 336,
             // selection <= 282, plus one 128-byte supplied objective and tiny cursors.
             4096,
+            tree_bytes::<u32, u64>(128),
             3 * 128,
         ])
     }
@@ -2936,6 +2957,18 @@ impl Evaluator {
     }
     pub fn snapshot(&self) -> &Decision {
         &self.published
+    }
+    pub(crate) fn wait_for_data_at_open(&mut self) {
+        self.wait_for_data_at_open = true;
+    }
+    pub(crate) fn current_market(&self) -> Option<&str> {
+        self.market.as_deref().filter(|id| {
+            self.context.markets.iter().any(|market| {
+                market.market_id == *id
+                    && i128::from(market.open_ms) <= i128::from(self.frontier)
+                    && i128::from(self.frontier) < i128::from(market.close_ms)
+            })
+        })
     }
     /// A replacement evaluator (observed-run rotation) starts its clock at `frontier_ms` instead
     /// of stepping empty cells from zero. Nothing before it is known, so history warms up again.
@@ -2951,6 +2984,14 @@ impl Evaluator {
         Ok(())
     }
     pub fn begin(&mut self, batch: AdvanceBatch) -> Result<(), EvidenceError> {
+        let initial_admission = batch.current_admission.clone();
+        self.begin_actionable(batch, initial_admission)
+    }
+    pub(crate) fn begin_actionable(
+        &mut self,
+        batch: AdvanceBatch,
+        initial_admission: Admission,
+    ) -> Result<(), EvidenceError> {
         if self.failed {
             return Err(evidence("internal_evaluation_failure"));
         }
@@ -2992,6 +3033,11 @@ impl Evaluator {
             compute_event: None,
             compute_cursor: 0,
             final_evaluated: false,
+            checking_action: false,
+            action_ready: false,
+            probe_window_edge: false,
+            initial_admission,
+            action_spent: Default::default(),
             conditions: None,
             output: None,
             output_objective: None,
@@ -3011,6 +3057,23 @@ impl Evaluator {
         &mut self,
         control: SliceControl,
         objective: Option<ObjectiveView>,
+    ) -> SliceResult {
+        self.process(control, objective, false)
+    }
+    /// Yield the first actionable intermediate instant before continuing this same batch. The
+    /// caller applies its purchase outcome and supplies the resulting objective on resumption.
+    pub fn process_slice_until_actionable(
+        &mut self,
+        control: SliceControl,
+        objective: Option<ObjectiveView>,
+    ) -> SliceResult {
+        self.process(control, objective, true)
+    }
+    fn process(
+        &mut self,
+        control: SliceControl,
+        objective: Option<ObjectiveView>,
+        yield_actions: bool,
     ) -> SliceResult {
         #[cfg(test)]
         let _work_probe = SliceWorkProbe(processing_entries());
@@ -3032,12 +3095,17 @@ impl Evaluator {
             return SliceResult::Rejected(evidence("no_pending_batch"));
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.slice(&mut pending, objective)
+            self.slice(&mut pending, objective, yield_actions)
         }));
         match result {
             Ok(Ok(Some((d, publication)))) => {
                 self.retired = Some(std::mem::replace(&mut self.published, publication));
-                SliceResult::Complete(d)
+                if pending.cleaning {
+                    SliceResult::Complete(d)
+                } else {
+                    self.pending = Some(pending);
+                    SliceResult::Actionable(d)
+                }
             }
             Ok(Ok(None)) => {
                 let phase = pending.phase;
@@ -3075,6 +3143,7 @@ impl Evaluator {
         &mut self,
         p: &mut Pending,
         objective: Option<ObjectiveView>,
+        yield_actions: bool,
     ) -> Result<Option<(Decision, Decision)>, EvidenceError> {
         fixed_work(1);
         if let Some(view) = objective.as_ref()
@@ -3349,6 +3418,76 @@ impl Evaluator {
                 p.gaps_ready = true;
                 continue;
             }
+            if p.probe_window_edge {
+                if budget < 256 {
+                    return Ok(None);
+                }
+                budget -= 256;
+                // Every interval edge is an integer second after this market's opening.
+                p.checking_action = self
+                    .context
+                    .markets
+                    .iter()
+                    .inspect(inspect_entry)
+                    .find(|m| Some(m.market_id.as_str()) == self.market.as_deref())
+                    .is_some_and(|m| (self.frontier as i128 - i128::from(m.open_ms)) % 1000 == 0);
+                p.probe_window_edge = false;
+                continue;
+            }
+            if p.checking_action {
+                if p.output.is_none() {
+                    p.output_objective = objective.clone();
+                    p.output = Some(DecisionCursor::new("Active"));
+                }
+                if p.action_ready {
+                    if budget < 512 {
+                        return Ok(None);
+                    }
+                    let out = p.output.take().unwrap();
+                    if let Some(candidate) = &out.result.candidate {
+                        tree_work(p.action_spent.len(), true);
+                        p.action_spent
+                            .insert(candidate.ask.binding_id, candidate.ask.observation_number);
+                    }
+                    p.checking_action = false;
+                    p.action_ready = false;
+                    return Ok(Some((out.result, out.publication)));
+                }
+                let out = p.output.as_mut().unwrap();
+                if out.stage == 1
+                    && let Some(candidate) = &out.result.candidate
+                {
+                    tree_work(p.action_spent.len(), false);
+                    if p.action_spent
+                        .get(&candidate.ask.binding_id)
+                        .is_some_and(|number| *number >= candidate.ask.observation_number)
+                    {
+                        out.result.candidate = None;
+                    }
+                }
+                if p.discarding_output || out.stage > 0 && out.result.candidate.is_none() {
+                    p.discarding_output = true;
+                    if budget < 512 {
+                        return Ok(None);
+                    }
+                    budget -= 512;
+                    if out.result.discard_step() && out.publication.discard_step() {
+                        p.output = None;
+                        p.discarding_output = false;
+                        p.checking_action = false;
+                    }
+                    continue;
+                }
+                if budget < 3968 {
+                    return Ok(None);
+                }
+                budget -= 3968;
+                if self.decision_step(out, objective.as_ref(), &p.initial_admission) {
+                    p.action_ready = true;
+                    return Ok(None);
+                }
+                continue;
+            }
             if let Some(event) = p.compute_event {
                 if p.compute_cursor < self.series.len() {
                     if budget < 2048 {
@@ -3387,6 +3526,14 @@ impl Evaluator {
                 p.final_evaluated |= matches!(event, ComputeEvent::Final);
                 p.compute_event = None;
                 p.compute_cursor = 0;
+                let may_purchase = yield_actions
+                    && self.frontier < p.batch.target_ms
+                    && self.market.is_some()
+                    && objective.as_ref().is_some_and(|o| o.safeguards.allowed);
+                p.checking_action = may_purchase
+                    && (self.action_changed || matches!(event, ComputeEvent::Transaction(_)));
+                p.probe_window_edge = may_purchase && !p.checking_action;
+                self.action_changed = false;
                 return Ok(None);
             }
             if p.clock_due {
@@ -3425,7 +3572,8 @@ impl Evaluator {
                         }
                     } else if !matches!(change, EvidenceChange::Gap { .. }) {
                         if matches!(change, EvidenceChange::MarketBoundary { .. })
-                            && self.ready_at.is_some_and(|ready| ready < self.frontier)
+                            && (self.wait_for_data_at_open
+                                || self.ready_at.is_some_and(|ready| ready < self.frontier))
                         {
                             tree_work(self.checkpoints.len(), true);
                             if let Some((_, checkpoint)) = self.checkpoints.pop_first() {
@@ -3534,9 +3682,11 @@ impl Evaluator {
                 }
                 if p.output.is_none() {
                     p.output_objective = objective.clone();
-                    let phase = if self.market.is_some() {
+                    let phase = if self.market.is_some()
+                        && (!self.wait_for_data_at_open || self.observed_ready)
+                    {
                         "Active"
-                    } else if self.ready_at.is_some() {
+                    } else if self.market.is_none() && self.ready_at.is_some() {
                         "Ready — waiting for next market"
                     } else {
                         "Prefill — collecting live data"
@@ -3547,7 +3697,11 @@ impl Evaluator {
                     return Ok(None);
                 }
                 budget -= 3968;
-                if self.decision_step(p.output.as_mut().unwrap(), objective.as_ref(), &p.batch) {
+                if self.decision_step(
+                    p.output.as_mut().unwrap(),
+                    objective.as_ref(),
+                    &p.batch.current_admission,
+                ) {
                     let output = p.output.take().unwrap();
                     p.finished = Some((output.result, output.publication));
                     p.cleaning = true;
@@ -3667,6 +3821,7 @@ impl Evaluator {
             // This is the last work in the slice; the reservation check covers the sweep.
             p.cell_cursor = None;
             for raw in self.raw.iter_mut().inspect(inspect_entry) {
+                self.action_changed |= raw.valid_until == self.frontier.saturating_add(1);
                 raw.covered_previous = !raw.bad_cell
                     && raw.value.is_some()
                     && raw.valid_until > self.frontier
@@ -3797,8 +3952,11 @@ impl Evaluator {
                     return Err(evidence("incompatible_market"));
                 }
                 self.entered_markets |= 1u128 << index;
-                if self.ready_at.is_some_and(|ready| ready < self.frontier) {
+                if self.wait_for_data_at_open
+                    || self.ready_at.is_some_and(|ready| ready < self.frontier)
+                {
                     self.market = Some(market_id.clone());
+                    self.observed_ready = false;
                     self.checkpoints.clear();
                     self.temporal.clear();
                     self.truths.clear();
@@ -4101,10 +4259,10 @@ impl Evaluator {
             self.condition_continuous(c, path, side),
         );
         tree_work(self.truths.len(), true);
-        self.truths.insert(
+        self.action_changed |= self.truths.insert(
             (path.to_owned(), if side == Side::Yes { 0 } else { 1 }),
             result,
-        );
+        ) != Some(result);
         result
     }
     fn child_truth(
@@ -4427,6 +4585,66 @@ impl Evaluator {
         batch: &AdvanceBatch,
     ) -> bool {
         fixed_work(1);
+        if self.wait_for_data_at_open && self.market.is_some() {
+            if !cursor.readiness_done {
+                if !cursor.readiness_bad
+                    && let Some(raw) = self.raw.get(cursor.readiness_raw)
+                {
+                    inspect_entry(raw);
+                    cursor.readiness_raw += 1;
+                    let relevant = match &raw.descriptor.scope {
+                        BindingScope::Underlying => true,
+                        BindingScope::Market { market_id }
+                        | BindingScope::Contract { market_id, .. } => {
+                            Some(market_id.as_str()) == self.market.as_deref()
+                        }
+                    };
+                    if relevant {
+                        tree_work(self.strategy.requirements.startup_ms.len(), false);
+                        let history = self
+                            .strategy
+                            .requirements
+                            .startup_ms
+                            .get(&raw.descriptor.input_id)
+                            .copied()
+                            .unwrap_or(0);
+                        cursor.readiness_bad |= raw.value.is_none()
+                            || raw.valid_until <= self.frontier
+                            || raw.covered_cells < history;
+                    }
+                    return false;
+                }
+                // Raw startup coverage includes cumulative history; arithmetic stays branch-local.
+                cursor.readiness_done = true;
+                cursor.resetting = self.observed_ready && cursor.readiness_bad;
+                let ready = !cursor.readiness_bad;
+                self.action_changed |= self.observed_ready != ready;
+                self.observed_ready = ready;
+            }
+            if cursor.resetting {
+                // Preserve latched checkpoints; an unfinished hold/crossing cannot span missing data.
+                tree_work(self.temporal.len(), true);
+                if self.temporal.pop_first().is_some() {
+                    return false;
+                }
+                tree_work(self.truths.len(), true);
+                if self.truths.pop_first().is_some() {
+                    return false;
+                }
+                tree_work(self.continuities.len(), true);
+                if self.continuities.pop_first().is_some() {
+                    return false;
+                }
+                tree_work(self.samples.len(), true);
+                if self.samples.pop_first().is_some() {
+                    return false;
+                }
+                cursor.resetting = false;
+            }
+            if !self.observed_ready {
+                return true;
+            }
+        }
         if self.market.is_none() || cursor.plan == self.condition_plans.len() {
             if let Some(o) = objective
                 && self.objective_valid(o)
@@ -4447,6 +4665,7 @@ impl Evaluator {
                 return false;
             }
             tree_work(self.checkpoints.len(), true);
+            self.action_changed = true;
             self.checkpoints.insert(
                 plan.checkpoint.as_ref().unwrap().id.clone(),
                 cursor.checkpoint.take().unwrap(),
@@ -4526,7 +4745,7 @@ impl Evaluator {
                     let key = (path.clone(), if side == Side::Yes { 0 } else { 1 });
                     tree_work(self.truths.len(), true);
                     tree_work(self.continuities.len(), true);
-                    self.truths.insert(key.clone(), *truth);
+                    self.action_changed |= self.truths.insert(key.clone(), *truth) != Some(*truth);
                     tree_work(self.samples.len(), true);
                     vector_copy_work(path.len());
                     self.samples.insert(
@@ -4605,7 +4824,7 @@ impl Evaluator {
         &mut self,
         out: &mut DecisionCursor,
         objective: Option<&ObjectiveView>,
-        batch: &AdvanceBatch,
+        admission: &Admission,
     ) -> bool {
         fixed_work(1);
         match out.stage {
@@ -4616,7 +4835,7 @@ impl Evaluator {
                         &plan.leaf,
                         &plan.ancestors,
                         objective,
-                        batch,
+                        admission,
                         &mut out.result.leaves,
                         &mut out.result.candidate,
                     );
@@ -4753,7 +4972,7 @@ impl Evaluator {
         o: &LeafNode,
         ancestors: &[LeafNode],
         objective: Option<&ObjectiveView>,
-        batch: &AdvanceBatch,
+        admission: &Admission,
         leaves: &mut Vec<LeafResult>,
         candidate: &mut Option<Box<Candidate>>,
     ) {
@@ -4851,13 +5070,14 @@ impl Evaluator {
             if let Some(objective) = objective
                 && self.objective_valid(objective)
                 && objective.safeguards.allowed
+                && (!self.wait_for_data_at_open || self.observed_ready)
                 && objective.confirmed_quantity < objective.requested_quantity
                 && !matches!(
                     objective.attempt_state,
                     AttemptState::InFlight | AttemptState::Unknown
                 )
                 && objective.locked_side.is_none_or(|locked| locked == s)
-                && matches!(batch.current_admission, Admission::Allowed)
+                && matches!(admission, Admission::Allowed)
             {
                 let range = if s == Side::Yes {
                     &objective.safeguards.yes
@@ -5644,6 +5864,201 @@ mod heap_probe {
 #[cfg(test)]
 mod controlled_failure_tests {
     use super::*;
+    #[test]
+    fn intermediate_purchase_yields_within_slice_and_memory_bounds() {
+        let mut maximum = 0;
+        for (observed, early_gap) in [(false, false), (true, false), (true, true)] {
+            for rolling in [false, true] {
+                for cooperative in [false, true] {
+                    let peak = heap_probe::measure(|| {
+                        let text = r#"{"format":2,"name":"Timed purchase","inputs":[{"id":"ask","source":"kalshi","instrument":"current_contract","field":"buyable_ask","unit":"contract_cents","side":"selected_side"}],"purchase_options":[{"id":"buy","side":{"type":"fixed","side":"yes"},"when":{"type":"held_for","duration_seconds":1,"condition":{"type":"compare","left":{"reference":"ask"},"comparison":"less_than","right":{"value":"50","unit":"contract_cents"}}}}]}"#;
+                        let mut document: serde_json::Value = serde_json::from_str(text).unwrap();
+                        if rolling {
+                            document["measurements"] = serde_json::json!([{"id":"average","operation":"rolling_average","of":{"reference":"ask"},"lookback_seconds":1}]);
+                            document["purchase_options"][0]["when"] = serde_json::json!({"type":"all","conditions":[
+                                {"type":"compare","left":{"reference":"average"},"comparison":"at_most","right":{"value":"55","unit":"contract_cents"}},
+                                {"type":"compare","left":{"reference":"average"},"comparison":"at_least","right":{"value":"45","unit":"contract_cents"}}
+                            ]});
+                        }
+                        let mut e = Evaluator::new(
+                            ValidatedStrategy::parse(&document.to_string()).unwrap(),
+                            RunContext {
+                                strategy_version: "v".into(),
+                                run_id: "r".into(),
+                                go_time: "controlled".into(),
+                                series_id: "btc15m".into(),
+                                markets: vec![MarketDescriptor {
+                                    series_id: "btc15m".into(),
+                                    market_id: "m".into(),
+                                    contract_id: "c".into(),
+                                    open_ms: 1001,
+                                    close_ms: 901001,
+                                }],
+                                bindings: [Side::Yes, Side::No]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, side)| BindingDescriptor {
+                                        binding_id: i as u32 + 1,
+                                        input_id: "ask".into(),
+                                        scope: BindingScope::Contract {
+                                            market_id: "m".into(),
+                                            contract_id: "c".into(),
+                                            side,
+                                        },
+                                    })
+                                    .collect(),
+                            },
+                        )
+                        .unwrap();
+                        if observed {
+                            e.wait_for_data_at_open();
+                        }
+                        e.begin(AdvanceBatch {
+                            received_through_ms: 5000,
+                            target_ms: 5000,
+                            transactions: vec![
+                                NormalizedTransaction {
+                                    number: 1,
+                                    at_ms: 0,
+                                    changes: (1..=2)
+                                        .flat_map(|id| {
+                                            [
+                                                EvidenceChange::Resynchronize {
+                                                    binding_id: id,
+                                                    value: Decimal(80 * SCALE),
+                                                },
+                                                EvidenceChange::Validity {
+                                                    binding_id: id,
+                                                    valid_until_ms: 6000,
+                                                    reason: None,
+                                                },
+                                            ]
+                                        })
+                                        .collect(),
+                                },
+                                NormalizedTransaction {
+                                    number: 2,
+                                    at_ms: 1001,
+                                    changes: vec![EvidenceChange::MarketBoundary {
+                                        market_id: "m".into(),
+                                    }],
+                                },
+                                NormalizedTransaction {
+                                    number: 3,
+                                    at_ms: 1002,
+                                    changes: vec![EvidenceChange::Observation {
+                                        binding_id: 1,
+                                        observation_number: 1,
+                                        value: Decimal(40 * SCALE),
+                                    }],
+                                },
+                                NormalizedTransaction {
+                                    number: 4,
+                                    at_ms: if early_gap { 1500 } else { 2500 },
+                                    changes: vec![EvidenceChange::Validity {
+                                        binding_id: 1,
+                                        valid_until_ms: if early_gap { 1500 } else { 2500 },
+                                        reason: Some("controlled gap".into()),
+                                    }],
+                                },
+                                NormalizedTransaction {
+                                    number: 5,
+                                    at_ms: if early_gap { 1600 } else { 2600 },
+                                    changes: vec![
+                                        EvidenceChange::Resynchronize {
+                                            binding_id: 1,
+                                            value: Decimal(40 * SCALE),
+                                        },
+                                        EvidenceChange::Validity {
+                                            binding_id: 1,
+                                            valid_until_ms: 6000,
+                                            reason: None,
+                                        },
+                                    ],
+                                },
+                                NormalizedTransaction {
+                                    number: 6,
+                                    at_ms: if early_gap { 2501 } else { 3501 },
+                                    changes: vec![EvidenceChange::Observation {
+                                        binding_id: 1,
+                                        observation_number: 2,
+                                        value: Decimal(60 * SCALE),
+                                    }],
+                                },
+                            ],
+                            coverage: (1..=2)
+                                .map(|binding_id| CoverageFact {
+                                    binding_id,
+                                    start_ms: 0,
+                                    end_ms: 5000,
+                                })
+                                .collect(),
+                            current_admission: Admission::Allowed,
+                        })
+                        .unwrap();
+                        let mut objective = ObjectiveView {
+                            market_id: "m".into(),
+                            requested_quantity: 10,
+                            confirmed_quantity: 0,
+                            locked_side: None,
+                            attempt_state: AttemptState::None,
+                            safeguards: Safeguards {
+                                allowed: true,
+                                yes: PriceRange {
+                                    minimum: Decimal(0),
+                                    maximum: Decimal(50 * SCALE),
+                                },
+                                no: PriceRange {
+                                    minimum: Decimal(0),
+                                    maximum: Decimal(50 * SCALE),
+                                },
+                            },
+                        };
+                        let mut actions = 0;
+                        MAX_SLICE_WORK.with(|n| n.set(0));
+                        loop {
+                            let result = if cooperative {
+                                e.process_slice_until_actionable(
+                                    SliceControl::Continue,
+                                    Some(objective.clone()),
+                                )
+                            } else {
+                                e.process_slice(SliceControl::Continue, Some(objective.clone()))
+                            };
+                            match result {
+                                SliceResult::Pending { .. } => (),
+                                SliceResult::Actionable(d) => {
+                                    actions += 1;
+                                    assert_eq!(
+                                        d.evaluated_through_ms,
+                                        if rolling { 1627 } else { 2002 }
+                                    );
+                                    assert_eq!(
+                                        d.candidate.as_ref().unwrap().ask.price,
+                                        Decimal(40 * SCALE)
+                                    );
+                                    objective.confirmed_quantity = 1;
+                                    objective.locked_side = Some(Side::Yes);
+                                    objective.attempt_state = AttemptState::Finished;
+                                }
+                                SliceResult::Complete(d) => {
+                                    assert!(d.candidate.is_none());
+                                    break;
+                                }
+                                other => panic!("{other:?}"),
+                            }
+                        }
+                        maximum = maximum.max(MAX_SLICE_WORK.with(|n| n.get()));
+                        assert_eq!(actions, usize::from(cooperative && !early_gap));
+                    });
+                    assert!(peak <= RESERVE, "peak={peak}");
+                }
+            }
+        }
+        assert!(maximum <= 4096);
+        eprintln!("intermediate purchase maximum actual slice work plus library bound={maximum}");
+    }
+
     #[test]
     fn source_constructor_rejects_oversized_identity_before_allocating_a_copy() {
         let text = r#"{"format":2,"name":"Constructor admission","inputs":[{"id":"price","source":"coinbase","instrument":"btc_usd","field":"last_trade","unit":"usd_per_btc"}],"purchase_options":[{"id":"buy","side":{"type":"fixed","side":"yes"},"when":{"type":"compare","left":{"reference":"price"},"comparison":"greater_than","right":{"value":"1","unit":"usd_per_btc"}}}]}"#;

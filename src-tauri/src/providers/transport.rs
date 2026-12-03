@@ -644,8 +644,22 @@ pub(super) async fn send_control<S: tokio::io::AsyncRead + tokio::io::AsyncWrite
 }
 
 impl Transport {
-    /// One owned provider future services both halves; normal control wakeups never cancel reads.
+    #[cfg(test)]
     pub(super) async fn serve(
+        &self,
+        connection: Connection,
+        controls: &mut mpsc::Receiver<Control>,
+        intake: mpsc::Sender<Intake>,
+        tokens: [metten_engine::sources::StreamToken; 6],
+        stop: watch::Receiver<bool>,
+        progress: Option<watch::Sender<Progress>>,
+    ) -> Result<(), Failure> {
+        self.serve_tracked(connection, controls, intake, tokens, stop, progress, None)
+            .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    /// One owned provider future services both halves; normal control wakeups never cancel reads.
+    pub(super) async fn serve_tracked(
         &self,
         mut connection: Connection,
         controls: &mut mpsc::Receiver<Control>,
@@ -653,6 +667,7 @@ impl Transport {
         tokens: [metten_engine::sources::StreamToken; 6],
         mut stop: watch::Receiver<bool>,
         progress: Option<watch::Sender<Progress>>,
+        paper: Option<Arc<std::sync::Mutex<source::Paper>>>,
     ) -> Result<(), Failure> {
         if let Some(progress) = &progress {
             progress.send_modify(|state| {
@@ -708,6 +723,13 @@ impl Transport {
                     })?;
                 match message {
                     Message::Text(text) => {
+                        let (tracked, received_at) = match &paper {
+                            Some(paper) => {
+                                let (guard, at) = source::PaperReceipt::begin(paper)?;
+                                (Some(guard), at)
+                            }
+                            None => (None, Instant::now()),
+                        };
                         {
                             let mut budget = self.budgets[provider.index()]
                                 .lock()
@@ -722,8 +744,9 @@ impl Transport {
                             &read_fence,
                             self.memory
                                 .finish_receive(text.as_bytes().to_vec(), charge)?,
-                            Instant::now(),
+                            received_at,
                         );
+                        item.paper_receipt = tracked;
                         item.source_tokens = Some(receipt_tokens);
                         item.progress = progress.clone();
                         item.retry = Some(self.retries[provider.index()].clone());

@@ -73,7 +73,7 @@ export function paperFailure(failure: unknown): string {
     coinbase_disconnected: 'This strategy reads Coinbase. Connect Coinbase in Sources first.', kraken_disconnected: 'This strategy reads Kraken. Connect Kraken in Sources first.',
     settlement_reference_unavailable: 'Observed paper cannot supply the market settlement reference. Choose a version that does not read it.',
     kraken_history_unavailable: 'Kraken supplies only its latest price, not history. Choose a version without a Kraken lookback.',
-    market_capacity: 'This version reads too many inputs per market for observed paper to keep at least four markets between restarts. Choose a version with fewer market inputs.',
+    market_capacity: 'This version reads too many inputs to prepare the current and next markets together. Choose a version with fewer market inputs.',
     sources_unavailable: 'Observed market data is unavailable in this workspace.',
     input_conflict: 'Conflicting paper input was refused. Purchases are stopped.', input_gap: 'A required paper input is missing. Purchases are stopped.', quitting: 'The application is stopping.',
   };

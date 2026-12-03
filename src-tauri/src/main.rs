@@ -970,7 +970,7 @@ fn main() {
             #[cfg(target_os = "macos")]
             {
                 let app = app.handle().clone();
-                paper.observe = Some(std::sync::Arc::new(move |wanted: Option<&[String]>| {
+                paper.observe = Some(std::sync::Arc::new(move |wanted| {
                     let workspace = app.state::<Workspace>();
                     let handle = workspace.source_handle.lock().ok()?;
                     let view = handle.as_ref()?.latest.borrow().clone()?;

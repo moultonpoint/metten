@@ -804,3 +804,59 @@ execution was verified, usage was not exposed. Their last verdict remains
 CHANGES. S14/S15 are corrected and locally checked but lack independent
 approval on this final behavior. The next decision is one additional focused
 Sol round or an open/unmerged handback. No new round, push or merge has occurred.
+
+#### Owner-authorized focused round 6
+
+The owner selected "Allow one focused review" after the five-round budget
+ended. This authorizes exactly one additional GPT-6.2 Sol review on Max, limited
+to the S14/S15 corrections, then continuation through CI and merge if the full
+gate passes. Local candidate is 7a7befd7ad7e3a705d3d7fe21933785e5f227924;
+it differs from the checked 7126244a source only in final verification prose.
+No new behavior or broader review scope is authorized by this extension.
+Fresh discovery at 2026-12-04T02:38:19Z still returned main at 600873a;
+published guidance is unchanged and its pinned reads are reused.
+
+Round 6 returned CHANGES on 7a7befd. GPT-6.2 Sol on Max independently ran all
+19 source cases and four loopback provider cases; all 23 passed. S15 was
+resolved. S14 remained open: a rebase just before close could leave unexpired
+descriptors on the old clock, then a handshake crossing that close could make
+the first metadata read terminal. The reviewer traced this case but did not
+execute it. Its consulted guidance was complete and no source edits occurred.
+
+The remaining premise is explicit: an unexpired descriptor can stay in the old
+coordinates until revalidation. The lead is checking it directly by asserting
+that a rebase preserves every retained market's original UTC opening/close in
+both clock directions, and by delaying the existing reconnect context four
+seconds across the close before starting the real metadata task. These extend
+the existing controlled checks; no broader feature is added. The owner-approved
+sixth review is spent and is not approval to push or merge.
+
+Both checks failed on the reviewed behavior: the retained UTC times moved by
+65 seconds, and the four-second handshake case made metadata terminal. The
+correction removes the expiry-only filter. Both retained descriptors move to
+the new clock before publication, ordered by opening and reversed when moving
+later so each replacement preserves the existing overlap check. The existing
+Advance then retires whichever markets have closed. This preserves the original
+UTC opening and close for every retained market, including those that close
+during the handshake; it adds no API, persistent state or validation exception.
+All 20 debug source cases pass, including the invariant in both clock directions,
+the before-close/after-close cases and the slow-work control. Final complete
+native, Clippy and packaged checks are pending on this correction.
+
+Final local correction proof: native release passed 195 tests (one existing
+Keychain case ignored), and whole-workspace/all-target Clippy with warnings
+denied passed on exported tree 0d188e4378c361883ad181f4c68d3018f3425410.
+Formatting and staged whitespace pass. The unchanged engine, frontend, Python
+and bounded GUI evidence above is reused; no new GUI, physical wake or
+authenticated-feed claim is made. The app rebuilt and all nine synthetic
+headless checks passed, with actual process exit and owned-workspace cleanup.
+Executable SHA256:
+b63fcfa5c6dfcad13e13afa0f0ec22164532894f84bb45402c23f28d0e0304db.
+
+Fresh default discovery at 2026-12-04T02:58:58Z still returned main at 600873a;
+the pinned guidance is unchanged. The lead reviewed the final diff. The runtime
+correction only removes the expiry filter and orders the two existing slots;
+the added code is primarily the failing-before/passing-after timing case and
+the UTC invariant in the existing clock test. S15 retains its round-6 resolved
+disposition. S14 is locally corrected and tested, with independent approval
+still outstanding. No seventh review, correction push or merge has occurred.

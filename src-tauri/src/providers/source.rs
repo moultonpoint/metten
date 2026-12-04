@@ -1832,16 +1832,20 @@ impl SourceWorker {
         if let Some(epoch) = loss.epoch
             && epoch != self.epoch_utc_ms
         {
-            // Retire closes in their original UTC coordinates before revalidation can ask for them.
+            // Preserve UTC schedules; move away from the other slot first to avoid overlap.
             let shift = self
                 .epoch_utc_ms
                 .checked_sub(epoch)
                 .ok_or(Failure::Unavailable)?;
-            let markets = self
+            let mut markets = self
                 .state
                 .snapshot(at)
                 .map_err(|_| Failure::Protocol)?
                 .markets;
+            markets.sort_by_key(|market| market.descriptor.open_ms);
+            if shift > 0 {
+                markets.reverse();
+            }
             for market in markets {
                 let mut replacement = market.descriptor.clone();
                 replacement.open_ms = replacement
@@ -1852,9 +1856,6 @@ impl SourceWorker {
                     .close_ms
                     .checked_add(shift)
                     .ok_or(Failure::Unavailable)?;
-                if i128::from(replacement.close_ms) > i128::from(at) {
-                    continue;
-                }
                 self.state
                     .apply(source_envelope(
                         at,
@@ -3725,6 +3726,18 @@ mod tests {
             let mut worker = paper_worker();
             worker.epoch_utc_ms += shift;
             let stale = worker.snapshot(0).unwrap();
+            let expected_utc: Vec<_> = stale
+                .snapshot
+                .markets
+                .iter()
+                .map(|market| {
+                    (
+                        market.descriptor.market_id.clone(),
+                        stale.epoch_utc_ms + market.descriptor.open_ms,
+                        stale.epoch_utc_ms + market.descriptor.close_ms,
+                    )
+                })
+                .collect();
             for wanted in [None, Some(&[][..])] {
                 assert!(
                     matches!(stale.paper_frame(wanted), Err(Failure::Stopped)),
@@ -3739,7 +3752,24 @@ mod tests {
             });
             worker.observe_schedule_loss(at).unwrap();
             let before = utc_now_ms().unwrap();
-            let fresh = worker.snapshot(at).unwrap().paper_frame(Some(&[])).unwrap();
+            let current = worker.snapshot(at).unwrap();
+            let actual_utc: Vec<_> = current
+                .snapshot
+                .markets
+                .iter()
+                .map(|market| {
+                    (
+                        market.descriptor.market_id.clone(),
+                        current.epoch_utc_ms + market.descriptor.open_ms,
+                        current.epoch_utc_ms + market.descriptor.close_ms,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                actual_utc, expected_utc,
+                "clock rebase moved a retained market's UTC times: {shift}"
+            );
+            let fresh = current.paper_frame(Some(&[])).unwrap();
             assert!((before..=utc_now_ms().unwrap()).contains(&fresh.read_utc));
             assert!(fresh.seeds.is_empty(), "rebase retained old prices");
             assert!(matches!(stale.paper_frame(None), Err(Failure::Stopped)));
@@ -4361,18 +4391,35 @@ mod tests {
     /// reference that read returns is shown.
     #[tokio::test]
     async fn result_reads_and_floor_strike_rereads_are_ordinary_metadata_work() {
-        metadata_roundtrip(false, false).await;
+        metadata_roundtrip(MetadataTiming::Ordinary).await;
     }
     #[tokio::test]
     async fn metadata_reconnect_rebases_an_already_stale_anchor() {
-        metadata_roundtrip(true, false).await;
+        metadata_roundtrip(MetadataTiming::StaleAnchor).await;
     }
     #[tokio::test]
     async fn metadata_wake_across_close_retires_the_old_market_before_revalidation() {
-        metadata_roundtrip(true, true).await;
+        metadata_roundtrip(MetadataTiming::AfterClose).await;
     }
-    async fn metadata_roundtrip(stale_anchor: bool, across_close: bool) {
+    #[tokio::test]
+    async fn metadata_rebase_before_close_keeps_expiry_correct_through_handshake() {
+        metadata_roundtrip(MetadataTiming::DuringHandshake).await;
+    }
+    #[derive(Clone, Copy)]
+    enum MetadataTiming {
+        Ordinary,
+        StaleAnchor,
+        AfterClose,
+        DuringHandshake,
+    }
+    async fn metadata_roundtrip(timing: MetadataTiming) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let stale_anchor = !matches!(timing, MetadataTiming::Ordinary);
+        let across_close = matches!(
+            timing,
+            MetadataTiming::AfterClose | MetadataTiming::DuringHandshake
+        );
+        let before_close = matches!(timing, MetadataTiming::DuringHandshake);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let transport = Arc::new(transport::Transport::controlled(
             listener.local_addr().unwrap(),
@@ -4384,12 +4431,13 @@ mod tests {
             worker.epoch_utc_ms -= 65_000;
         }
         if across_close {
-            worker.epoch -= Duration::from_millis(890_000);
-            worker.epoch_utc_ms -= 890_000;
+            let elapsed = if before_close { 833_000 } else { 890_000 };
+            worker.epoch -= Duration::from_millis(elapsed);
+            worker.epoch_utc_ms -= elapsed as i64;
         }
         let epoch = worker.epoch_utc_ms;
         assert_eq!(discovery::utc_ms(&iso(epoch)), Ok(epoch));
-        let clock = (worker.epoch, epoch);
+        let mut clock = (worker.epoch, epoch);
         let peer = tokio::spawn(async move {
             while let Ok(Ok((mut socket, _))) =
                 tokio::time::timeout(Duration::from_secs(20), listener.accept()).await
@@ -4474,6 +4522,22 @@ mod tests {
                 .unwrap()
                 .paper_frame(Some(&[("KXBTC15M-OLD".to_owned(), epoch - 60_000)]))
                 .unwrap();
+        }
+        if before_close {
+            let mut latest = handle.latest.clone();
+            let (_stop, mut stopped) = watch::channel(false);
+            let rebased = connection_view(&mut latest, &mut stopped)
+                .await
+                .unwrap()
+                .epoch_utc_ms;
+            // The handshake starts before the original close and finishes four seconds later.
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let connected = connection_view(&mut latest, &mut stopped).await.unwrap();
+            assert_eq!(
+                connected.epoch_utc_ms, rebased,
+                "the handshake required an unrelated second rebase"
+            );
+            clock = (connected.epoch, connected.epoch_utc_ms);
         }
         let (latest, command) = (handle.latest.clone(), handle.command.clone());
         let (stop, stopped) = watch::channel(false);

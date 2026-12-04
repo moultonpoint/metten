@@ -774,30 +774,33 @@ impl Recorder {
                 {
                     return Err(Failure::new("input_conflict"));
                 }
-                let mut statement=self.connection.prepare("SELECT source_market_id,source_contract_id,series_id,open_utc_ms-(SELECT go_utc_ms FROM paper_runs WHERE run_id=?1),close_utc_ms-(SELECT go_utc_ms FROM paper_runs WHERE run_id=?1) FROM paper_markets WHERE run_id=?1 ORDER BY paper_market_id").map_err(paper_storage)?;
-                let saved = statement
-                    .query_map([id], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, i64>(3)?,
-                            r.get::<_, i64>(4)?,
-                        ))
-                    })
-                    .map_err(paper_storage)?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(paper_storage)?;
-                if saved.len() != start.markets.len()
-                    || saved.iter().zip(&start.markets).any(|(saved, market)| {
-                        saved.0 != market.market_id
-                            || saved.1 != market.contract_id
-                            || saved.2 != market.series_id
-                            || saved.3 != market.open_ms
-                            || saved.4 != market.close_ms
-                    })
-                {
-                    return Err(Failure::new("input_conflict"));
+                // An observed run's markets were discovered after Go, so its Go names none.
+                if start.scenario_revision != crate::paper::OBSERVED_REVISION {
+                    let mut statement=self.connection.prepare("SELECT source_market_id,source_contract_id,series_id,open_utc_ms-(SELECT go_utc_ms FROM paper_runs WHERE run_id=?1),close_utc_ms-(SELECT go_utc_ms FROM paper_runs WHERE run_id=?1) FROM paper_markets WHERE run_id=?1 ORDER BY paper_market_id").map_err(paper_storage)?;
+                    let saved = statement
+                        .query_map([id], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, i64>(3)?,
+                                r.get::<_, i64>(4)?,
+                            ))
+                        })
+                        .map_err(paper_storage)?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .map_err(paper_storage)?;
+                    if saved.len() != start.markets.len()
+                        || saved.iter().zip(&start.markets).any(|(saved, market)| {
+                            saved.0 != market.market_id
+                                || saved.1 != market.contract_id
+                                || saved.2 != market.series_id
+                                || saved.3 != market.open_ms
+                                || saved.4 != market.close_ms
+                        })
+                    {
+                        return Err(Failure::new("input_conflict"));
+                    }
                 }
                 return self.paper_summary(id);
             }
@@ -844,6 +847,21 @@ impl Recorder {
         }
         tx.commit().map_err(paper_storage)?;
         self.paper_summary(id)
+    }
+
+    /// Records a market an observed run discovered. Re-registering the same identity is a no-op.
+    pub(crate) fn paper_register_market(
+        &mut self,
+        run: i64,
+        market: &crate::strategy::MarketDescriptor,
+    ) -> Result<(), crate::paper::Failure> {
+        let tx = self.connection.transaction().map_err(paper_storage)?;
+        tx.execute("INSERT INTO paper_markets(run_id,source_market_id,source_contract_id,series_id,open_utc_ms,close_utc_ms,close_day,reason,summary) SELECT ?1,?2,?3,?4,go_utc_ms+?5,go_utc_ms+?6,(go_utc_ms+?6)/86400000,'prepared','{}' FROM paper_runs WHERE run_id=?1 ON CONFLICT(run_id,source_market_id) DO NOTHING",params![run,market.market_id,market.contract_id,market.series_id,market.open_ms,market.close_ms]).map_err(paper_storage)?;
+        let same: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM paper_markets m JOIN paper_runs r USING(run_id) WHERE m.run_id=?1 AND m.source_market_id=?2 AND m.source_contract_id=?3 AND m.series_id=?4 AND m.open_utc_ms=r.go_utc_ms+?5 AND m.close_utc_ms=r.go_utc_ms+?6)",params![run,market.market_id,market.contract_id,market.series_id,market.open_ms,market.close_ms],|r|r.get(0)).map_err(paper_storage)?;
+        if !same {
+            return Err(crate::paper::Failure::new("input_conflict"));
+        }
+        tx.commit().map_err(paper_storage)
     }
 
     pub(crate) fn paper_begin_input(
@@ -939,6 +957,29 @@ impl Recorder {
         self.paper_summary(run)
     }
 
+    pub(crate) fn paper_restore_disputes(&mut self) -> Result<(), crate::paper::Failure> {
+        // Preserve identifiable old disputes before recovery can replace errors or receipts.
+        // Prefer the exact receipt identity; hold ambiguous deferreds only without a known dispute.
+        self.connection.execute(
+            "WITH conflicts AS MATERIALIZED (
+                SELECT r.run_id,r.error_code,
+                  json_extract(coalesce(r.pending_receipt,
+                    CASE WHEN r.completed_result='interrupted' THEN r.completed_receipt END),
+                    '$[5][1].source_market_id') AS source_market_id,
+                  EXISTS(SELECT 1 FROM paper_markets known
+                         WHERE known.run_id=r.run_id AND known.reason='report_conflict') AS known
+                FROM paper_runs r WHERE r.scenario_revision=?1
+                  AND r.error_code IN ('report_conflict','input_conflict'))
+             UPDATE paper_markets AS m SET reason='report_conflict',evidence_revision=evidence_revision+1
+             WHERE m.reason!='report_conflict' AND json_extract(m.summary,'$.deferred_final_ms') IS NOT NULL
+               AND EXISTS(SELECT 1 FROM conflicts c WHERE c.run_id=m.run_id
+                 AND (c.source_market_id=m.source_market_id
+                   OR (c.source_market_id IS NULL AND c.error_code='report_conflict' AND NOT c.known)))",
+            [crate::paper::OBSERVED_REVISION],
+        ).map_err(paper_storage)?;
+        Ok(())
+    }
+
     pub(crate) fn paper_stop_all(&mut self) -> Result<(), crate::paper::Failure> {
         let active: bool = self
             .connection
@@ -963,7 +1004,7 @@ fn paper_qualification(
     version: i64,
     opening_utc_ms: Option<i64>,
 ) -> Result<Option<crate::paper::Qualification>, crate::paper::Failure> {
-    use crate::paper::{LEARNING_SCENARIO_REVISION, SIMULATION_MODEL};
+    use crate::paper::{OBSERVED_REVISION, SIMULATION_MODEL};
     // Reconciliation can dispute the dispatched attempt before the settlement input runs.
     // If both records could explain the conflict, exclude both markets.
     db.query_row(
@@ -978,8 +1019,9 @@ fn paper_qualification(
                  CASE WHEN r.completed_result='interrupted' THEN r.completed_receipt END),
                  '$[5][1].source_market_id')
          WHERE r.strategy_version_id=?1 AND p.scope IS NOT 0
-           AND r.simulation_model=?2 AND r.scenario_revision!=?3 AND s.held_quantity>0
+           AND r.simulation_model=?2 AND r.scenario_revision=?3 AND s.held_quantity>0
            AND (?4 IS NULL OR s.effective_virtual_ms<=?4-r.go_utc_ms)
+           AND m.reason!='report_conflict'
            AND disputed.paper_market_id IS NOT m.paper_market_id
            AND (r.error_code IS NOT 'report_conflict' OR disputed.paper_market_id IS NOT NULL
                 OR EXISTS(SELECT 1 FROM paper_attempts a
@@ -988,7 +1030,7 @@ fn paper_qualification(
                           WHERE a.paper_market_id=m.paper_market_id
                             AND a.state IN ('intent','dispatched','unknown'))
          ORDER BY r.run_id,m.paper_market_id LIMIT 1",
-        params![version, SIMULATION_MODEL, LEARNING_SCENARIO_REVISION, opening_utc_ms],
+        params![version, SIMULATION_MODEL, OBSERVED_REVISION, opening_utc_ms],
         |r| {
             let amount = |i| r.get::<_, Option<i64>>(i).map(|value| value.map(|n| n.to_string()));
             Ok(crate::paper::Qualification {
@@ -1016,13 +1058,13 @@ fn record_transition_boundary(
     run: i64,
     market: &str,
 ) -> Result<(), crate::paper::Failure> {
-    use crate::paper::{LEARNING_SCENARIO_REVISION, SIMULATION_MODEL};
+    use crate::paper::{OBSERVED_REVISION, SIMULATION_MODEL};
     let target = db
         .query_row(
             "SELECT r.strategy_version_id,m.paper_market_id,m.open_utc_ms,m.close_day
          FROM paper_runs r JOIN paper_markets m USING(run_id)
          WHERE r.run_id=?1 AND m.source_market_id=?2
-           AND r.simulation_model=?3 AND r.scenario_revision!=?4
+           AND r.simulation_model=?3 AND r.scenario_revision=?4
            AND r.auto_transition=1 AND r.transition_market_id IS NULL AND r.error_code IS NULL
            AND r.control_state='active'
            AND NOT EXISTS(SELECT 1 FROM paper_attempts a
@@ -1031,7 +1073,7 @@ fn record_transition_boundary(
                           (a.state IN ('intent','dispatched','unknown')
                            OR (a.paper_market_id!=m.paper_market_id
                              AND a.state IN ('full','partial') AND s.settlement_id IS NULL)))",
-            params![run, market, SIMULATION_MODEL, LEARNING_SCENARIO_REVISION],
+            params![run, market, SIMULATION_MODEL, OBSERVED_REVISION],
             |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -1063,7 +1105,13 @@ fn paper_storage(_: rusqlite::Error) -> crate::paper::Failure {
 fn settlement_conflict(
     tx: rusqlite::Transaction<'_>,
     run: i64,
+    market: Option<&str>,
 ) -> Result<(), crate::paper::Failure> {
+    if let Some(market) = market {
+        tx.execute("UPDATE paper_markets SET reason='report_conflict',evidence_revision=evidence_revision+1
+                    WHERE run_id=?1 AND source_market_id=?2 AND reason!='report_conflict'",
+                   params![run,market]).map_err(paper_storage)?;
+    }
     let recorded = tx
         .execute(
             "UPDATE paper_runs SET control_state='unresolved',error_code='report_conflict',
@@ -1221,7 +1269,7 @@ impl Recorder {
         let tx = self.connection.transaction().map_err(paper_storage)?;
         let changed=tx.execute("UPDATE paper_attempts SET interrupted=?3 WHERE run_id=?1 AND attempt_id=?2 AND interrupted IS NULL AND state IN ('intent','dispatched','unknown')",params![run,attempt,cause]).map_err(paper_storage)?;
         if changed == 1 {
-            tx.execute("UPDATE paper_markets SET reason='checking_purchase',evidence_revision=evidence_revision+1 WHERE paper_market_id=(SELECT paper_market_id FROM paper_attempts WHERE attempt_id=?1)",[attempt]).map_err(paper_storage)?;
+            tx.execute("UPDATE paper_markets SET reason=CASE WHEN reason='report_conflict' THEN reason ELSE 'checking_purchase' END,evidence_revision=evidence_revision+1 WHERE paper_market_id=(SELECT paper_market_id FROM paper_attempts WHERE attempt_id=?1)",[attempt]).map_err(paper_storage)?;
             tx.execute(
                 "UPDATE paper_runs SET revision=revision+1 WHERE run_id=?1",
                 [run],
@@ -1314,7 +1362,7 @@ impl Recorder {
         // A stopped run whose last uncertain purchase is now confirmed is simply stopped, and the
         // failure that left it unresolved is no longer current.
         tx.execute("UPDATE paper_runs SET cash=cash-?2,reserved=reserved-?3,control_state=CASE WHEN control_state='unresolved' AND NOT EXISTS(SELECT 1 FROM paper_attempts WHERE run_id=?1 AND state IN ('intent','dispatched','unknown')) THEN 'stopped' ELSE control_state END,error_code=CASE WHEN control_state='unresolved' AND NOT EXISTS(SELECT 1 FROM paper_attempts WHERE run_id=?1 AND state IN ('intent','dispatched','unknown')) THEN NULL ELSE error_code END,revision=revision+1 WHERE run_id=?1",params![run,debit,reservation]).map_err(paper_storage)?;
-        tx.execute("UPDATE paper_markets SET evidence_revision=evidence_revision+1,reason=CASE (SELECT coalesce(sum(a.filled_quantity),0) FROM paper_attempts a WHERE a.paper_market_id=paper_markets.paper_market_id AND a.state IN ('full','partial')) WHEN 0 THEN CASE WHEN EXISTS(SELECT 1 FROM paper_attempts a WHERE a.paper_market_id=paper_markets.paper_market_id AND a.state='zero') THEN 'insufficient_quantity' ELSE 'canceled_before_dispatch' END WHEN (SELECT quantity FROM paper_runs WHERE run_id=?1) THEN 'confirmed_full_fill_pending_settlement' ELSE 'confirmed_partial_fill_pending_settlement' END WHERE run_id=?1 AND paper_market_id=(SELECT paper_market_id FROM paper_attempts WHERE attempt_id=?2)",params![run,attempt]).map_err(paper_storage)?;
+        tx.execute("UPDATE paper_markets SET evidence_revision=evidence_revision+1,reason=CASE WHEN reason='report_conflict' THEN reason ELSE CASE (SELECT coalesce(sum(a.filled_quantity),0) FROM paper_attempts a WHERE a.paper_market_id=paper_markets.paper_market_id AND a.state IN ('full','partial')) WHEN 0 THEN CASE WHEN EXISTS(SELECT 1 FROM paper_attempts a WHERE a.paper_market_id=paper_markets.paper_market_id AND a.state='zero') THEN 'insufficient_quantity' ELSE 'canceled_before_dispatch' END WHEN (SELECT quantity FROM paper_runs WHERE run_id=?1) THEN 'confirmed_full_fill_pending_settlement' ELSE 'confirmed_partial_fill_pending_settlement' END END WHERE run_id=?1 AND paper_market_id=(SELECT paper_market_id FROM paper_attempts WHERE attempt_id=?2)",params![run,attempt]).map_err(paper_storage)?;
         tx.commit().map_err(paper_storage)?;
         Ok(())
     }
@@ -1472,6 +1520,17 @@ impl Recorder {
             return Err(Failure::new("range"));
         }
         let tx = self.connection.transaction().map_err(paper_storage)?;
+        let disputed: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM paper_markets
+            WHERE run_id=?1 AND source_market_id=?2 AND reason='report_conflict')",
+                params![run, entry.source_market_id],
+                |row| row.get(0),
+            )
+            .map_err(paper_storage)?;
+        if disputed {
+            return Ok(());
+        }
         let received: Option<i64> = tx
             .query_row(
                 "SELECT json_extract(summary,'$.deferred_final_ms') FROM paper_markets
@@ -1486,17 +1545,60 @@ impl Recorder {
         if (at as u64) < entry.available_ms {
             return Err(Failure::new("range"));
         }
-        let manifest: String = tx
+        let (manifest, revision): (String, String) = tx
             .query_row(
-                "SELECT settlement_manifest FROM paper_runs WHERE run_id=?1",
+                "SELECT settlement_manifest,scenario_revision FROM paper_runs WHERE run_id=?1",
                 [run],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(paper_storage)?;
         let manifest: Vec<crate::paper::SettlementManifestEntry> =
             serde_json::from_str(&manifest).map_err(|_| Failure::new("storage"))?;
-        if !manifest.contains(entry) {
-            return settlement_conflict(tx, run);
+        // An observed run without a manifest settles from final results read after close.
+        let supplied = manifest.is_empty() && revision == crate::paper::OBSERVED_REVISION;
+        if !supplied && !manifest.contains(entry) {
+            return settlement_conflict(tx, run, None);
+        }
+        if supplied {
+            let matches: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM paper_markets m JOIN paper_runs r USING(run_id)
+                 WHERE m.run_id=?1 AND m.source_market_id=?2 AND m.source_contract_id=?3
+                 AND m.close_utc_ms-r.go_utc_ms=?4)",
+                    params![
+                        run,
+                        entry.source_market_id,
+                        entry.source_contract_id,
+                        i64::try_from(entry.close_ms).map_err(|_| Failure::new("range"))?
+                    ],
+                    |row| row.get(0),
+                )
+                .map_err(paper_storage)?;
+            if !matches {
+                return Ok(());
+            }
+        }
+        // A result conflicting with one already waiting for a purchase check is never chosen.
+        let waiting: Option<String> = tx
+            .query_row(
+                "SELECT json_extract(summary,'$.deferred_entry') FROM paper_markets
+                 WHERE run_id=?1 AND source_market_id=?2",
+                params![run, entry.source_market_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(paper_storage)?
+            .flatten();
+        let encoded = serde_json::to_string(entry).map_err(|_| Failure::new("range"))?;
+        // A re-read of the same outcome is not a conflict, whenever it was read.
+        if supplied && let Some(waiting) = waiting {
+            let waiting: crate::paper::SettlementManifestEntry =
+                serde_json::from_str(&waiting).map_err(|_| Failure::new("storage"))?;
+            if (&waiting.outcome_id, waiting.winning_side)
+                != (&entry.outcome_id, entry.winning_side)
+            {
+                return settlement_conflict(tx, run, Some(&entry.source_market_id));
+            }
         }
         let existing:Option<(String,String)>=tx.query_row("SELECT s.outcome_id,s.winning_side FROM paper_settlements s JOIN paper_markets m USING(run_id,paper_market_id) WHERE s.run_id=?1 AND m.source_market_id=?2",params![run,entry.source_market_id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(paper_storage)?;
         let winner = if entry.winning_side == crate::strategy::Side::Yes {
@@ -1508,22 +1610,22 @@ impl Recorder {
             return if id == entry.outcome_id && side == winner {
                 Ok(())
             } else {
-                settlement_conflict(tx, run)
+                settlement_conflict(tx, run, Some(&entry.source_market_id))
             };
         }
         // The final holding is unknown while a purchase is checked; settle it once it is known.
         let checking:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM paper_attempts a JOIN paper_markets m USING(run_id,paper_market_id) WHERE m.run_id=?1 AND m.source_market_id=?2 AND a.state IN ('intent','dispatched','unknown'))",params![run,entry.source_market_id],|r|r.get(0)).map_err(paper_storage)?;
         if checking {
             tx.execute(
-                "UPDATE paper_markets SET summary=json_set(summary,'$.deferred_final_ms',coalesce(json_extract(summary,'$.deferred_final_ms'),?3))
+                "UPDATE paper_markets SET summary=json_set(summary,'$.deferred_final_ms',coalesce(json_extract(summary,'$.deferred_final_ms'),?3),'$.deferred_entry',?4)
                  WHERE run_id=?1 AND source_market_id=?2",
-                params![run, entry.source_market_id, at],
+                params![run, entry.source_market_id, at, encoded],
             )
             .map_err(paper_storage)?;
             return tx.commit().map_err(paper_storage);
         }
         tx.execute(
-            "UPDATE paper_markets SET summary=json_remove(summary,'$.deferred_final_ms')
+            "UPDATE paper_markets SET summary=json_remove(summary,'$.deferred_final_ms','$.deferred_entry')
              WHERE run_id=?1 AND source_market_id=?2 AND json_extract(summary,'$.deferred_final_ms') IS NOT NULL",
             params![run,entry.source_market_id],
         ).map_err(paper_storage)?;
@@ -1542,7 +1644,7 @@ impl Recorder {
             .checked_sub(cost)
             .and_then(|n| n.checked_sub(fee))
             .ok_or_else(|| Failure::new("range"))?;
-        tx.execute("INSERT INTO paper_settlements(run_id,paper_market_id,outcome_id,outcome_revision,winning_side,effective_virtual_ms,held_quantity,payout,net,close_day) VALUES(?1,?2,?3,'synthetic_final_v1',?4,?5,?6,?7,?8,?9)",params![run,market,entry.outcome_id,winner,at,quantity,payment,net,day]).map_err(paper_storage)?;
+        tx.execute("INSERT INTO paper_settlements(run_id,paper_market_id,outcome_id,outcome_revision,winning_side,effective_virtual_ms,held_quantity,payout,net,close_day) VALUES(?1,?2,?3,?10,?4,?5,?6,?7,?8,?9)",params![run,market,entry.outcome_id,winner,at,quantity,payment,net,day,if supplied {"kalshi_final_v1"} else {"synthetic_final_v1"}]).map_err(paper_storage)?;
         tx.execute("UPDATE paper_runs SET cash=cash+?2,virtual_frontier_ms=max(virtual_frontier_ms,?3),revision=revision+1 WHERE run_id=?1",params![run,payment,at]).map_err(paper_storage)?;
         risk::settled(&tx, run, day, at)?;
         tx.execute(
@@ -1562,9 +1664,10 @@ impl Recorder {
         use crate::paper::{Failure, SettlementManifestEntry};
         let entries = {
             let mut statement = self.connection.prepare(
-                "SELECT r.run_id,m.source_market_id,r.settlement_manifest,r.virtual_frontier_ms
+                "SELECT r.run_id,m.source_market_id,r.settlement_manifest,r.virtual_frontier_ms,json_extract(m.summary,'$.deferred_entry')
                  FROM paper_markets m JOIN paper_runs r USING(run_id)
                  WHERE (?1 IS NULL OR r.run_id=?1) AND json_extract(m.summary,'$.deferred_final_ms') IS NOT NULL
+                 AND m.reason!='report_conflict'
                  AND NOT EXISTS(SELECT 1 FROM paper_attempts a WHERE a.paper_market_id=m.paper_market_id
                                 AND a.state IN ('intent','dispatched','unknown'))",
             ).map_err(paper_storage)?;
@@ -1575,20 +1678,22 @@ impl Recorder {
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, i64>(3)?,
+                        row.get::<_, Option<String>>(4)?,
                     ))
                 })
                 .map_err(paper_storage)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(paper_storage)?
         };
-        for (run, market, manifest, frontier) in entries {
+        for (run, market, manifest, frontier, waiting) in entries {
             let manifest = serde_json::from_str::<Vec<SettlementManifestEntry>>(&manifest)
                 .map_err(|_| Failure::new("storage"))?;
-            let entry = manifest
-                .iter()
-                .find(|entry| entry.source_market_id == market)
-                .ok_or_else(|| Failure::new("storage"))?;
-            self.paper_settle(run, entry, at.max(frontier))?;
+            let entry = match manifest.into_iter().find(|e| e.source_market_id == market) {
+                Some(entry) => entry,
+                None => serde_json::from_str(&waiting.ok_or_else(|| Failure::new("storage"))?)
+                    .map_err(|_| Failure::new("storage"))?,
+            };
+            self.paper_settle(run, &entry, at.max(frontier))?;
         }
         Ok(())
     }
@@ -1617,6 +1722,46 @@ impl Recorder {
         ))
     }
 
+    /// Up to 64 markets of `run` with a confirmed holding and no settlement that closed by
+    /// `through_ms` after Go, oldest first after the market `after`: (market, contract, close ms
+    /// after Go).
+    pub(crate) fn paper_unsettled(
+        &self,
+        run: i64,
+        through_ms: i64,
+        after: Option<&str>,
+    ) -> Result<Vec<(String, String, u64)>, crate::paper::Failure> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT m.source_market_id,m.source_contract_id,m.close_utc_ms-r.go_utc_ms
+                 FROM paper_markets m JOIN paper_runs r USING(run_id)
+                 WHERE m.run_id=?1 AND m.close_utc_ms-r.go_utc_ms<=?2
+                   AND m.paper_market_id>coalesce((SELECT max(paper_market_id) FROM paper_markets
+                                                   WHERE run_id=?1 AND source_market_id=?3),0)
+                   AND EXISTS(SELECT 1 FROM paper_attempts a WHERE a.paper_market_id=m.paper_market_id
+                              AND a.state IN ('full','partial') AND a.filled_quantity>0)
+                   AND NOT EXISTS(SELECT 1 FROM paper_settlements s
+                                  WHERE s.run_id=m.run_id AND s.paper_market_id=m.paper_market_id)
+                 ORDER BY m.paper_market_id LIMIT 64",
+            )
+            .map_err(paper_storage)?;
+        statement
+            .query_map(params![run, through_ms, after], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)?))
+            })
+            .map_err(paper_storage)?
+            .map(|row| {
+                let (market, contract, close) = row.map_err(paper_storage)?;
+                Ok((
+                    market,
+                    contract,
+                    u64::try_from(close).map_err(|_| crate::paper::Failure::new("range"))?,
+                ))
+            })
+            .collect()
+    }
+
     pub(crate) fn paper_has_unconfirmed_purchase(
         &self,
         run: i64,
@@ -1624,9 +1769,12 @@ impl Recorder {
         self.connection.query_row("SELECT EXISTS(SELECT 1 FROM paper_attempts WHERE run_id=?1 AND state IN ('intent','dispatched','unknown'))", [run], |row| row.get(0)).map_err(paper_storage)
     }
 
+    /// Settles a stopped run's confirmed holdings from its manifest or, for an observed run, from
+    /// final results its caller read after close. Missing results leave holdings pending.
     pub(crate) fn paper_check_settlement(
         &mut self,
         run: i64,
+        results: Vec<crate::paper::SettlementManifestEntry>,
     ) -> Result<crate::paper::RunSummary, crate::paper::Failure> {
         use crate::paper::{Failure, SettlementManifestEntry};
         let summary = self.paper_summary(run)?;
@@ -1649,8 +1797,14 @@ impl Recorder {
         }
         let mut entries: Vec<SettlementManifestEntry> =
             serde_json::from_str(&manifest).map_err(|_| Failure::new("storage"))?;
-        if entries.len() > 2 {
+        if entries.len() > 2 || results.len() > 64 {
             return Err(Failure::new("resource_limit"));
+        }
+        if !results.is_empty() {
+            if !entries.is_empty() || summary.scenario_revision != crate::paper::OBSERVED_REVISION {
+                return Err(Failure::new("invalid_request"));
+            }
+            entries = results;
         }
         entries.sort_by_key(|entry| entry.available_ms);
         let live_frontier = risk::settlement_frontier(&self.connection, run)?;
@@ -1670,6 +1824,8 @@ impl Recorder {
                 }
             }
         }
+        // A result that waited for a purchase check settles once incoming results agreed with it.
+        self.paper_apply_deferred(Some(run), 0)?;
         self.paper_summary(run)
     }
 }
@@ -1710,7 +1866,7 @@ impl Recorder {
         before: Option<i64>,
         market: Option<i64>,
     ) -> Result<crate::paper::HistoryPage, crate::paper::Failure> {
-        let mut statement=self.connection.prepare("SELECT m.run_id,m.paper_market_id,m.source_market_id,m.source_contract_id,m.series_id,m.open_utc_ms,m.close_utc_ms,m.close_day,m.reason,r.quantity,CASE WHEN a.state IN ('intent','dispatched','unknown') THEN a.state WHEN c.filled=r.quantity THEN 'full' WHEN c.filled>0 THEN 'partial' ELSE a.state END,coalesce(c.side,a.side),a.price,a.available_millionths,a.intent_virtual_ms,CASE WHEN a.attempt_id IS NOT NULL THEN coalesce(c.filled,0) END,CASE WHEN a.attempt_id IS NOT NULL THEN coalesce(c.cost,0) END,CASE WHEN a.attempt_id IS NOT NULL THEN coalesce(c.fee,0) END,CASE WHEN a.attempt_id IS NOT NULL THEN coalesce(c.cost+c.fee,0) END,s.payout,s.net,s.winning_side,s.effective_virtual_ms,s.recorded_at,r.strategy_version_id,json_extract(m.summary,'$.primary_witness'),coalesce(json_extract(m.summary,'$.more_evidence'),0),json_extract(m.summary,'$.purchase_check'),(SELECT count(*) FROM paper_attempts x WHERE x.paper_market_id=m.paper_market_id),m.participated,json_extract(m.summary,'$.risk_block') FROM paper_markets m JOIN paper_runs r USING(run_id) LEFT JOIN paper_attempts a ON a.attempt_id=(SELECT attempt_id FROM paper_attempts x WHERE x.paper_market_id=m.paper_market_id ORDER BY x.state IN ('intent','unknown','dispatched') DESC,attempt_id DESC LIMIT 1) LEFT JOIN (SELECT paper_market_id,max(side) AS side,sum(filled_quantity) AS filled,sum(cost) AS cost,sum(fee) AS fee FROM paper_attempts WHERE state IN ('full','partial') AND (?1 IS NULL OR run_id=?1) AND (?3 IS NULL OR paper_market_id=?3) GROUP BY paper_market_id) c ON c.paper_market_id=m.paper_market_id LEFT JOIN paper_settlements s USING(run_id,paper_market_id) WHERE (m.participated=1 OR json_extract(m.summary,'$.risk_block')='daily_entry_block') AND (?1 IS NULL OR m.run_id=?1) AND (?2 IS NULL OR m.paper_market_id<?2) AND (?3 IS NULL OR m.paper_market_id=?3) ORDER BY m.paper_market_id DESC LIMIT 51").map_err(paper_storage)?;
+        let mut statement=self.connection.prepare("SELECT m.run_id,m.paper_market_id,m.source_market_id,m.source_contract_id,m.series_id,m.open_utc_ms,m.close_utc_ms,m.close_day,m.reason,r.quantity,CASE WHEN a.state IN ('intent','dispatched','unknown') THEN a.state WHEN c.filled=r.quantity THEN 'full' WHEN c.filled>0 THEN 'partial' ELSE a.state END,coalesce(c.side,a.side),a.price,a.available_millionths,a.intent_virtual_ms,CASE WHEN a.attempt_id IS NOT NULL THEN coalesce(c.filled,0) END,CASE WHEN a.attempt_id IS NOT NULL THEN coalesce(c.cost,0) END,CASE WHEN a.attempt_id IS NOT NULL THEN coalesce(c.fee,0) END,CASE WHEN a.attempt_id IS NOT NULL THEN coalesce(c.cost+c.fee,0) END,s.payout,s.net,s.winning_side,s.effective_virtual_ms,s.recorded_at,r.strategy_version_id,json_extract(m.summary,'$.primary_witness'),coalesce(json_extract(m.summary,'$.more_evidence'),0),json_extract(m.summary,'$.purchase_check'),(SELECT count(*) FROM paper_attempts x WHERE x.paper_market_id=m.paper_market_id),m.participated,json_extract(m.summary,'$.risk_block'),r.scenario_revision FROM paper_markets m JOIN paper_runs r USING(run_id) LEFT JOIN paper_attempts a ON a.attempt_id=(SELECT attempt_id FROM paper_attempts x WHERE x.paper_market_id=m.paper_market_id ORDER BY x.state IN ('intent','unknown','dispatched') DESC,attempt_id DESC LIMIT 1) LEFT JOIN (SELECT paper_market_id,max(side) AS side,sum(filled_quantity) AS filled,sum(cost) AS cost,sum(fee) AS fee FROM paper_attempts WHERE state IN ('full','partial') AND (?1 IS NULL OR run_id=?1) AND (?3 IS NULL OR paper_market_id=?3) GROUP BY paper_market_id) c ON c.paper_market_id=m.paper_market_id LEFT JOIN paper_settlements s USING(run_id,paper_market_id) WHERE (m.participated=1 OR json_extract(m.summary,'$.risk_block')='daily_entry_block') AND (?1 IS NULL OR m.run_id=?1) AND (?2 IS NULL OR m.paper_market_id<?2) AND (?3 IS NULL OR m.paper_market_id=?3) ORDER BY m.paper_market_id DESC LIMIT 51").map_err(paper_storage)?;
         let mut markets = statement
             .query_map(params![run, before, market], |r| {
                 let amount = |i| r.get::<_, Option<i64>>(i).map(|n| n.map(|n| n.to_string()));
@@ -1742,6 +1898,7 @@ impl Recorder {
                     settlement_virtual_ms: amount(22)?,
                     settlement_recorded_at: r.get(23)?,
                     strategy_version_id: r.get::<_, i64>(24)?.to_string(),
+                    scenario_revision: r.get(31)?,
                     primary_witness: r
                         .get::<_, Option<String>>(25)?
                         .map(|s| {

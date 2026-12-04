@@ -25,7 +25,7 @@ impl Stream {
     fn index(self) -> usize {
         self as usize
     }
-    fn source(self) -> Source {
+    pub fn source(self) -> Source {
         match self {
             Self::Book | Self::Trades | Self::Metadata => Source::Kalshi,
             Self::Brti => Source::Brti,
@@ -33,7 +33,7 @@ impl Stream {
             Self::Kraken => Source::Kraken,
         }
     }
-    fn provider(self) -> Provider {
+    pub fn provider(self) -> Provider {
         match self {
             Self::Coinbase => Provider::Coinbase,
             Self::Kraken => Provider::Kraken,
@@ -41,7 +41,7 @@ impl Stream {
         }
     }
 }
-const STREAMS: [Stream; 6] = [
+pub const STREAMS: [Stream; 6] = [
     Stream::Book,
     Stream::Trades,
     Stream::Brti,
@@ -325,6 +325,7 @@ pub struct SourceState {
     market_revision: u64,
     current: Option<String>,
     initial_boundary_emitted: bool,
+    wait_for_data_at_open: bool,
     series_id: Option<String>,
     // Error returns carry no batch; require explicit revocation delivery before more intake.
     revocation_required: u8,
@@ -402,6 +403,17 @@ impl SourceState {
             .collect();
         Self::with_requirements(requirements, &[], &bindings, &[])
     }
+    /// Observed paper monitors a verified exact opening while its required data warms up.
+    pub(crate) fn wait_for_data_at_open(&mut self) {
+        self.wait_for_data_at_open = true;
+    }
+    pub(crate) fn verified_opening(&self, market_id: &str, at_ms: u64) -> bool {
+        self.markets.iter().any(|m| {
+            m.verified
+                && m.descriptor.market_id == market_id
+                && i128::from(m.descriptor.open_ms) == i128::from(at_ms)
+        })
+    }
     pub fn requirements(&self) -> &[SourceRequirement] {
         &self.requirements
     }
@@ -430,6 +442,7 @@ impl SourceState {
             market_revision: 0,
             current: None,
             initial_boundary_emitted: false,
+            wait_for_data_at_open: false,
             series_id: None,
             revocation_required: 0,
             stopped: false,
@@ -636,7 +649,7 @@ impl SourceState {
             i < self.markets.len() && self.preparation(i, at_ms, coverage) == Preparation::Ready
         })
     }
-    fn admission(&self, at_ms: u64) -> Admission {
+    pub(crate) fn admission(&self, at_ms: u64) -> Admission {
         if self.stopped {
             Admission::Blocked("stopped")
         } else if self.markets.iter().any(|m| {
@@ -831,7 +844,8 @@ impl SourceState {
                     let initializes = updates
                         .iter()
                         .any(|u| u.binding.binding_id == fact.binding_id && u.value.is_some());
-                    if b.stream != stream
+                    // One input certifies every heard stream's quiet coverage up to its time.
+                    if self.connections[b.stream.provider() as usize] != Connection::Open
                         || fact.start_ms >= fact.end_ms
                         || fact.end_ms > c.received_through_ms
                         || fact.start_ms < b.recovery_at
@@ -846,11 +860,9 @@ impl SourceState {
                         ids.push(fact.binding_id);
                     }
                 }
-                if !self.initial_boundary_emitted
-                    && updates.is_empty()
-                    && !accepted_coverage.is_empty()
-                {
-                    // Continuous quiet proof preserves readiness; expiry and disjoint history do not.
+                if !self.initial_boundary_emitted && !accepted_coverage.is_empty() {
+                    // Continuous quiet proof preserves readiness, also when it rides on new values;
+                    // expiry (judged before those values apply) and disjoint history do not.
                     let refreshed = self.readiness(c.at_ms, &accepted_coverage);
                     for (i, was_ready) in previous_ready.iter_mut().enumerate() {
                         *was_ready |= refreshed[i]
@@ -1153,13 +1165,17 @@ impl SourceState {
                 let ready = self.preparation(index, c.at_ms, &[]) == Preparation::Ready;
                 let exact =
                     i128::from(c.at_ms) == i128::from(self.markets[index].descriptor.open_ms);
-                let enter = ready
-                    && exact
+                let enter = exact
                     && !self.markets[index].entered
-                    && (self.initial_boundary_emitted
-                        || self.markets[index]
-                            .ready_since
-                            .is_some_and(|at| at < c.at_ms));
+                    && if self.wait_for_data_at_open {
+                        self.markets[index].verified
+                    } else {
+                        ready
+                            && (self.initial_boundary_emitted
+                                || self.markets[index]
+                                    .ready_since
+                                    .is_some_and(|at| at < c.at_ms))
+                    };
                 let changes = if enter {
                     vec![EvidenceChange::MarketBoundary {
                         market_id: market_id.clone(),
@@ -1170,7 +1186,9 @@ impl SourceState {
                 let mut effect = self.effect(c, vec![changes], vec![], &[])?;
                 self.initial_boundary_emitted |= enter;
                 self.markets[index].entered |= enter;
-                if ready && self.current.as_deref() != Some(&market_id) {
+                if (ready || self.wait_for_data_at_open && self.markets[index].verified)
+                    && self.current.as_deref() != Some(&market_id)
+                {
                     self.market_revision = self
                         .market_revision
                         .checked_add(1)

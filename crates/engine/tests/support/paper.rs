@@ -20,6 +20,15 @@ pub(super) fn scenario(version: i64) -> Start {
     .unwrap()
 }
 
+/// An observed Go names no markets and carries no manifest: strip a scripted start's.
+pub(super) fn go(mut start: Start) -> Start {
+    if start.scenario_revision == OBSERVED_REVISION {
+        start.markets.clear();
+        start.settlement_manifest.clear();
+    }
+    start
+}
+
 pub(super) fn saved(engine: &Engine) -> i64 {
     let text = include_str!("../../../../examples/learning.json");
     match engine
@@ -43,14 +52,33 @@ impl<'a> Driver<'a> {
     pub(super) fn start(engine: &'a Engine) -> Self {
         Self::from_start(engine, scenario(saved(engine)))
     }
+    /// Starts `start`. An observed run takes on the start's scripted markets as discovered at
+    /// 0, and settles only from results its test supplies as inputs.
     pub(super) fn from_start(engine: &'a Engine, start: Start) -> Self {
-        let reply = engine.paper_start(start).unwrap();
-        Self {
+        let markets = if start.scenario_revision == OBSERVED_REVISION {
+            start.markets.clone()
+        } else {
+            Vec::new()
+        };
+        let reply = engine.paper_start(go(start)).unwrap();
+        let mut driver = Self {
             engine,
             context: reply.context.unwrap(),
             ordinal: 0,
             summary: reply.summary,
+        };
+        for descriptor in markets {
+            driver.source(
+                0,
+                src::SourceEvent::RegisterMarket {
+                    token: driver.context.tokens[src::Stream::Metadata as usize],
+                    descriptor,
+                    bindings: vec![],
+                    capabilities: vec![],
+                },
+            );
         }
+        driver
     }
     pub(super) fn input(&mut self, at: u64, payload: Payload) -> Input {
         let input = Input {
@@ -150,7 +178,7 @@ impl<'a> Driver<'a> {
             at,
             src::SourceEvent::Update {
                 stream: src::Stream::Book,
-                token: self.context.book_token,
+                token: self.context.tokens[src::Stream::Book as usize],
                 updates,
                 coverage: vec![],
             },
@@ -163,7 +191,7 @@ impl<'a> Driver<'a> {
             0,
             src::SourceEvent::Connection {
                 provider: src::Provider::Kalshi,
-                token: self.context.book_token,
+                token: self.context.tokens[src::Stream::Book as usize],
                 state: src::Connection::Open,
             },
         );
@@ -171,7 +199,7 @@ impl<'a> Driver<'a> {
             self.source(
                 0,
                 src::SourceEvent::Metadata {
-                    token: self.context.metadata_token,
+                    token: self.context.tokens[src::Stream::Metadata as usize],
                     market_id: id.into(),
                     verified: true,
                 },
@@ -223,7 +251,7 @@ impl<'a> Driver<'a> {
             at,
             src::SourceEvent::Update {
                 stream: src::Stream::Book,
-                token: self.context.book_token,
+                token: self.context.tokens[src::Stream::Book as usize],
                 updates,
                 coverage: vec![],
             },

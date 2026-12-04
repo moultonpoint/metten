@@ -18,12 +18,20 @@ pub fn decode(body: &tauri::ipc::InvokeBody) -> Result<Request, Failure> {
     bounded_response(value, 16384)?;
     Ok(request)
 }
+/// Reads the native source owner's latest published facts (`SourceView::paper_frame`): with the
+/// markets whose final results are wanted, the driver's read of every change since its last; with
+/// `None`, a peek that changes nothing. `None` when no sources are running.
+pub type Wanted = (String, i64);
+pub type Observe = Arc<dyn Fn(Option<&[Wanted]>) -> Option<Frame> + Send + Sync>;
 #[derive(Default)]
 pub struct NativePaper {
     stop: Arc<AtomicBool>,
     playback: Option<Playback>,
     manual: bool,
     manual_driver: Option<Driver>,
+    pub observe: Option<Observe>,
+    /// Where the next explicit check's page of unsettled holdings starts.
+    check_cursor: Option<String>,
 }
 struct Playback {
     run_id: i64,
@@ -91,7 +99,8 @@ impl NativePaper {
         &mut self,
         engine: Arc<Engine>,
         reply: &Reply,
-        scenario: Scenario,
+        scenario: Option<Scenario>,
+        go: Option<Frame>,
     ) -> Result<(), Failure> {
         let id = positive_id(&reply.summary.run_id)?;
         if self
@@ -119,14 +128,28 @@ impl NativePaper {
         let stopped = stop.clone();
         let error = Arc::new(Mutex::new(None));
         let failed = error.clone();
+        let observed = match scenario {
+            Some(_) => None,
+            None => {
+                let observe = self
+                    .observe
+                    .clone()
+                    .ok_or_else(|| Failure::new("sources_unavailable"))?;
+                let observed = Observed::new(&engine, &reply.summary)?;
+                // Listen before spawning: accepted changes must survive the first poll's delay.
+                let first = observe(Some(&[]))
+                    .unwrap_or_else(|| Frame::unavailable(observed.go_utc, Duration::ZERO));
+                Some((observe, observed, go, first))
+            }
+        };
         let driver = Driver::new(
             engine.clone(),
             context,
             reply.bindings.clone(),
             reply.summary.clone(),
-            scenario,
+            scenario.unwrap_or_default(),
         );
-        if self.manual {
+        if self.manual && observed.is_none() {
             self.manual_driver = Some(driver);
             return Ok(());
         }
@@ -136,6 +159,44 @@ impl NativePaper {
             .spawn(move || {
                 let result = (|| {
                     let mut driver = driver;
+                    if let Some((observe, mut observed, go, first)) = observed {
+                        if let Some(mut go) = go {
+                            // Keep the schedule already verified at Go. Prices and their history
+                            // initialize only when the listener actually reads them.
+                            go.now_utc = observed.go_utc;
+                            go.changes.clear();
+                            go.confirmations.clear();
+                            go.seeds.clear();
+                            go.metadata.clear();
+                            go.results.clear();
+                            go.reader = None;
+                            go.charge = None;
+                            observed.step(&mut driver, go, &stopped)?;
+                        }
+                        observed.step(&mut driver, first, &stopped)?;
+                        // The control clock keeps moving if the source owner stops publishing.
+                        let mut anchor =
+                            (observed.go_utc + driver.virtual_ms as i64, Instant::now());
+                        while !stopped.load(Ordering::SeqCst)
+                            && driver.summary.control_state != "stopped"
+                        {
+                            thread::sleep(Duration::from_millis(250));
+                            let frame = match observe(Some(&observed.wanted)) {
+                                Some(frame) if !frame.deferred && frame.now_utc > anchor.0 => {
+                                    anchor = (frame.now_utc, Instant::now());
+                                    frame
+                                }
+                                Some(frame)
+                                    if anchor.1.elapsed() < crate::providers::MAX_INTAKE_AGE =>
+                                {
+                                    frame
+                                }
+                                _ => Frame::unavailable(anchor.0, anchor.1.elapsed()),
+                            };
+                            observed.step(&mut driver, frame, &stopped)?;
+                        }
+                        return Ok(());
+                    }
                     driver.prepare(&stopped)?;
                     while !stopped.load(Ordering::SeqCst)
                         && driver.summary.control_state != "stopped"
@@ -191,16 +252,91 @@ pub fn dispatch(
             version_id,
             settings,
             auto_transition,
+            observed,
         } => {
-            let scenario = Scenario::parse(SCENARIO)?;
-            let utc = i64::try_from(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(|_| Failure::new("range"))?
-                    .as_millis(),
-            )
-            .map_err(|_| Failure::new("range"))?;
-            let mut start = scenario.start(start_uuid, version_id, settings, utc)?;
+            let mut utc = utc_now()?;
+            let mut go = None;
+            // A retried Go resolves to its committed run before anything is checked.
+            let replay = engine
+                .paper_latest()?
+                .is_some_and(|run| run.start_uuid == start_uuid);
+            let (mut start, scenario) = if observed {
+                // Go is blocked with a specific reason when a required input lacks its own access
+                // or recent accepted data; the execution book is always required. A peek: the
+                // running run's changes stay with it.
+                if !replay {
+                    let frame = state
+                        .observe
+                        .as_ref()
+                        .and_then(|observe| observe(None))
+                        .unwrap_or_default();
+                    for r in rules(&engine, version_id)?.source_requirements() {
+                        let code = match r.source {
+                            strategy::Source::Kalshi => "kalshi_disconnected",
+                            strategy::Source::Brti => "brti_disconnected",
+                            strategy::Source::Coinbase => "coinbase_disconnected",
+                            strategy::Source::Kraken => "kraken_disconnected",
+                        };
+                        // The opening reference arrives with each market's metadata, after Go.
+                        let data = r.instrument == "current_market"
+                            || (frame.heard(stream(&r), i64::MIN)
+                                && match r.side {
+                                    Some(strategy::SourceSide::Selected) => {
+                                        [strategy::Side::Yes, strategy::Side::No].into_iter().all(
+                                            |side| {
+                                                frame
+                                                    .seeds
+                                                    .iter()
+                                                    .flat_map(|(_, _, values)| values)
+                                                    .any(|value| {
+                                                        value.source == r.source
+                                                            && value.field == r.field
+                                                            && value.side == Some(side)
+                                                    })
+                                            },
+                                        )
+                                    }
+                                    side => {
+                                        frame.seeds.iter().flat_map(|(_, _, values)| values).any(
+                                            |value| {
+                                                value.source == r.source
+                                                    && value.field == r.field
+                                                    && value.side
+                                                        == match side {
+                                                            Some(strategy::SourceSide::Fixed(
+                                                                side,
+                                                            )) => Some(side),
+                                                            _ => None,
+                                                        }
+                                            },
+                                        )
+                                    }
+                                });
+                        if !frame.open[r.source as usize] || !data {
+                            return Err(Failure::new(code));
+                        }
+                    }
+                    utc = frame.read_utc;
+                    go = Some(frame);
+                }
+                let start = Start {
+                    start_uuid,
+                    strategy_version_id: version_id,
+                    auto_transition: false,
+                    settings,
+                    scenario_revision: OBSERVED_REVISION.into(),
+                    markets: Vec::new(),
+                    settlement_manifest: Vec::new(),
+                    go_utc_ms: utc,
+                };
+                (start, None)
+            } else {
+                let scenario = Scenario::parse(SCENARIO)?;
+                (
+                    scenario.start(start_uuid, version_id, settings, utc)?,
+                    Some(scenario),
+                )
+            };
             start.auto_transition = auto_transition;
             if state
                 .playback
@@ -213,7 +349,7 @@ pub fn dispatch(
                 return Err(Failure::new("busy"));
             }
             let reply = engine.paper_start(start)?;
-            if let Err(error) = state.begin(engine.clone(), &reply, scenario) {
+            if let Err(error) = state.begin(engine.clone(), &reply, scenario, go) {
                 if error.code != "busy" {
                     let _ = engine.paper_control(
                         positive_id(&reply.summary.run_id)?,
@@ -234,6 +370,58 @@ pub fn dispatch(
         )?),
         Request::StopAfterMarket { run_id } => {
             reply_value(engine.paper_control(run_id, Control::StopAfterMarket)?)
+        }
+        Request::CheckSettlement { run_id }
+            if engine.paper_summary(run_id)?.scenario_revision == OBSERVED_REVISION =>
+        {
+            if state
+                .playback
+                .as_mut()
+                .is_some_and(|p| !p.join_if_finished())
+            {
+                return Err(Failure::new("run_active"));
+            }
+            // Ask for one page of closed holdings' results and wait a bounded time for the reads;
+            // a result that has not arrived stays pending for a later check, which reads the next
+            // page.
+            let go: i64 = engine
+                .paper_summary(run_id)?
+                .go_utc_ms
+                .parse()
+                .map_err(|_| Failure::new("storage"))?;
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let results = loop {
+                let at = u64::try_from(utc_now()? - go).map_err(|_| Failure::new("range"))?;
+                let pending =
+                    engine.paper_unsettled(run_id, at as i64, state.check_cursor.as_deref())?;
+                let wanted: Vec<_> = pending
+                    .iter()
+                    .map(|m| (m.0.clone(), go + m.2 as i64))
+                    .collect();
+                let frame = state
+                    .observe
+                    .as_ref()
+                    .and_then(|observe| observe(Some(&wanted)))
+                    .filter(|frame| frame.open[strategy::Source::Kalshi as usize]);
+                // Results are read from Kalshi: without it a pending holding cannot settle.
+                let Some(frame) = frame.filter(|_| !pending.is_empty()) else {
+                    if pending.is_empty() {
+                        state.check_cursor = None;
+                        break Vec::new();
+                    }
+                    return Err(Failure::new("kalshi_disconnected"));
+                };
+                let results = settlements(&pending, &frame.results, at, go);
+                if results.len() == pending.len()
+                    || Instant::now() >= deadline
+                    || state.stop.load(Ordering::SeqCst)
+                {
+                    state.check_cursor = pending.get(63).map(|m| m.0.clone());
+                    break results;
+                }
+                thread::sleep(Duration::from_millis(250));
+            };
+            reply_value(engine.paper_check_settlement_with(run_id, results)?)
         }
         Request::CheckSettlement { run_id } => {
             if state
@@ -270,18 +458,39 @@ pub fn dispatch(
                         .is_some_and(|r| r.run_id == p.run_id.to_string())
                 })
                 .and_then(|p| *p.error.lock().unwrap());
-            json!({"kind":"snapshot","run":run,"qualification":qualification,"effective_paused":paused,"stop_after_market":stop_after,"effective_generation":generation.to_string(),"playback_error":error,"origin":"synthetic_controlled","clock_multiplier":"20"})
+            let origin = origin(run.as_ref().map(|r| r.scenario_revision.as_str()));
+            json!({"kind":"snapshot","run":run,"qualification":qualification,"effective_paused":paused,"stop_after_market":stop_after,"effective_generation":generation.to_string(),"playback_error":error,"origin":origin})
         }
         Request::History {
             run_id,
             before_paper_market_id,
-        } => json!({"kind":"history","page":engine.paper_history(run_id,before_paper_market_id)?}),
+        } => {
+            let page = engine.paper_history(run_id, before_paper_market_id)?;
+            let origins: Vec<_> = page
+                .markets
+                .iter()
+                .map(|m| origin(Some(&m.scenario_revision)))
+                .collect();
+            let mut value = json!({"kind":"history","page":page});
+            if let Some(markets) = value["page"]["markets"].as_array_mut() {
+                for (market, origin) in markets.iter_mut().zip(origins) {
+                    market["origin"] = json!(origin);
+                }
+            }
+            value
+        }
         Request::Market {
             run_id,
             paper_market_id,
         } => {
             let run = engine.paper_summary(run_id)?;
-            json!({"kind":"market","receipt":engine.paper_market(run_id,paper_market_id)?,"assumptions":{"origin":"synthetic_controlled","simulation_model":run.simulation_model,"fee_model":run.fee_model,"depth":simulation_depth(&run.simulation_model),"settlement":"identified synthetic binary outcome; no settlement fee"},"run":run})
+            let origin = origin(Some(&run.scenario_revision));
+            let settlement = if origin == "observed_kalshi" {
+                "the market's final Kalshi result, read after close; no settlement fee"
+            } else {
+                "identified synthetic binary outcome; no settlement fee"
+            };
+            json!({"kind":"market","receipt":engine.paper_market(run_id,paper_market_id)?,"assumptions":{"origin":origin,"simulation_model":run.simulation_model,"fee_model":run.fee_model,"depth":simulation_depth(&run.simulation_model),"settlement":settlement},"run":run})
         }
         Request::Evidence {
             run_id,
@@ -304,7 +513,1000 @@ pub fn dispatch(
     Ok(value)
 }
 fn reply_value(reply: Reply) -> Value {
-    json!({"kind":"snapshot","run":reply.summary,"effective_paused":reply.effective_paused,"effective_generation":reply.effective_generation.to_string(),"completion_revision":reply.completion_revision,"origin":"synthetic_controlled","clock_multiplier":"20"})
+    let origin = origin(Some(&reply.summary.scenario_revision));
+    json!({"kind":"snapshot","run":reply.summary,"effective_paused":reply.effective_paused,"effective_generation":reply.effective_generation.to_string(),"completion_revision":reply.completion_revision,"origin":origin})
+}
+/// Each run's data origin, from its immutable recorded provenance; the origin names its clock.
+fn origin(revision: Option<&str>) -> &'static str {
+    if revision == Some(OBSERVED_REVISION) {
+        "observed_kalshi"
+    } else {
+        "synthetic_controlled"
+    }
+}
+fn utc_now() -> Result<i64, Failure> {
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Failure::new("range"))?
+            .as_millis(),
+    )
+    .map_err(|_| Failure::new("range"))
+}
+fn rules(engine: &Engine, version: i64) -> Result<metten_engine::ValidatedStrategy, Failure> {
+    match engine.strategies(metten_engine::StrategyRequest::Detail {
+        version_id: version,
+    }) {
+        Ok(metten_engine::StrategyResponse::Detail { version }) => {
+            metten_engine::ValidatedStrategy::parse(version.json.as_deref().unwrap_or_default())
+                .map_err(|_| Failure::new("unsupported_input"))
+        }
+        _ => Err(Failure::new("unsupported_input")),
+    }
+}
+/// Final results read after close for pending holdings, as settlement inputs available `at`. A
+/// result counts only when the provider's close matches the recorded one.
+fn settlements(
+    pending: &[(String, String, u64)],
+    found: &[(String, strategy::Side, i64, i64)],
+    at: u64,
+    go_utc: i64,
+) -> Vec<SettlementManifestEntry> {
+    pending
+        .iter()
+        .filter_map(|(ticker, contract, close)| {
+            let (_, side, _, _) = found.iter().find(|(t, _, provider_close, received)| {
+                t == ticker
+                    && provider_close.checked_sub(go_utc) == i64::try_from(*close).ok()
+                    && *received <= go_utc.saturating_add(at as i64)
+            })?;
+            Some(SettlementManifestEntry {
+                source_market_id: ticker.clone(),
+                source_contract_id: contract.clone(),
+                close_ms: *close,
+                outcome_id: format!(
+                    "{ticker}:{}",
+                    if *side == strategy::Side::Yes {
+                        "yes"
+                    } else {
+                        "no"
+                    }
+                ),
+                winning_side: *side,
+                available_ms: at,
+            })
+        })
+        .collect()
+}
+
+/// Native facts in UTC ms, with a separate wall-UTC read stamp.
+#[derive(Clone, Default)]
+pub struct Frame {
+    /// Wall UTC when the read began; Go eligibility uses this command time.
+    pub read_utc: i64,
+    /// Evidence processed through this source-clock time, held behind pending receipts.
+    pub now_utc: i64,
+    /// A source publication handoff is in progress; no clock or continuity claim is made.
+    pub deferred: bool,
+    /// Access per `strategy::Source as usize`: connected, enabled and its stream not blocked.
+    pub open: [bool; 4],
+    /// Per `sources::Stream as usize`: the last frame proving that stream connected and in
+    /// sequence (decision 7).
+    pub heard_utc: [Option<i64>; 6],
+    /// Continuity counters per stream: any change is a gap or loss. The source owner's own market
+    /// rollover is not one.
+    pub epochs: [u64; 6],
+    /// Per stream: accepted changes were dropped, the reader stopped or the clock was rebased
+    /// since the last read.
+    pub lost: [bool; 6],
+    pub markets: Vec<FrameMarket>,
+    /// Every accepted change since the last read, oldest first: (receipt UTC ms, stream, values).
+    pub changes: Vec<(i64, usize, Vec<FrameValue>)>,
+    /// Accepted stream confirmations, with their receipt on the worker clock.
+    pub confirmations: Vec<(i64, usize)>,
+    /// Metadata accepted at its receipt time, including reference changes.
+    pub metadata: Vec<(i64, FrameMarket)>,
+    /// Current values to initialize a new epoch, without an observation or earlier history.
+    pub seeds: Vec<(i64, usize, Vec<FrameValue>)>,
+    /// Final results: (market, winner, provider close UTC ms, accepted UTC ms).
+    pub results: Vec<(String, strategy::Side, i64, i64)>,
+    /// The result reader has tried every wanted market since that list last changed.
+    pub rotated: bool,
+    /// The memory reserved for `changes`, released when this read is dropped.
+    pub charge: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    pub reader: Option<Arc<crate::providers::PaperReader>>,
+}
+impl Frame {
+    fn unavailable(last_utc: i64, elapsed: Duration) -> Self {
+        Self {
+            now_utc: last_utc
+                .saturating_add(i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)),
+            lost: [true; 6],
+            ..Self::default()
+        }
+    }
+    /// Decision 7: the stream was heard within the last 10 seconds, and after `after_utc`.
+    fn heard(&self, stream: usize, after_utc: i64) -> bool {
+        self.heard_utc[stream]
+            .is_some_and(|h| h > after_utc && h <= self.read_utc && self.read_utc - h < HEARD_MS)
+    }
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct FrameMarket {
+    pub ticker: String,
+    pub contract: String,
+    pub open_utc: i64,
+    pub verified: bool,
+    /// Kalshi `floor_strike` (decision 9).
+    pub opening: Option<strategy::Decimal>,
+}
+#[derive(Clone)]
+pub struct FrameValue {
+    pub source: strategy::Source,
+    pub field: &'static str,
+    pub side: Option<strategy::Side>,
+    pub market: Option<String>,
+    /// Missing liquidity expires only this scoped field at its receipt time.
+    pub value: Option<strategy::Decimal>,
+    /// Contracts shown at a book price.
+    pub quantity: Option<strategy::Decimal>,
+    pub identity: String,
+}
+/// Decision 7: a price is usable while its feed is connected, in sequence and was heard from
+/// within the last 10 seconds.
+const HEARD_MS: i64 = 10_000;
+const WINDOW_MS: u64 = 900_000;
+/// The paper guide: an opening seen later than this was missed, and its market is not entered.
+const LATE_OPENING_MS: u64 = 1000;
+/// Per provider: its connection stream and the source whose access it needs.
+const PROVIDERS: [(source::Provider, source::Stream, strategy::Source); 3] = [
+    (
+        source::Provider::Kalshi,
+        source::Stream::Book,
+        strategy::Source::Kalshi,
+    ),
+    (
+        source::Provider::Coinbase,
+        source::Stream::Coinbase,
+        strategy::Source::Coinbase,
+    ),
+    (
+        source::Provider::Kraken,
+        source::Stream::Kraken,
+        strategy::Source::Kraken,
+    ),
+];
+const KRAKEN: usize = source::Stream::Kraken as usize;
+const METADATA: usize = source::Stream::Metadata as usize;
+fn provider_of(stream: usize) -> usize {
+    source::STREAMS[stream].provider() as usize
+}
+fn access(stream: usize) -> usize {
+    source::STREAMS[stream].source() as usize
+}
+
+/// What the driver last sent for one binding.
+struct Sent {
+    binding: u32,
+    stream: usize,
+    value: strategy::Decimal,
+    quantity: Option<strategy::Decimal>,
+    identity: String,
+    /// When the value was initialized: coverage starts no earlier (the binding's recovery).
+    since: u64,
+    lease: u64,
+    /// The execution book last sent for an ask; it renews with the price's lease.
+    book: Option<Book>,
+}
+
+/// Translates the source owner's accepted changes, at their receipt times, into an observed run's
+/// inputs. It retains admitted identities and sent values; SourceState decides usability, the engine
+/// decides purchases.
+struct Observed {
+    go_utc: i64,
+    requirements: Vec<strategy::SourceRequirement>,
+    /// Rule window edges, ms after each market's open: evaluated there with no new evidence.
+    deadlines: Vec<u64>,
+    catalog: Vec<strategy::BindingDescriptor>,
+    epoch_ms: u64,
+    open: [bool; 3],
+    /// The continuity counters last read; `None` before the first read.
+    epochs: Option<[u64; 6]>,
+    /// Loss remains pending while the evidence horizon is before Go or the accepted frontier.
+    pending_loss: [bool; 6],
+    /// Per stream: start of its continuously heard interval (run ms), and when it was last lost
+    /// (UTC ms); only frames heard after a loss count again.
+    span: [Option<u64>; 6],
+    heard_utc: [Option<i64>; 6],
+    /// Markets registered in the run's current source state: (ticker, open ms after Go, the
+    /// first verified opening reference).
+    markets: Vec<(String, u64, Option<strategy::Decimal>)>,
+    verified: Vec<String>,
+    metadata_state: Vec<FrameMarket>,
+    blocked: Vec<(String, u64)>,
+    sent: Vec<Sent>,
+    number: u64,
+    settled: Vec<String>,
+    /// The page of unsettled holdings whose results are wanted, and where the next page starts.
+    wanted: Vec<Wanted>,
+    cursor: Option<String>,
+    reader: Option<Arc<crate::providers::PaperReader>>,
+}
+fn stream(r: &strategy::SourceRequirement) -> usize {
+    (match (r.source, r.field.as_str()) {
+        (strategy::Source::Kalshi, _) if r.instrument == "current_market" => {
+            source::Stream::Metadata
+        }
+        (strategy::Source::Kalshi, "last_trade") => source::Stream::Trades,
+        (strategy::Source::Kalshi, _) => source::Stream::Book,
+        (strategy::Source::Brti, _) => source::Stream::Brti,
+        (strategy::Source::Coinbase, _) => source::Stream::Coinbase,
+        (strategy::Source::Kraken, _) => source::Stream::Kraken,
+    }) as usize
+}
+fn market_of(binding: &strategy::BindingDescriptor) -> Option<&str> {
+    match &binding.scope {
+        strategy::BindingScope::Underlying => None,
+        strategy::BindingScope::Market { market_id }
+        | strategy::BindingScope::Contract { market_id, .. } => Some(market_id),
+    }
+}
+/// When something is due within one read, in time order.
+enum Due {
+    Confirm(usize),
+    Metadata(usize),
+    Change(usize),
+    Seed(usize),
+    Result(usize),
+    Opening(String),
+    Close,
+    Advance,
+}
+impl Observed {
+    fn new(engine: &Engine, run: &RunSummary) -> Result<Self, Failure> {
+        let rules = rules(engine, positive_id(&run.strategy_version_id)?)?;
+        Ok(Self {
+            go_utc: run.go_utc_ms.parse().map_err(|_| Failure::new("storage"))?,
+            requirements: rules.source_requirements(),
+            deadlines: rules.deadlines(),
+            catalog: engine.paper_catalog(positive_id(&run.run_id)?)?,
+            epoch_ms: 0,
+            open: [false; 3],
+            epochs: None,
+            pending_loss: [false; 6],
+            span: [None; 6],
+            heard_utc: [None; 6],
+            markets: Vec::new(),
+            verified: Vec::new(),
+            metadata_state: Vec::new(),
+            blocked: Vec::new(),
+            sent: Vec::new(),
+            number: 0,
+            settled: Vec::new(),
+            wanted: Vec::new(),
+            cursor: None,
+            reader: None,
+        })
+    }
+    /// Rotation keeps verified identities, but values and history start from fresh initialization.
+    fn reset_if_rotated(&mut self, driver: &Driver, stop: &AtomicBool) -> Result<(), Failure> {
+        if driver.context.epoch_ms != self.epoch_ms {
+            self.epoch_ms = driver.context.epoch_ms;
+            self.open = [false; 3];
+            self.span = [None; 6];
+            self.heard_utc = [None; 6];
+            self.metadata_state.clear();
+            self.verified.clear();
+            self.sent.clear();
+            self.catalog = driver.catalog(stop)?;
+            self.markets.retain(|(ticker, ..)| {
+                self.catalog
+                    .iter()
+                    .any(|binding| market_of(binding) == Some(ticker.as_str()))
+            });
+        }
+        Ok(())
+    }
+    fn requirement(&self, binding: u32) -> Option<&strategy::SourceRequirement> {
+        let b = self.catalog.iter().find(|b| b.binding_id == binding)?;
+        self.requirements.iter().find(|r| r.input_id == b.input_id)
+    }
+    /// Closed markets are retired: nothing at or after their close names them again.
+    fn retire(&mut self, at: u64) {
+        self.markets.retain(|(_, open, _)| open + WINDOW_MS > at);
+        let markets = &self.markets;
+        self.verified
+            .retain(|t| markets.iter().any(|(m, ..)| m == t));
+        self.metadata_state
+            .retain(|info| markets.iter().any(|(m, ..)| m == &info.ticker));
+        self.blocked.retain(|(_, close)| *close > at);
+        let catalog = &self.catalog;
+        self.sent.retain(|x| {
+            catalog.iter().any(|b| {
+                b.binding_id == x.binding
+                    && market_of(b).is_none_or(|id| markets.iter().any(|(m, ..)| m == id))
+            })
+        });
+    }
+    fn usable(&self, stream: usize, at: u64, frame: &Frame) -> bool {
+        self.open[provider_of(stream)]
+            && frame.open[access(stream)]
+            && (stream == METADATA
+                || self.heard_utc[stream].is_some_and(|heard| {
+                    let utc = self.go_utc.saturating_add(at as i64);
+                    heard <= utc && utc - heard < HEARD_MS
+                }))
+    }
+    /// Coverage never spans a freshness gap, a reset or the initialization of a new binding.
+    fn coverage(&self, at: u64, frame: &Frame) -> Vec<strategy::CoverageFact> {
+        self.sent
+            .iter()
+            .filter_map(|value| {
+                let from = self.span[value.stream]?.max(value.since);
+                (value.stream != KRAKEN
+                    && from < at
+                    && at <= value.lease
+                    && self.usable(value.stream, at, frame))
+                .then_some(strategy::CoverageFact {
+                    binding_id: value.binding,
+                    start_ms: from,
+                    end_ms: at,
+                })
+            })
+            .collect()
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn update(
+        &self,
+        driver: &mut Driver,
+        frame: &Frame,
+        at: u64,
+        stream: Option<usize>,
+        updates: Vec<source::BindingUpdate>,
+        books: Vec<Book>,
+        stop: &AtomicBool,
+    ) -> Result<(), Failure> {
+        let coverage = if driver.virtual_ms < at {
+            self.coverage(at, frame)
+        } else {
+            vec![]
+        };
+        let Some(s) = stream.or_else(|| {
+            let first = coverage.first()?;
+            self.sent
+                .iter()
+                .find(|x| x.binding == first.binding_id)
+                .map(|x| x.stream)
+        }) else {
+            return Ok(());
+        };
+        if updates.is_empty() && coverage.is_empty() {
+            return Ok(());
+        }
+        let event = source::SourceEvent::Update {
+            stream: source::STREAMS[s],
+            token: driver.context.tokens[s],
+            updates,
+            coverage,
+        };
+        if books.is_empty() {
+            driver.event(at, event, stop)
+        } else {
+            let envelope = driver.envelope(at, event)?;
+            driver.submit(at, Payload::SourceBook { envelope, books }, stop)
+        }
+    }
+    fn metadata(
+        &mut self,
+        driver: &mut Driver,
+        frame: &Frame,
+        at: u64,
+        m: &FrameMarket,
+        stop: &AtomicBool,
+    ) -> Result<(), Failure> {
+        let Ok(open) = u64::try_from(m.open_utc - self.go_utc) else {
+            return Ok(());
+        };
+        if open + WINDOW_MS <= at || !self.open[0] {
+            return Ok(());
+        }
+        let known = self
+            .markets
+            .iter()
+            .find(|(ticker, ..)| ticker == &m.ticker)
+            .cloned();
+        let replaced = known.as_ref().is_some_and(|(_, old_open, reference)| {
+            *old_open != open
+                || reference
+                    .zip(m.opening)
+                    .is_some_and(|(old, new)| old != new)
+                || self.catalog.iter().any(|binding| {
+                    matches!(&binding.scope,
+                    strategy::BindingScope::Contract { market_id, contract_id, .. }
+                    if market_id == &m.ticker && contract_id != &m.contract)
+                })
+        });
+        self.metadata_state.retain(|old| old.ticker != m.ticker);
+        self.metadata_state.push(m.clone());
+        if replaced && !self.blocked.iter().any(|(ticker, _)| ticker == &m.ticker) {
+            let until = known.as_ref().map_or(open, |(_, old, _)| (*old).max(open)) + WINDOW_MS;
+            self.blocked.push((m.ticker.clone(), until));
+        }
+        if (!m.verified || replaced) && self.verified.contains(&m.ticker) {
+            driver.event(
+                at,
+                source::SourceEvent::Metadata {
+                    token: driver.context.tokens[METADATA],
+                    market_id: m.ticker.clone(),
+                    verified: false,
+                },
+                stop,
+            )?;
+            // SourceState invalidates all market-scoped bindings on a metadata revocation.
+            self.verified.clear();
+            let catalog = &self.catalog;
+            self.sent.retain(|value| {
+                catalog
+                    .iter()
+                    .any(|b| b.binding_id == value.binding && market_of(b).is_none())
+            });
+            self.span[METADATA] = None;
+        }
+        if known.is_none() {
+            if self.markets.len() == 2 {
+                return Ok(());
+            }
+            driver.event(
+                at,
+                source::SourceEvent::RegisterMarket {
+                    token: driver.context.tokens[METADATA],
+                    descriptor: strategy::MarketDescriptor {
+                        series_id: "btc15m".into(),
+                        market_id: m.ticker.clone(),
+                        contract_id: m.contract.clone(),
+                        open_ms: open as i64,
+                        close_ms: (open + WINDOW_MS) as i64,
+                    },
+                    bindings: vec![],
+                    capabilities: vec![],
+                },
+                stop,
+            )?;
+            self.markets.push((m.ticker.clone(), open, None));
+            if driver.context.epoch_ms != self.epoch_ms {
+                return Ok(());
+            }
+            self.catalog = driver.catalog(stop)?;
+        }
+        // Only metadata already accepted on this timeline can restore a healthy peer.
+        for ready in self.metadata_state.clone() {
+            if !ready.verified
+                || self
+                    .blocked
+                    .iter()
+                    .any(|(ticker, _)| ticker == &ready.ticker)
+                || !self
+                    .markets
+                    .iter()
+                    .any(|(ticker, ..)| ticker == &ready.ticker)
+            {
+                continue;
+            }
+            if !self.verified.contains(&ready.ticker) {
+                driver.event(
+                    at,
+                    source::SourceEvent::Metadata {
+                        token: driver.context.tokens[METADATA],
+                        market_id: ready.ticker.clone(),
+                        verified: true,
+                    },
+                    stop,
+                )?;
+                self.verified.push(ready.ticker.clone());
+            }
+            let Some(value) = ready.opening else { continue };
+            if let Some(market) = self
+                .markets
+                .iter_mut()
+                .find(|(ticker, ..)| ticker == &ready.ticker)
+            {
+                market.2.get_or_insert(value);
+            }
+            let close = u64::try_from(ready.open_utc - self.go_utc).unwrap_or(0) + WINDOW_MS;
+            let updates: Vec<_> = self
+                .catalog
+                .iter()
+                .filter(|b| {
+                    market_of(b) == Some(ready.ticker.as_str())
+                        && !self.sent.iter().any(|x| x.binding == b.binding_id)
+                })
+                .filter_map(|b| {
+                    let requirement = self
+                        .requirement(b.binding_id)
+                        .filter(|r| r.field == "opening_reference")?;
+                    Some(source::BindingUpdate {
+                        binding: b.clone(),
+                        unit: requirement.unit,
+                        value: Some(source::ValueUpdate::Initialize(value)),
+                        valid_until_ms: Some(close),
+                    })
+                })
+                .collect();
+            if updates.is_empty() {
+                continue;
+            }
+            let sent: Vec<_> = updates.iter().map(|u| u.binding.binding_id).collect();
+            self.update(driver, frame, at, Some(METADATA), updates, vec![], stop)?;
+            self.span[METADATA].get_or_insert(at);
+            for binding in sent {
+                self.sent.push(Sent {
+                    binding,
+                    stream: METADATA,
+                    value,
+                    quantity: None,
+                    identity: String::new(),
+                    since: at,
+                    lease: close,
+                    book: None,
+                });
+            }
+        }
+        Ok(())
+    }
+    fn renew(
+        &mut self,
+        driver: &mut Driver,
+        frame: &Frame,
+        at: u64,
+        stop: &AtomicBool,
+    ) -> Result<(), Failure> {
+        for stream in 0..6 {
+            if stream == METADATA || !self.usable(stream, at, frame) {
+                continue;
+            }
+            let lease = u64::try_from(self.heard_utc[stream].unwrap() - self.go_utc + HEARD_MS)
+                .unwrap_or(0);
+            let mut updates = vec![];
+            let mut books = vec![];
+            for index in 0..self.sent.len() {
+                let value = &self.sent[index];
+                if value.stream != stream
+                    || value.lease >= at + HEARD_MS as u64 / 2
+                    || lease <= value.lease
+                {
+                    continue;
+                }
+                let (Some(binding), Some(unit)) = (
+                    self.catalog
+                        .iter()
+                        .find(|b| b.binding_id == value.binding)
+                        .cloned(),
+                    self.requirement(value.binding).map(|r| r.unit),
+                ) else {
+                    continue;
+                };
+                let value = &mut self.sent[index];
+                // Freshness can recover current data, but never certify the intervening hole.
+                let expired = value.lease <= at;
+                if expired {
+                    value.since = at;
+                    self.span[stream] = Some(at);
+                }
+                value.lease = lease;
+                updates.push(source::BindingUpdate {
+                    binding,
+                    unit,
+                    value: expired.then_some(source::ValueUpdate::Initialize(value.value)),
+                    valid_until_ms: Some(lease),
+                });
+                if let Some(book) = &mut value.book {
+                    if expired {
+                        book.source_generation = 0;
+                        book.value_transaction = 0;
+                        book.observation_number = 0;
+                        book.accepted_ms = at;
+                    }
+                    book.valid_until_ms = lease;
+                    books.push(book.clone());
+                }
+            }
+            if updates.is_empty() {
+                continue;
+            }
+            self.update(driver, frame, at, Some(stream), updates, books, stop)?;
+            for sent in self.sent.iter_mut().filter(|value| value.stream == stream) {
+                if let Some(book) = &mut sent.book
+                    && book.source_generation == 0
+                {
+                    book.source_generation = driver.context.generation;
+                    book.value_transaction = driver.context.last_value_transaction;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn step(
+        &mut self,
+        driver: &mut Driver,
+        mut frame: Frame,
+        stop: &AtomicBool,
+    ) -> Result<(), Failure> {
+        if let Some(reader) = frame.reader.clone() {
+            self.reader = Some(reader);
+        }
+        if frame.deferred {
+            return Ok(());
+        }
+        for (pending, lost) in self.pending_loss.iter_mut().zip(frame.lost) {
+            *pending |= lost;
+        }
+        let Ok(at) = u64::try_from(frame.now_utc - self.go_utc) else {
+            return Ok(());
+        };
+        if at < driver.virtual_ms {
+            self.epochs = Some([0; 6]);
+            return Ok(());
+        }
+        frame.lost = std::mem::take(&mut self.pending_loss);
+        self.reset_if_rotated(driver, stop)?;
+        let run = driver.context.run_id;
+        let last = driver.virtual_ms;
+        let mut lost = [false; 3];
+        for (p, (provider, connection, named)) in PROVIDERS.into_iter().enumerate() {
+            lost[p] = (self.open[p] && !frame.open[named as usize])
+                || (0..6).filter(|&s| provider_of(s) == p).any(|s| {
+                    frame.lost[s]
+                        || self
+                            .epochs
+                            .is_some_and(|epochs| epochs[s] != frame.epochs[s])
+                });
+            if lost[p] {
+                if self.open[p] {
+                    driver.event(
+                        last,
+                        source::SourceEvent::Connection {
+                            provider,
+                            token: driver.context.tokens[connection as usize],
+                            state: source::Connection::Disconnected,
+                        },
+                        stop,
+                    )?;
+                }
+                self.open[p] = false;
+                for s in (0..6).filter(|&s| provider_of(s) == p) {
+                    self.heard_utc[s] = None;
+                    self.span[s] = None;
+                }
+                self.sent.retain(|value| provider_of(value.stream) != p);
+                if p == 0 {
+                    self.verified.clear();
+                }
+            }
+            if !self.open[p] && frame.open[named as usize] {
+                driver.event(
+                    last,
+                    source::SourceEvent::Connection {
+                        provider,
+                        token: driver.context.tokens[connection as usize],
+                        state: source::Connection::Open,
+                    },
+                    stop,
+                )?;
+                self.open[p] = true;
+            }
+        }
+        self.epochs = Some(frame.epochs);
+        let changes = std::mem::take(&mut frame.changes);
+        let mut metadata = std::mem::take(&mut frame.metadata);
+        // A newly listening or rotated evaluator starts from current metadata at the horizon.
+        for market in &frame.markets {
+            if lost[0]
+                || !self.metadata_state.contains(market)
+                || !self.verified.contains(&market.ticker)
+                || !self
+                    .markets
+                    .iter()
+                    .any(|(ticker, ..)| ticker == &market.ticker)
+            {
+                metadata.push((frame.now_utc, market.clone()));
+            }
+        }
+        let pending = driver
+            .engine
+            .paper_unsettled(run, at as i64, self.cursor.as_deref())?;
+        let relative = |utc: i64| {
+            u64::try_from(utc - self.go_utc)
+                .unwrap_or(0)
+                .clamp(last, at)
+        };
+        let mut due = vec![];
+        for (index, (utc, _)) in frame.confirmations.iter().enumerate() {
+            due.push((relative(*utc), 0, Due::Confirm(index)));
+        }
+        for (index, (utc, _)) in metadata.iter().enumerate() {
+            due.push((relative(*utc), 1, Due::Metadata(index)));
+        }
+        for (index, (utc, _, _)) in changes.iter().enumerate() {
+            due.push((relative(*utc), 2, Due::Change(index)));
+        }
+        for (index, (utc, _, _)) in frame.seeds.iter().enumerate() {
+            due.push((relative(*utc), 3, Due::Seed(index)));
+        }
+        for (index, (_, _, _, utc)) in frame.results.iter().enumerate() {
+            if *utc <= frame.now_utc {
+                due.push((relative(*utc), 4, Due::Result(index)));
+            }
+        }
+        let mut scheduled = self
+            .markets
+            .iter()
+            .map(|(ticker, open, _)| (ticker.clone(), *open))
+            .collect::<Vec<_>>();
+        for (_, market) in &metadata {
+            if let Ok(open) = u64::try_from(market.open_utc - self.go_utc)
+                && !scheduled.iter().any(|(ticker, _)| ticker == &market.ticker)
+            {
+                scheduled.push((market.ticker.clone(), open));
+            }
+        }
+        for (ticker, open) in scheduled {
+            if last < open && open <= at && at - open <= LATE_OPENING_MS {
+                due.push((open, 5, Due::Opening(ticker)));
+            }
+            for deadline in self.deadlines.iter().map(|d| open + d) {
+                if last < deadline && deadline <= at {
+                    due.push((deadline, 6, Due::Advance));
+                }
+            }
+            if last < open + WINDOW_MS && open + WINDOW_MS <= at {
+                due.push((open + WINDOW_MS, 6, Due::Close));
+            }
+        }
+        due.push((at, 6, Due::Advance));
+        due.sort_by_key(|(time, rank, _)| (*time, *rank));
+        for (time, _, item) in due {
+            // Keep outgoing values until their covered interval has actually been evaluated.
+            self.retire(driver.virtual_ms);
+            match item {
+                Due::Confirm(index) => {
+                    let (heard, stream) = frame.confirmations[index];
+                    if self.heard_utc[stream].is_none_or(|old| old < heard) {
+                        if self.heard_utc[stream].is_none_or(|old| heard - old >= HEARD_MS) {
+                            self.span[stream] = None;
+                        }
+                        self.heard_utc[stream] = Some(heard);
+                    }
+                }
+                Due::Metadata(index) => {
+                    if !lost[0] || metadata[index].0 == frame.now_utc {
+                        self.metadata(driver, &frame, time, &metadata[index].1, stop)?;
+                    }
+                }
+                Due::Change(index) => {
+                    let (_, stream, values) = &changes[index];
+                    if !lost[provider_of(*stream)] {
+                        self.change(driver, &frame, time, *stream, values, false, stop)?;
+                    }
+                }
+                Due::Seed(index) => {
+                    let (_, stream, values) = &frame.seeds[index];
+                    self.change(driver, &frame, time, *stream, values, true, stop)?;
+                }
+                Due::Result(index) => {
+                    // Settle after earlier covered decisions, before any later opening.
+                    self.renew(driver, &frame, time, stop)?;
+                    self.update(driver, &frame, time, None, vec![], vec![], stop)?;
+                    if driver.virtual_ms < time {
+                        driver.submit(time, Payload::Advance, stop)?;
+                    }
+                    for entry in settlements(
+                        &pending,
+                        std::slice::from_ref(&frame.results[index]),
+                        time,
+                        self.go_utc,
+                    ) {
+                        if !self.settled.contains(&entry.source_market_id) {
+                            self.settled.push(entry.source_market_id.clone());
+                            driver.submit(time, Payload::Settlement(entry), stop)?;
+                        }
+                    }
+                }
+                Due::Opening(ticker) => {
+                    self.renew(driver, &frame, time, stop)?;
+                    self.update(driver, &frame, time, None, vec![], vec![], stop)?;
+                    if driver.summary.control_state != "stopped" && self.verified.contains(&ticker)
+                    {
+                        driver.event(
+                            time,
+                            source::SourceEvent::Boundary { market_id: ticker },
+                            stop,
+                        )?;
+                    }
+                }
+                Due::Close | Due::Advance => {
+                    self.renew(driver, &frame, time, stop)?;
+                    self.update(driver, &frame, time, None, vec![], vec![], stop)?;
+                    if matches!(item, Due::Close) || driver.virtual_ms < time {
+                        driver.submit(time, Payload::Advance, stop)?;
+                    }
+                }
+            }
+            if driver.context.epoch_ms != self.epoch_ms {
+                return Ok(());
+            }
+            if driver.summary.control_state == "stopped" {
+                break;
+            }
+        }
+        if frame.rotated && !self.wanted.is_empty() {
+            self.cursor = self.wanted.get(63).map(|m| m.0.clone());
+        }
+        let pending = driver
+            .engine
+            .paper_unsettled(run, at as i64, self.cursor.as_deref())?;
+        self.wanted = pending
+            .iter()
+            .map(|m| (m.0.clone(), self.go_utc + m.2 as i64))
+            .collect();
+        self.settled
+            .retain(|ticker| self.wanted.iter().any(|m| &m.0 == ticker));
+        Ok(())
+    }
+    /// Apply an observed price and its execution quantity together; snapshots only initialize.
+    #[allow(clippy::too_many_arguments)]
+    fn change(
+        &mut self,
+        driver: &mut Driver,
+        frame: &Frame,
+        at: u64,
+        stream: usize,
+        values: &[FrameValue],
+        seed: bool,
+        stop: &AtomicBool,
+    ) -> Result<(), Failure> {
+        if !self.usable(stream, at, frame) {
+            return Ok(());
+        }
+        let lease =
+            u64::try_from(self.heard_utc[stream].unwrap() - self.go_utc + HEARD_MS).unwrap_or(0);
+        let mut updates = vec![];
+        let mut entries = vec![];
+        let mut books = vec![];
+        let mut expired = vec![];
+        for value in values {
+            if value
+                .market
+                .as_ref()
+                .is_some_and(|m| !self.verified.contains(m))
+            {
+                continue;
+            }
+            for binding in &self.catalog {
+                let Some(requirement) = self.requirement(binding.binding_id).cloned() else {
+                    continue;
+                };
+                let scoped = match &binding.scope {
+                    strategy::BindingScope::Underlying => value.market.is_none(),
+                    strategy::BindingScope::Contract {
+                        market_id, side, ..
+                    } => value.market.as_ref() == Some(market_id) && value.side == Some(*side),
+                    strategy::BindingScope::Market { .. } => false,
+                };
+                if requirement.source != value.source || requirement.field != value.field || !scoped
+                {
+                    continue;
+                }
+                let previous = self.sent.iter().find(|x| x.binding == binding.binding_id);
+                if seed && previous.is_some() {
+                    continue;
+                }
+                let Some(price) = value.value else {
+                    if previous.is_some() {
+                        updates.push(source::BindingUpdate {
+                            binding: binding.clone(),
+                            unit: requirement.unit,
+                            value: None,
+                            valid_until_ms: Some(at),
+                        });
+                        expired.push(binding.binding_id);
+                    }
+                    continue;
+                };
+                let same = previous.is_some_and(|old| {
+                    if matches!(value.field, "bid" | "buyable_ask") {
+                        (old.value, old.quantity) == (price, value.quantity)
+                    } else {
+                        old.identity == value.identity
+                    }
+                });
+                if same && previous.is_some_and(|old| old.lease > at) {
+                    continue;
+                }
+                let initialize =
+                    seed || previous.is_none() || previous.is_some_and(|old| old.lease <= at);
+                let (update, number) = if initialize {
+                    (source::ValueUpdate::Initialize(price), 0)
+                } else {
+                    self.number = self
+                        .number
+                        .checked_add(1)
+                        .ok_or_else(|| Failure::new("resource_limit"))?;
+                    (
+                        source::ValueUpdate::Observation {
+                            number: self.number,
+                            value: price,
+                        },
+                        self.number,
+                    )
+                };
+                updates.push(source::BindingUpdate {
+                    binding: binding.clone(),
+                    unit: requirement.unit,
+                    value: Some(update),
+                    valid_until_ms: Some(lease),
+                });
+                let book = if value.field == "buyable_ask" {
+                    if let (
+                        Some(side),
+                        Some(market),
+                        Some(quantity),
+                        strategy::BindingScope::Contract { contract_id, .. },
+                    ) = (value.side, &value.market, value.quantity, &binding.scope)
+                    {
+                        Some(Book {
+                            source_market_id: market.clone(),
+                            source_contract_id: contract_id.clone(),
+                            side,
+                            binding_id: binding.binding_id,
+                            source_generation: 0,
+                            value_transaction: 0,
+                            observation_number: number,
+                            ask: price,
+                            available_millionths: u64::try_from(quantity.millionths()).unwrap_or(0),
+                            accepted_ms: at,
+                            valid_until_ms: lease,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(book) = &book {
+                    books.push(book.clone());
+                }
+                entries.push(Sent {
+                    binding: binding.binding_id,
+                    stream,
+                    value: price,
+                    quantity: value.quantity,
+                    identity: value.identity.clone(),
+                    since: if initialize {
+                        at
+                    } else {
+                        previous.unwrap().since
+                    },
+                    lease,
+                    book,
+                });
+            }
+        }
+        if updates.is_empty() {
+            return self.update(driver, frame, at, None, vec![], vec![], stop);
+        }
+        self.update(driver, frame, at, Some(stream), updates, books, stop)?;
+        self.sent.retain(|old| !expired.contains(&old.binding));
+        self.span[stream].get_or_insert(at);
+        for mut entry in entries {
+            if let Some(book) = &mut entry.book {
+                book.source_generation = driver.context.generation;
+                book.value_transaction = driver.context.last_value_transaction;
+            }
+            self.sent.retain(|old| old.binding != entry.binding);
+            self.sent.push(entry);
+        }
+        Ok(())
+    }
 }
 
 struct Driver {
@@ -315,6 +1517,9 @@ struct Driver {
     scenario: Scenario,
     ordinal: i64,
     virtual_ms: u64,
+    /// Every confirmed input, for tests to read what the driver claimed.
+    #[cfg(test)]
+    log: Vec<Input>,
 }
 impl Driver {
     fn new(
@@ -332,6 +1537,8 @@ impl Driver {
             scenario,
             ordinal: 0,
             virtual_ms: 0,
+            #[cfg(test)]
+            log: Vec::new(),
         }
     }
     fn submit(&mut self, at: u64, payload: Payload, stop: &AtomicBool) -> Result<(), Failure> {
@@ -344,26 +1551,57 @@ impl Driver {
             virtual_ms: at,
             payload,
         };
-        let mut attempts = 0;
-        let reply = loop {
-            if stop.load(Ordering::SeqCst) {
-                return Err(Failure::new("stopped_context"));
-            }
-            match self.engine.paper_input(input.clone()) {
-                Err(error) if error.code == "busy" && attempts < 100 => {
-                    attempts += 1;
-                    thread::sleep(Duration::from_millis(5));
-                }
-                result => break result?,
-            }
-        };
+        let reply = self.retry(stop, |engine| engine.paper_input(input.clone()))?;
         self.ordinal = input.ordinal;
         self.context = reply
             .context
             .ok_or_else(|| Failure::new("stopped_context"))?;
         self.summary = reply.summary;
         self.virtual_ms = at;
+        #[cfg(test)]
+        self.log.push(input);
         Ok(())
+    }
+    /// Calls the engine, waiting out a briefly busy paper owner (another job in flight).
+    fn retry<T>(
+        &self,
+        stop: &AtomicBool,
+        call: impl Fn(&Engine) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let mut attempts = 0;
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                return Err(Failure::new("stopped_context"));
+            }
+            match call(&self.engine) {
+                Err(error) if error.code == "busy" && attempts < 100 => {
+                    attempts += 1;
+                    thread::sleep(Duration::from_millis(5));
+                }
+                result => return result,
+            }
+        }
+    }
+    fn catalog(&self, stop: &AtomicBool) -> Result<Vec<strategy::BindingDescriptor>, Failure> {
+        let run = self.context.run_id;
+        self.retry(stop, |engine| engine.paper_catalog(run))
+    }
+    fn envelope(&self, at: u64, event: source::SourceEvent) -> Result<source::Envelope, Failure> {
+        Ok(source::Envelope {
+            clock: source::Clock {
+                at_ms: at,
+                receipt_ms: at,
+                received_through_ms: at,
+                completed_frontier_ms: self
+                    .summary
+                    .last_evaluated_through_ms
+                    .parse()
+                    .map_err(|_| Failure::new("storage"))?,
+            },
+            provider_identity: Some(origin(Some(&self.summary.scenario_revision)).into()),
+            provider_time_utc: None,
+            event,
+        })
     }
     fn event(
         &mut self,
@@ -371,32 +1609,14 @@ impl Driver {
         event: source::SourceEvent,
         stop: &AtomicBool,
     ) -> Result<(), Failure> {
-        self.submit(
-            at,
-            Payload::Source(source::Envelope {
-                clock: source::Clock {
-                    at_ms: at,
-                    receipt_ms: at,
-                    received_through_ms: at,
-                    completed_frontier_ms: self
-                        .summary
-                        .last_evaluated_through_ms
-                        .parse()
-                        .map_err(|_| Failure::new("storage"))?,
-                },
-                provider_identity: Some("synthetic_controlled".into()),
-                provider_time_utc: None,
-                event,
-            }),
-            stop,
-        )
+        self.submit(at, Payload::Source(self.envelope(at, event)?), stop)
     }
     fn prepare(&mut self, stop: &AtomicBool) -> Result<(), Failure> {
         self.event(
             0,
             source::SourceEvent::Connection {
                 provider: source::Provider::Kalshi,
-                token: self.context.book_token,
+                token: self.context.tokens[source::Stream::Book as usize],
                 state: source::Connection::Open,
             },
             stop,
@@ -411,7 +1631,7 @@ impl Driver {
             self.event(
                 0,
                 source::SourceEvent::Metadata {
-                    token: self.context.metadata_token,
+                    token: self.context.tokens[source::Stream::Metadata as usize],
                     market_id,
                     verified: true,
                 },
@@ -493,7 +1713,7 @@ impl Driver {
                 at,
                 source::SourceEvent::Update {
                     stream: source::Stream::Book,
-                    token: self.context.book_token,
+                    token: self.context.tokens[source::Stream::Book as usize],
                     updates,
                     coverage: Vec::new(),
                 },
@@ -936,6 +2156,1788 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+    const WINDOW: i64 = 900_000;
+    fn save(engine: &Engine, text: &str) -> i64 {
+        match engine
+            .strategies(metten_engine::StrategyRequest::Save {
+                json: text.into(),
+                reviewed_json: text.into(),
+            })
+            .unwrap()
+        {
+            metten_engine::StrategyResponse::Saved { version } => version.id.parse().unwrap(),
+            other => panic!("save: {other:?}"),
+        }
+    }
+    fn learning(engine: &Engine) -> i64 {
+        save(engine, include_str!("../../examples/learning.json"))
+    }
+    fn price(text: &str) -> strategy::Decimal {
+        strategy::Decimal::parse(text).unwrap()
+    }
+    /// A strategy buying `side` once every condition holds, during `during` when given.
+    fn rules(inputs: &str, measurements: &str, side: &str, conditions: &str) -> String {
+        format!(
+            r#"{{"format":2,"name":"Observed driver test","inputs":[{inputs}],"measurements":[{measurements}],"purchase_options":[{{"id":"buy","side":{{"type":"fixed","side":"{side}"}},"when":{{"type":"all","conditions":[{conditions}]}}}}]}}"#
+        )
+    }
+    fn ask_input(id: &str, side: &str) -> String {
+        format!(
+            r#"{{"id":"{id}","source":"kalshi","instrument":"current_contract","field":"buyable_ask","unit":"contract_cents","side":"{side}"}}"#
+        )
+    }
+    fn underlying_input(id: &str, source: &str, field: &str) -> String {
+        format!(
+            r#"{{"id":"{id}","source":"{source}","instrument":"btc_usd","field":"{field}","unit":"usd_per_btc"}}"#
+        )
+    }
+    const OPENING_INPUT: &str = r#"{"id":"opening","source":"kalshi","instrument":"current_market","field":"opening_reference","unit":"usd_per_btc"}"#;
+    fn compare(reference: &str, comparison: &str, value: &str, unit: &str) -> String {
+        format!(
+            r#"{{"type":"compare","left":{{"reference":"{reference}"}},"comparison":"{comparison}","right":{{"value":"{value}","unit":"{unit}"}}}}"#
+        )
+    }
+    /// Buys YES while its ask is at most 50.
+    fn yes_at_most_50() -> String {
+        rules(
+            &ask_input("yes_ask", "yes"),
+            "",
+            "yes",
+            &compare("yes_ask", "at_most", "50", "contract_cents"),
+        )
+    }
+    /// Market `n` opens `n` windows after Go, plus five seconds (worker ms; Go is worker time 0).
+    fn open(n: i64) -> u64 {
+        (5000 + n * WINDOW) as u64
+    }
+    fn ticker(n: i64) -> String {
+        format!("KXBTC15M-M{n}")
+    }
+    fn descriptor(n: i64) -> strategy::MarketDescriptor {
+        strategy::MarketDescriptor {
+            series_id: "KXBTC15M".into(),
+            market_id: ticker(n),
+            contract_id: ticker(n),
+            open_ms: open(n) as i64,
+            close_ms: (open(n) as i64) + WINDOW,
+        }
+    }
+    fn observed_start(version: i64, go: i64) -> Start {
+        Start {
+            start_uuid: "00000000-0000-4000-8000-000000000009".into(),
+            strategy_version_id: version,
+            auto_transition: false,
+            settings: Settings {
+                quantity: 10,
+                minimum_price: price("0"),
+                maximum_price: price("100"),
+                starting_balance: 100 * DOLLAR,
+                limits: Some(DailyLimits {
+                    maximum_loss: 50 * DOLLAR,
+                    profit_target: None,
+                    resume_next_day: true,
+                }),
+            },
+            scenario_revision: OBSERVED_REVISION.into(),
+            markets: Vec::new(),
+            settlement_manifest: Vec::new(),
+            go_utc_ms: go,
+        }
+    }
+    use crate::providers::{Fence, Intake, Provider, SourceWorker, memory::Memory};
+    /// A source worker as the app runs it: the display requirements, every source enabled, Kalshi
+    /// connected with its book subscribed.
+    struct Sources {
+        worker: SourceWorker,
+        memory: Memory,
+        /// One fence per provider (Kalshi, Coinbase, Kraken), so one provider's failure is its own.
+        fences: [Fence; 3],
+        /// Kalshi book and BRTI sequence numbers, and the last Coinbase trade ID.
+        seq: [u64; 3],
+    }
+    impl Sources {
+        fn new() -> Self {
+            let memory = Memory::default();
+            let worker =
+                SourceWorker::new(source::SourceState::display().unwrap(), memory.clone()).unwrap();
+            let mut sources = Self {
+                worker,
+                memory,
+                fences: std::array::from_fn(|_| Fence::new()),
+                seq: [0, 0, 9],
+            };
+            sources.connect(Provider::Kalshi, 0);
+            sources.kalshi(
+                r#"{"type":"subscribed","msg":{"sid":1,"channel":"orderbook_delta"}}"#,
+                0,
+            );
+            sources
+        }
+        /// The source worker's clock 0 in UTC ms: the run's Go.
+        fn go(&self) -> i64 {
+            self.worker
+                .snapshot(0)
+                .unwrap()
+                .paper_frame(None)
+                .unwrap()
+                .now_utc
+        }
+        fn connect(&mut self, provider: Provider, at: u64) {
+            let stream = match provider {
+                Provider::Kalshi => source::Stream::Book,
+                Provider::Coinbase => source::Stream::Coinbase,
+                Provider::Kraken => source::Stream::Kraken,
+            };
+            let token = self.worker.tokens()[stream as usize];
+            self.worker
+                .connection(provider, token, source::Connection::Open, at)
+                .unwrap();
+        }
+        /// One raw provider message, received at `at` (worker ms), through the real decoder.
+        fn feed(
+            &mut self,
+            provider: Provider,
+            bytes: &str,
+            at: u64,
+        ) -> Result<(), crate::providers::Failure> {
+            let fence = &self.fences[provider as usize];
+            let mut item = Intake::new(
+                provider,
+                fence,
+                self.memory.copy(bytes.as_bytes()).unwrap(),
+                tokio::time::Instant::now(),
+            );
+            item.source_tokens = Some(self.worker.tokens());
+            item.receipt_ms = Some(at);
+            self.worker.process(item, at, 0, |_| Ok(()))
+        }
+        fn kalshi(&mut self, bytes: &str, at: u64) {
+            self.feed(Provider::Kalshi, bytes, at).unwrap();
+        }
+        /// A Kalshi book snapshot of market `n` showing these buyable asks: (cents, quantity).
+        fn book(&mut self, n: i64, yes: (u32, &str), no: (u32, &str), at: u64) {
+            self.seq[0] += 1;
+            // Buying YES at its ask sells NO to the best NO bid, and the other way round.
+            let bytes = format!(
+                r#"{{"type":"orderbook_snapshot","sid":1,"seq":{},"msg":{{"market_ticker":"{}","yes_dollars_fp":[["0.{:02}","{}"]],"no_dollars_fp":[["0.{:02}","{}"]]}}}}"#,
+                self.seq[0],
+                ticker(n),
+                100 - no.0,
+                no.1,
+                100 - yes.0,
+                yes.1
+            );
+            self.kalshi(&bytes, at);
+        }
+        /// BRTI subscribed and listed on the shared Kalshi socket.
+        fn brti(&mut self, at: u64) {
+            self.kalshi(
+                r#"{"type":"subscribed","msg":{"sid":2,"channel":"cfbenchmarks_value"}}"#,
+                at,
+            );
+            self.seq[1] += 1;
+            let list = format!(
+                r#"{{"type":"cfbenchmarks_value_indexlist","sid":2,"seq":{},"msg":{{"index_ids":["BRTI"]}}}}"#,
+                self.seq[1]
+            );
+            self.kalshi(&list, at);
+        }
+        /// One BRTI tick: a new provider time with `value`.
+        fn tick(&mut self, value: &str, at: u64) {
+            self.seq[1] += 1;
+            let bytes = format!(
+                r#"{{"type":"cfbenchmarks_value","sid":2,"seq":{},"msg":{{"index_id":"BRTI","data":"{{\"id\":\"BRTI\",\"time\":{},\"value\":\"{value}\"}}"}}}}"#,
+                self.seq[1], self.seq[1]
+            );
+            self.kalshi(&bytes, at);
+        }
+        /// Coinbase connected and subscribed, with its initial trade at `value`.
+        fn coinbase(&mut self, value: &str, at: u64) {
+            self.connect(Provider::Coinbase, at);
+            self.feed(Provider::Coinbase, r#"{"type":"subscriptions","channels":[{"name":"matches","product_ids":["BTC-USD"]},{"name":"heartbeat","product_ids":["BTC-USD"]}]}"#, at).unwrap();
+            self.seq[2] += 1;
+            self.trade("last_match", value, at).unwrap();
+        }
+        fn trade(
+            &mut self,
+            kind: &str,
+            value: &str,
+            at: u64,
+        ) -> Result<(), crate::providers::Failure> {
+            let bytes = format!(
+                r#"{{"type":"{kind}","product_id":"BTC-USD","trade_id":{},"price":"{value}","time":"2026-11-30T00:00:00Z"}}"#,
+                self.seq[2]
+            );
+            self.feed(Provider::Coinbase, &bytes, at)
+        }
+        /// The next consecutive Coinbase trade.
+        fn matched(&mut self, value: &str, at: u64) {
+            self.seq[2] += 1;
+            self.trade("match", value, at).unwrap();
+        }
+        /// A Coinbase heartbeat naming the last trade: the quiet interval is proven (decision 7).
+        fn heartbeat(&mut self, at: u64) {
+            let bytes = format!(
+                r#"{{"type":"heartbeat","product_id":"BTC-USD","last_trade_id":{}}}"#,
+                self.seq[2]
+            );
+            self.feed(Provider::Coinbase, &bytes, at).unwrap();
+        }
+        /// The source owner lists markets `n`, verified by discovery, with `floor_strike` when
+        /// given.
+        fn list(&mut self, markets: &[i64], floor_strike: Option<&str>, at: u64) {
+            let token = self.worker.tokens()[source::Stream::Metadata as usize];
+            let descriptors: Vec<_> = markets.iter().map(|n| descriptor(*n)).collect();
+            self.worker
+                .install_markets(&descriptors, token, at, |_| Ok(()))
+                .unwrap();
+            if let Some(value) = floor_strike {
+                self.reference(markets, value, at);
+            }
+        }
+        fn reference(&mut self, markets: &[i64], value: &str, at: u64) {
+            let references: Vec<_> = markets.iter().map(|n| (ticker(*n), price(value))).collect();
+            self.worker.install_references(&references, at).unwrap();
+        }
+        /// The source owner's read at `at`, after its own clock reached it.
+        fn frame(&mut self, at: u64, wanted: Option<&[Wanted]>) -> Frame {
+            self.worker.observe_stops(at).unwrap();
+            self.worker.advance(at, |_| Ok(())).unwrap();
+            let mut frame = self
+                .worker
+                .snapshot(at)
+                .unwrap()
+                .paper_frame(wanted)
+                .unwrap();
+            // This fixture drives the source clock without waiting for wall time.
+            frame.read_utc = frame.now_utc;
+            frame
+        }
+    }
+    /// How long before the source worker's clock 0 the run went: its markets close in the past,
+    /// so an explicit check on the real clock finds them closed. Reads move with it.
+    const BEHIND: i64 = 7_200_000;
+    /// An observed run whose driver reads a real source worker; run time equals worker time.
+    struct Live {
+        sources: Sources,
+        engine: Arc<Engine>,
+        driver: Driver,
+        observed: Observed,
+        run: i64,
+        stop: AtomicBool,
+        _workspace: Workspace,
+    }
+    impl Live {
+        /// Runs `strategy`, or the learning example when `None`, from worker time 0; the first
+        /// read starts the source owner recording changes for it.
+        fn new(strategy: Option<&str>) -> Self {
+            let mut sources = Sources::new();
+            let workspace = Workspace::new();
+            let engine = Arc::new(Engine::open(workspace.0.join("session.sqlite")).unwrap());
+            let version = strategy.map_or_else(|| learning(&engine), |text| save(&engine, text));
+            let reply = engine
+                .paper_start(observed_start(version, sources.go() - BEHIND))
+                .unwrap();
+            let driver = Driver::new(
+                engine.clone(),
+                reply.context.unwrap(),
+                vec![],
+                reply.summary.clone(),
+                Scenario::default(),
+            );
+            let mut observed = Observed::new(&engine, &reply.summary).unwrap();
+            observed.reader = sources.frame(0, Some(&[])).reader;
+            Self {
+                sources,
+                run: driver.context.run_id,
+                engine,
+                driver,
+                observed,
+                stop: AtomicBool::new(false),
+                _workspace: workspace,
+            }
+        }
+        /// The driver's read at `at`, as the playback thread makes it.
+        fn read(&mut self, at: u64) {
+            self.read_with(at, |_| ());
+        }
+        /// A read whose frame `change` alters first: only for what the worker cannot produce
+        /// synchronously (a sleep/wake rebase, final results read over HTTP).
+        fn read_with(&mut self, at: u64, change: impl FnOnce(&mut Frame)) {
+            let wanted = self
+                .observed
+                .wanted
+                .iter()
+                .map(|(ticker, close)| (ticker.clone(), close + BEHIND))
+                .collect::<Vec<_>>();
+            let mut frame = self.sources.frame(at, Some(&wanted));
+            for utc in [&mut frame.now_utc]
+                .into_iter()
+                .chain(frame.heard_utc.iter_mut().flatten())
+                .chain(frame.changes.iter_mut().map(|c| &mut c.0))
+                .chain(frame.confirmations.iter_mut().map(|c| &mut c.0))
+                .chain(frame.seeds.iter_mut().map(|c| &mut c.0))
+                .chain(frame.markets.iter_mut().map(|m| &mut m.open_utc))
+            {
+                *utc -= BEHIND;
+            }
+            for (utc, market) in &mut frame.metadata {
+                *utc -= BEHIND;
+                market.open_utc -= BEHIND;
+            }
+            for (_, _, close, receipt) in &mut frame.results {
+                *close -= BEHIND;
+                *receipt -= BEHIND;
+            }
+            change(&mut frame);
+            if let Err(error) = self.observed.step(&mut self.driver, frame, &self.stop) {
+                panic!("read at {at}: {error:?}");
+            }
+        }
+        /// Reads every `step` ms after `from` through `to`, after `feed` at each read's time.
+        fn hold(&mut self, from: u64, to: u64, step: u64, mut feed: impl FnMut(&mut Sources, u64)) {
+            let mut at = from;
+            while at < to {
+                at = (at + step).min(to);
+                feed(&mut self.sources, at);
+                self.read(at);
+            }
+        }
+        fn receipt(&self, n: i64) -> Option<MarketReceipt> {
+            self.engine
+                .paper_history(Some(self.run), None)
+                .unwrap()
+                .markets
+                .into_iter()
+                .find(|m| m.source_market_id == ticker(n))
+        }
+        fn participated(&self, n: i64) -> bool {
+            self.receipt(n).is_some_and(|m| m.participated)
+        }
+        /// (filled quantity, attempts) in market `n`.
+        fn bought(&self, n: i64) -> (String, String) {
+            self.receipt(n).map_or_else(
+                || ("0".into(), "0".into()),
+                |m| {
+                    (
+                        m.filled_quantity.unwrap_or_else(|| "0".into()),
+                        m.attempt_count,
+                    )
+                },
+            )
+        }
+        fn state(&self) -> String {
+            self.engine.paper_summary(self.run).unwrap().control_state
+        }
+        /// Source updates the driver confirmed: (time, stream, values, coverage).
+        #[allow(clippy::type_complexity)]
+        fn updates(
+            &self,
+        ) -> Vec<(
+            u64,
+            source::Stream,
+            Vec<source::BindingUpdate>,
+            Vec<strategy::CoverageFact>,
+        )> {
+            self.driver
+                .log
+                .iter()
+                .filter_map(|input| {
+                    let envelope = match &input.payload {
+                        Payload::Source(e) | Payload::SourceBook { envelope: e, .. } => e,
+                        _ => return None,
+                    };
+                    match &envelope.event {
+                        source::SourceEvent::Update {
+                            stream,
+                            updates,
+                            coverage,
+                            ..
+                        } => Some((input.virtual_ms, *stream, updates.clone(), coverage.clone())),
+                        _ => None,
+                    }
+                })
+                .collect()
+        }
+        fn events(&self, wanted: impl Fn(&source::SourceEvent) -> bool) -> Vec<u64> {
+            self.driver
+                .log
+                .iter()
+                .filter_map(|input| match &input.payload {
+                    Payload::Source(envelope) | Payload::SourceBook { envelope, .. }
+                        if wanted(&envelope.event) =>
+                    {
+                        Some(input.virtual_ms)
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+        fn disconnects(&self) -> usize {
+            self.events(|e| {
+                matches!(
+                    e,
+                    source::SourceEvent::Connection {
+                        state: source::Connection::Disconnected,
+                        ..
+                    }
+                )
+            })
+            .len()
+        }
+        /// The binding of `input` (and of market `n` when given).
+        fn binding(&self, input: &str, n: Option<i64>) -> u32 {
+            self.observed
+                .catalog
+                .iter()
+                .find(|b| b.input_id == input && market_of(b) == n.map(ticker).as_deref())
+                .unwrap()
+                .binding_id
+        }
+    }
+    /// The worker rolls market 0 over into prepared market 1: it fences its stale views, which for
+    /// paper is continuity, not a Kalshi loss. Market 1's metadata and book stay current, and the
+    /// run enters it at its opening.
+    #[test]
+    fn a_healthy_rollover_through_the_worker_enters_the_successor() {
+        let mut h = Live::new(None);
+        h.sources.list(&[0, 1], None, 0);
+        h.sources.book(0, (35, "100"), (70, "100"), 0);
+        h.sources.book(1, (35, "100"), (70, "100"), 0);
+        h.read(open(0) - 1000);
+        h.read(open(0) + 200);
+        assert!(h.participated(0));
+        // Only the successor's book keeps arriving; the run's own values renew while it is heard.
+        h.hold(open(0) + 200, open(1) - 800, 4000, |s, at| {
+            s.book(1, (35, "100"), (70, "100"), at)
+        });
+        h.sources.book(1, (35, "100"), (70, "100"), open(1) - 500);
+        h.read(open(1) + 200);
+        assert_eq!(h.disconnects(), 0);
+        assert!(h.participated(1));
+        assert_ne!(h.state(), "stopped");
+    }
+    /// A book change received just before an opening is applied before the boundary that could
+    /// spend it, though the read comes after: the entry fill uses the new quantity.
+    #[test]
+    fn a_quiet_prepared_book_is_available_when_playback_begins() {
+        let mut h = Live::new(Some(&yes_at_most_50()));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (40, "3"), (60, "100"), 0);
+        h.sources.frame(1000, Some(&[]));
+        h.read(open(0) - 1000);
+        h.read(open(0) + 200);
+        assert_eq!(h.bought(0), ("3".into(), "1".into()));
+    }
+    #[test]
+    fn a_book_change_queued_at_an_opening_is_applied_before_it() {
+        let mut h = Live::new(Some(&yes_at_most_50()));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (40, "100"), (60, "100"), 0);
+        h.read(1000);
+        h.sources.book(0, (40, "3"), (60, "100"), open(0) - 100);
+        h.read(open(0) + 200);
+        assert_eq!(h.bought(0), ("3".into(), "1".into()));
+    }
+    #[test]
+    fn a_temporarily_missing_reference_can_recover_without_being_replaced() {
+        let text = rules(
+            &[ask_input("yes_ask", "yes"), OPENING_INPUT.into()].join(","),
+            "",
+            "yes",
+            &[
+                compare("opening", "at_least", "1", "usd_per_btc"),
+                compare("yes_ask", "at_most", "50", "contract_cents"),
+            ]
+            .join(","),
+        );
+        let mut h = Live::new(Some(&text));
+        h.sources.list(&[0], Some("97000"), 0);
+        h.sources.book(0, (60, "100"), (40, "100"), 0);
+        h.read(1000);
+        h.read(open(0) + 200);
+        assert!(h.participated(0));
+        h.read_with(open(0) + 500, |frame| {
+            let mut awaiting = frame.markets[0].clone();
+            awaiting.verified = false;
+            awaiting.opening = None;
+            frame.metadata.push((frame.now_utc, awaiting));
+        });
+        h.sources.list(&[0], Some("97000"), open(0) + 1000);
+        h.sources.book(0, (40, "100"), (60, "100"), open(0) + 1000);
+        h.read(open(0) + 1200);
+        assert_eq!(h.bought(0), ("10".into(), "1".into()));
+    }
+    #[test]
+    fn a_coinbase_trade_cannot_extend_its_confirming_heartbeat() {
+        let text = format!(
+            r#"{{"format":2,"name":"Heartbeat expiry","inputs":[{},{}],"purchase_options":[{{"id":"buy","during":{{"start_seconds":6,"end_seconds":8}},"side":{{"type":"fixed","side":"yes"}},"when":{}}}]}}"#,
+            ask_input("yes_ask", "yes"),
+            underlying_input("coinbase", "coinbase", "last_trade"),
+            compare("coinbase", "at_least", "98000", "usd_per_btc"),
+        );
+        let mut h = Live::new(Some(&text));
+        h.sources.list(&[0], None, 0);
+        h.sources.coinbase("97000", 0);
+        h.sources.heartbeat(0);
+        h.sources.book(0, (40, "100"), (60, "100"), 0);
+        h.read(1000);
+        h.sources.book(0, (40, "100"), (60, "100"), 4900);
+        h.read(5200);
+        assert!(h.participated(0));
+        h.sources.matched("99000", 9000);
+        h.read(9200);
+        h.sources.book(0, (40, "100"), (60, "100"), 11_000);
+        h.read(11_200);
+        assert_eq!(h.bought(0), ("0".into(), "0".into()));
+    }
+    #[test]
+    fn a_late_opening_reference_waits_within_the_monitored_window_without_backdating() {
+        let text = rules(
+            &[ask_input("yes_ask", "yes"), OPENING_INPUT.into()].join(","),
+            "",
+            "yes",
+            &compare("opening", "at_least", "1", "usd_per_btc"),
+        );
+        let mut h = Live::new(Some(&text));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (40, "100"), (60, "100"), 0);
+        h.read(1000);
+        h.sources.book(0, (40, "100"), (60, "100"), 4900);
+        h.read(5200);
+        assert!(h.participated(0));
+        assert_eq!(h.bought(0), ("0".into(), "0".into()));
+        h.sources.reference(&[0], "97000", 8000);
+        h.read(8200);
+        assert_eq!(h.bought(0), ("10".into(), "1".into()));
+        assert!(
+            h.receipt(0)
+                .unwrap()
+                .attempt_virtual_ms
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+                >= 8000
+        );
+    }
+    #[test]
+    fn waiting_for_the_opening_reference_does_not_extend_a_purchase_deadline() {
+        let text = format!(
+            r#"{{"format":2,"name":"Reference after deadline","inputs":[{},{}],"purchase_options":[{{"id":"buy","during":{{"start_seconds":1,"end_seconds":2}},"side":{{"type":"fixed","side":"yes"}},"when":{}}}]}}"#,
+            ask_input("yes_ask", "yes"),
+            OPENING_INPUT,
+            compare("opening", "at_least", "1", "usd_per_btc"),
+        );
+        let mut h = Live::new(Some(&text));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (40, "100"), (60, "100"), 0);
+        h.read(1000);
+        h.sources.book(0, (40, "100"), (60, "100"), 4900);
+        h.read(5200);
+        assert!(h.participated(0));
+        h.sources.reference(&[0], "97000", 8000);
+        h.read(8200);
+        assert_eq!(h.bought(0), ("0".into(), "0".into()));
+    }
+    #[test]
+    fn a_changed_reference_does_not_stop_the_healthy_successor() {
+        let text = rules(
+            &[ask_input("yes_ask", "yes"), OPENING_INPUT.into()].join(","),
+            "",
+            "yes",
+            &compare("opening", "at_least", "1", "usd_per_btc"),
+        );
+        let mut h = Live::new(Some(&text));
+        h.sources.list(&[0, 1], Some("97000"), 0);
+        h.sources.book(0, (40, "100"), (60, "100"), 0);
+        h.sources.book(1, (40, "100"), (60, "100"), 0);
+        h.read(1000);
+        h.sources.reference(&[0], "97100", 1500);
+        h.read(2000);
+        h.sources.book(1, (41, "100"), (60, "100"), 2500);
+        h.read(3000);
+        assert_ne!(h.state(), "stopped");
+        assert!(h.observed.verified.contains(&ticker(1)));
+        assert!(!h.observed.verified.contains(&ticker(0)));
+    }
+    /// Learning example: in market 0's purchase window (60–120 s after open) the NO ask moves
+    /// from 70 to 25 (four shown) and back to 70 between two reads. Every accepted change is an
+    /// ordered observation at its receipt time, so the 25 is seen and bought.
+    #[test]
+    fn an_ask_moving_and_returning_between_reads_is_still_observed() {
+        let mut h = Live::new(None);
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (35, "100"), (70, "100"), 0);
+        h.read(open(0) - 1000);
+        h.read(open(0) + 200);
+        assert!(h.participated(0));
+        // Inside the checkpoint window the remembered side is YES (35 < 40).
+        h.hold(open(0) + 200, open(0) + 60_000, 4000, |s, at| {
+            s.book(0, (35, "100"), (70, "100"), at)
+        });
+        h.sources.book(0, (35, "100"), (25, "4"), open(0) + 60_500);
+        h.sources
+            .book(0, (35, "100"), (70, "100"), open(0) + 60_600);
+        h.read(open(0) + 61_000);
+        assert_eq!(h.bought(0), ("4".into(), "1".into()));
+    }
+    /// Rolling history on two streams, Coinbase and BRTI, warms up together: every input that
+    /// advances the clock carries coverage for every heard stream, so both histories are complete
+    /// at the opening and the rule buys there.
+    #[test]
+    fn rolling_history_on_coinbase_and_brti_warms_up_and_buys() {
+        let text = rules(
+            &[
+                ask_input("yes_ask", "yes"),
+                underlying_input("coinbase", "coinbase", "last_trade"),
+                underlying_input("brti", "brti", "index_value"),
+            ]
+            .join(","),
+            &[
+                r#"{"id":"coinbase_average","operation":"rolling_average","of":{"reference":"coinbase"},"lookback_seconds":2}"#,
+                r#"{"id":"brti_average","operation":"rolling_average","of":{"reference":"brti"},"lookback_seconds":2}"#,
+            ]
+            .join(","),
+            "yes",
+            &[
+                r#"{"type":"compare","left":{"reference":"coinbase"},"comparison":"at_least","right":{"reference":"coinbase_average"}}"#.to_string(),
+                r#"{"type":"compare","left":{"reference":"brti"},"comparison":"at_least","right":{"reference":"brti_average"}}"#.to_string(),
+                compare("yes_ask", "at_most", "50", "contract_cents"),
+            ]
+            .join(","),
+        );
+        let mut h = Live::new(Some(&text));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (40, "100"), (60, "100"), 0);
+        h.sources.coinbase("97000", 0);
+        h.sources.brti(0);
+        h.sources.tick("97000", 0);
+        h.hold(0, open(0) + 500, 500, |s, at| {
+            s.heartbeat(at);
+            s.tick("97000", at);
+            s.book(0, (40, "100"), (60, "100"), at);
+        });
+        let covered = |h: &Live, binding: u32| {
+            h.updates()
+                .iter()
+                .flat_map(|(_, _, _, coverage)| coverage)
+                .any(|c| c.binding_id == binding)
+        };
+        assert!(covered(&h, h.binding("coinbase", None)));
+        assert!(covered(&h, h.binding("brti", None)));
+        assert_eq!(h.bought(0), ("10".into(), "1".into()));
+    }
+    /// A purchase window one second long, with no change and no lease renewal inside it, is
+    /// evaluated at its start: the rule's deadline is an input of its own.
+    #[test]
+    fn a_one_second_purchase_window_is_not_missed() {
+        let text = format!(
+            r#"{{"format":2,"name":"Short window","inputs":[{}],"purchase_options":[{{"id":"buy","during":{{"start_seconds":60,"end_seconds":61}},"side":{{"type":"fixed","side":"yes"}},"when":{}}}]}}"#,
+            ask_input("yes_ask", "yes"),
+            compare("yes_ask", "at_most", "50", "contract_cents"),
+        );
+        let mut h = Live::new(Some(&text));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (40, "100"), (60, "100"), 0);
+        h.read(open(0) - 1000);
+        h.read(open(0) + 200);
+        assert!(h.participated(0));
+        // Reads 4 s apart straddle [60 s, 61 s) without landing in it.
+        h.hold(open(0) + 2000, open(0) + 66_000, 4000, |s, at| {
+            s.book(0, (40, "100"), (60, "100"), at)
+        });
+        assert!(!h.driver.log.iter().any(|i| {
+            (open(0) + 60_000..open(0) + 61_000).contains(&i.virtual_ms)
+                && i.virtual_ms != open(0) + 60_000
+        }));
+        assert_eq!(h.bought(0), ("10".into(), "1".into()));
+    }
+    #[test]
+    fn an_empty_successor_side_does_not_discard_a_current_purchase_interval() {
+        for loss in ["none", "gap", "overflow"] {
+            let text = format!(
+                r#"{{"format":2,"name":"Empty successor side","inputs":[{}],"purchase_options":[{{"id":"buy","during":{{"start_seconds":1,"end_seconds":2}},"side":{{"type":"fixed","side":"yes"}},"when":{}}}]}}"#,
+                ask_input("yes_ask", "yes"),
+                compare("yes_ask", "at_most", "50", "contract_cents"),
+            );
+            let mut h = Live::new(Some(&text));
+            h.sources.list(&[0, 1], None, 0);
+            h.sources.book(0, (60, "100"), (40, "100"), 0);
+            h.sources.book(1, (60, "100"), (40, "100"), 0);
+            h.read(open(0) - 1000);
+            h.read(open(0) + 200);
+            assert!(h.participated(0));
+            h.sources.book(0, (40, "100"), (60, "100"), open(0) + 1100);
+            h.sources.seq[0] += 1;
+            h.sources.kalshi(
+            &format!(r#"{{"type":"orderbook_snapshot","sid":1,"seq":{},"msg":{{"market_ticker":"{}","yes_dollars_fp":[["0.40","100"]],"no_dollars_fp":[]}}}}"#, h.sources.seq[0], ticker(1)),
+            open(0) + 1200,
+        );
+            if loss == "gap" {
+                let token = h.sources.worker.tokens()[source::Stream::Book as usize];
+                h.sources.seq[0] += 2;
+                let bytes = format!(
+                    r#"{{"type":"orderbook_delta","sid":1,"seq":{},"msg":{{"market_ticker":"{}","side":"no","price_dollars":"0.40","delta_fp":"1"}}}}"#,
+                    h.sources.seq[0],
+                    ticker(0)
+                );
+                h.sources
+                    .feed(Provider::Kalshi, &bytes, open(0) + 1800)
+                    .unwrap();
+                assert_ne!(
+                    h.sources.worker.tokens()[source::Stream::Book as usize],
+                    token
+                );
+            } else {
+                if loss == "overflow" {
+                    for n in 0..129 {
+                        h.sources
+                            .book(0, (60, "100"), (40, "100"), open(0) + 1201 + n);
+                    }
+                }
+                h.sources.book(0, (60, "100"), (40, "100"), open(0) + 1800);
+            }
+            h.read(open(0) + 2000);
+            if loss == "none" {
+                assert_eq!(h.bought(0), ("10".into(), "1".into()));
+                assert_eq!(h.disconnects(), 0);
+            } else {
+                assert_eq!(h.bought(0), ("0".into(), "0".into()), "{loss}");
+                assert_eq!(h.disconnects(), 1, "{loss}");
+            }
+        }
+    }
+    #[test]
+    fn removing_the_last_ask_blocks_purchases_until_real_liquidity_returns() {
+        let text = format!(
+            r#"{{"format":2,"name":"Removed ask","inputs":[{}],"purchase_options":[{{"id":"buy","during":{{"start_seconds":1,"end_seconds":3}},"side":{{"type":"fixed","side":"yes"}},"when":{}}}]}}"#,
+            ask_input("yes_ask", "yes"),
+            compare("yes_ask", "at_most", "50", "contract_cents"),
+        );
+        let mut h = Live::new(Some(&text));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (40, "100"), (60, "100"), 0);
+        h.read(open(0) - 1000);
+        h.read(open(0) + 200);
+        assert!(h.participated(0));
+        h.sources.seq[0] += 1;
+        h.sources.kalshi(
+            &format!(r#"{{"type":"orderbook_delta","sid":1,"seq":{},"msg":{{"market_ticker":"{}","side":"no","price_dollars":"0.60","delta_fp":"-100"}}}}"#, h.sources.seq[0], ticker(0)),
+            open(0) + 500,
+        );
+        h.read(open(0) + 500);
+        h.read(open(0) + 1000);
+        assert_eq!(h.bought(0), ("0".into(), "0".into()));
+        h.sources.book(0, (45, "100"), (60, "100"), open(0) + 1500);
+        h.read(open(0) + 1500);
+        assert_eq!(h.bought(0), ("10".into(), "1".into()));
+    }
+    /// Stop after this market on a quiet feed with no successor: the market's close is an input,
+    /// so the run stops there.
+    #[test]
+    fn a_hold_maturing_before_close_is_evaluated_before_retirement() {
+        let text = format!(
+            r#"{{"format":2,"name":"Last interval","inputs":[{}],"purchase_options":[{{"id":"buy","side":{{"type":"fixed","side":"yes"}},"when":{{"type":"held_for","duration_seconds":1,"condition":{}}}}}]}}"#,
+            ask_input("yes_ask", "yes"),
+            compare("yes_ask", "less_than", "50", "contract_cents"),
+        );
+        let mut h = Live::new(Some(&text));
+        h.sources.list(&[0, 1], None, 0);
+        h.sources.book(0, (60, "100"), (40, "100"), 0);
+        h.sources.book(1, (60, "100"), (40, "100"), 0);
+        h.read(1000);
+        h.read(open(0) + 200);
+        let close = open(1);
+        h.hold(open(0) + 200, close - 1500, 4000, |s, at| {
+            s.book(0, (60, "100"), (40, "100"), at)
+        });
+        h.sources.book(0, (40, "100"), (60, "100"), close - 1100);
+        h.read(close - 200);
+        assert_eq!(h.bought(0), ("0".into(), "0".into()));
+        h.read(close + 200);
+        assert_eq!(h.bought(0), ("10".into(), "1".into()));
+        assert_eq!(
+            h.receipt(0).unwrap().attempt_virtual_ms,
+            Some((close - 100).to_string())
+        );
+    }
+
+    #[test]
+    fn a_missed_opening_with_continuous_coverage_still_frees_the_expired_slot() {
+        let text = rules(
+            &[
+                ask_input("yes_ask", "yes"),
+                underlying_input("coinbase", "coinbase", "last_trade"),
+            ]
+            .join(","),
+            "",
+            "yes",
+            &compare("yes_ask", "less_than", "5", "contract_cents"),
+        );
+        let mut h = Live::new(Some(&text));
+        h.sources.list(&[0, 1], None, 0);
+        h.sources.book(0, (60, "100"), (40, "100"), 0);
+        h.sources.book(1, (60, "100"), (40, "100"), 0);
+        h.sources.coinbase("97000", 0);
+        h.sources.heartbeat(0);
+        h.read(1000);
+        h.read(open(0) + 200);
+        h.hold(open(0) + 200, open(1) - 200, 4000, |s, at| {
+            s.book(0, (60, "100"), (40, "100"), at);
+            s.heartbeat(at);
+        });
+        h.read(open(1) + 2000);
+        assert!(!h.participated(1));
+        h.sources.list(&[1, 2], None, open(1) + 2500);
+        h.sources.book(2, (60, "100"), (40, "100"), open(1) + 2500);
+        h.sources.heartbeat(open(1) + 2500);
+        h.read(open(1) + 3000);
+        assert_ne!(h.state(), "stopped");
+        assert!(
+            h.driver
+                .catalog(&h.stop)
+                .unwrap()
+                .iter()
+                .any(|b| market_of(b) == Some(ticker(2).as_str()))
+        );
+    }
+
+    #[test]
+    fn stop_after_this_market_stops_at_close_on_a_quiet_feed() {
+        let mut h = Live::new(None);
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (35, "100"), (70, "100"), 0);
+        h.read(open(0) - 1000);
+        h.read(open(0) + 200);
+        assert!(h.participated(0));
+        h.engine
+            .paper_control(h.run, Control::StopAfterMarket)
+            .unwrap();
+        // Nothing arrives at all: no change, no successor, no heard feed.
+        h.hold(open(0) + 200, open(1) + 1000, 60_000, |_, _| ());
+        assert_eq!(h.state(), "stopped");
+        assert!(
+            h.driver
+                .log
+                .iter()
+                .any(|i| i.virtual_ms == open(1) && matches!(i.payload, Payload::Advance))
+        );
+    }
+    /// Kalshi shows `floor_strike` after the market is verified: the opening reference is sent
+    /// once, when it first appears (decision 9). If it later changes, the market is treated as
+    /// replaced: unverified, never re-verified, and nothing is bought in it.
+    #[test]
+    fn a_late_floor_strike_is_sent_once_and_a_changed_one_blocks_purchases() {
+        let text = rules(
+            &[ask_input("yes_ask", "yes"), OPENING_INPUT.to_string()].join(","),
+            "",
+            "yes",
+            &[
+                compare("opening", "at_least", "1", "usd_per_btc"),
+                compare("yes_ask", "at_most", "50", "contract_cents"),
+            ]
+            .join(","),
+        );
+        let references = |h: &Live| {
+            h.updates()
+                .into_iter()
+                .filter(|(_, s, _, _)| *s == source::Stream::Metadata)
+                .flat_map(|(_, _, updates, _)| updates)
+                .count()
+        };
+        let unverified = |h: &Live| {
+            h.events(|e| {
+                matches!(
+                    e,
+                    source::SourceEvent::Metadata {
+                        verified: false,
+                        ..
+                    }
+                )
+            })
+            .len()
+        };
+        for changed in [false, true] {
+            let mut h = Live::new(Some(&text));
+            h.sources.list(&[0], None, 0);
+            h.sources.book(0, (40, "100"), (60, "100"), 0);
+            h.read(1000);
+            assert_eq!(references(&h), 0);
+            h.sources.reference(&[0], "97000", 1500);
+            h.read(2000);
+            h.read(3000);
+            assert_eq!(references(&h), 1);
+            if changed {
+                h.sources.reference(&[0], "97100.5", 3500);
+            }
+            h.sources.book(0, (40, "100"), (60, "100"), open(0) - 500);
+            h.read(open(0) - 100);
+            h.read(open(0) + 200);
+            assert_eq!(unverified(&h), usize::from(changed), "changed {changed}");
+            assert_eq!(h.participated(0), !changed, "changed {changed}");
+            assert_eq!(references(&h), 1);
+        }
+    }
+    /// The first read that finds Coinbase open also finds its buffer overflowed: every change of
+    /// that read is dropped, not the first 128 applied as if continuous. The next trade
+    /// initializes the price.
+    #[test]
+    fn an_overflow_discards_observations_and_initializes_only_the_current_price() {
+        let text = rules(
+            &[
+                ask_input("yes_ask", "yes"),
+                underlying_input("coinbase", "coinbase", "last_trade"),
+            ]
+            .join(","),
+            "",
+            "yes",
+            &compare("coinbase", "at_least", "1", "usd_per_btc"),
+        );
+        let mut h = Live::new(Some(&text));
+        h.sources.coinbase("97000", 10);
+        for i in 0..129 {
+            h.sources.matched(&format!("{}", 97001 + i), 20 + i);
+        }
+        h.sources.heartbeat(200);
+        h.read(300);
+        let coinbase = |h: &Live| {
+            h.updates()
+                .into_iter()
+                .filter(|(_, s, updates, _)| {
+                    *s == source::Stream::Coinbase && updates.iter().any(|u| u.value.is_some())
+                })
+                .count()
+        };
+        assert_eq!(coinbase(&h), 1);
+        assert!(
+            h.updates()
+                .iter()
+                .filter(|(_, stream, _, _)| *stream == source::Stream::Coinbase)
+                .flat_map(|(_, _, updates, _)| updates)
+                .all(|u| matches!(u.value, Some(source::ValueUpdate::Initialize(_))))
+        );
+        h.sources.matched("97500", 400);
+        h.sources.heartbeat(450);
+        h.read(500);
+        assert_eq!(coinbase(&h), 2);
+    }
+    /// Coinbase history is covered from the start of its continuously heard interval. A gap (a
+    /// skipped trade ID fails the feed) ends that interval: no later coverage reaches back
+    /// across the hole.
+    #[test]
+    fn a_coinbase_gap_breaks_coverage() {
+        let text = rules(
+            &[ask_input("yes_ask", "yes"), underlying_input("coinbase", "coinbase", "last_trade")].join(","),
+            r#"{"id":"average","operation":"rolling_average","of":{"reference":"coinbase"},"lookback_seconds":60}"#,
+            "yes",
+            &[
+                r#"{"type":"compare","left":{"reference":"coinbase"},"comparison":"at_least","right":{"reference":"average"}}"#.to_string(),
+                compare("yes_ask", "at_most", "50", "contract_cents"),
+            ]
+            .join(","),
+        );
+        let mut h = Live::new(Some(&text));
+        h.sources.coinbase("97000", 0);
+        h.hold(0, 12_000, 1000, |s, at| s.heartbeat(at));
+        let binding = h.binding("coinbase", None);
+        let starts = |h: &Live, after: u64| {
+            h.updates()
+                .into_iter()
+                .filter(|(t, ..)| *t > after)
+                .flat_map(|(_, _, _, coverage)| coverage)
+                .filter(|c| c.binding_id == binding)
+                .map(|c| c.start_ms)
+                .collect::<Vec<_>>()
+        };
+        assert!(starts(&h, 0).iter().any(|start| *start < 5000));
+        // Trade 12 never arrives: 13 is a gap that fails the feed.
+        h.sources.seq[2] += 2;
+        assert!(h.sources.trade("match", "97001", 12_500).is_err());
+        h.read(13_000);
+        assert_eq!(h.disconnects(), 1);
+        // Reconnected under a new connection, its initial trade restarts the sequence.
+        let token = h.sources.worker.tokens()[source::Stream::Coinbase as usize];
+        h.sources
+            .worker
+            .connection(
+                Provider::Coinbase,
+                token,
+                source::Connection::Disconnected,
+                13_500,
+            )
+            .unwrap();
+        h.sources.fences[Provider::Coinbase as usize] = Fence::new();
+        h.sources.coinbase("97002", 14_000);
+        h.read(15_000);
+        // That read also saw the reconnect's revocation and dropped its trade: the next one
+        // initializes the price again.
+        h.sources.matched("97003", 15_500);
+        h.hold(15_500, 30_000, 1000, |s, at| s.heartbeat(at));
+        let after_gap = starts(&h, 13_000);
+        assert!(!after_gap.is_empty());
+        assert!(
+            after_gap.iter().all(|start| *start >= 13_000),
+            "{after_gap:?}"
+        );
+        assert_ne!(h.state(), "stopped");
+    }
+    /// A read of an unreadable view (here a provider's failed connection not yet observed as
+    /// stopped) fails, clears the buffer and marks every stream lost, so the next read drops
+    /// nothing silently and mixes no changes across the hole.
+    #[test]
+    fn an_unreadable_view_loses_the_buffer() {
+        let mut h = Live::new(Some(&yes_at_most_50()));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (40, "100"), (60, "100"), 0);
+        h.read(1000);
+        h.sources.coinbase("97000", 1100);
+        h.sources.seq[2] += 2;
+        assert!(h.sources.trade("match", "97001", 1200).is_err());
+        h.sources.book(0, (45, "100"), (55, "100"), 1300);
+        let view = h.sources.worker.snapshot(1300).unwrap();
+        assert!(view.paper_frame(Some(&[])).is_err());
+        let frame = h.sources.frame(1400, Some(&[]));
+        assert_eq!(frame.lost, [true; 6]);
+        assert!(frame.changes.is_empty());
+    }
+    /// BRTI stalls while Kalshi book changes keep arriving: BRTI is heard on its own stream,
+    /// so its price lapses and a rule needing it cannot buy until BRTI is heard again.
+    #[test]
+    fn a_stalled_brti_lapses_while_the_book_keeps_arriving() {
+        let text = rules(
+            &[
+                ask_input("yes_ask", "yes"),
+                underlying_input("brti", "brti", "index_value"),
+            ]
+            .join(","),
+            "",
+            "yes",
+            &[
+                compare("brti", "at_least", "90000", "usd_per_btc"),
+                compare("yes_ask", "at_most", "50", "contract_cents"),
+            ]
+            .join(","),
+        );
+        let mut h = Live::new(Some(&text));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (60, "100"), (40, "100"), 0);
+        h.sources.brti(0);
+        h.sources.tick("91000", 0);
+        h.read(open(0) - 1000);
+        h.read(open(0) + 200);
+        assert!(h.participated(0));
+        // BRTI last heard at 0; the book keeps arriving and its ask now qualifies.
+        h.hold(open(0) + 200, open(0) + 16_000, 4000, |s, at| {
+            s.book(0, (60, "100"), (40, "100"), at)
+        });
+        h.sources.book(0, (45, "3"), (55, "100"), open(0) + 17_000);
+        h.read(open(0) + 17_000);
+        assert_eq!(h.receipt(0).unwrap().attempt_count, "0");
+        // BRTI heard again with a new tick: the rule buys against the current book.
+        h.sources.tick("91001", open(0) + 19_000);
+        h.read(open(0) + 19_000);
+        assert_eq!(h.bought(0), ("3".into(), "1".into()));
+    }
+    /// A strategy reading both `yes_ask` and `no_ask` receives both from one book change.
+    #[test]
+    fn yes_and_no_ask_inputs_are_both_supplied() {
+        let text = rules(
+            &[ask_input("yes_ask", "yes"), ask_input("no_ask", "no")].join(","),
+            "",
+            "no",
+            &[
+                compare("no_ask", "at_most", "30", "contract_cents"),
+                compare("yes_ask", "at_least", "60", "contract_cents"),
+            ]
+            .join(","),
+        );
+        let mut h = Live::new(Some(&text));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (65, "100"), (35, "100"), 0);
+        h.read(open(0) - 1000);
+        let first = h
+            .updates()
+            .into_iter()
+            .find(|(_, s, ..)| *s == source::Stream::Book)
+            .unwrap()
+            .2;
+        let mut inputs: Vec<_> = first.iter().map(|u| u.binding.input_id.clone()).collect();
+        inputs.sort_unstable();
+        assert_eq!(inputs, ["no_ask", "yes_ask"]);
+        h.read(open(0) + 200);
+        h.sources.book(0, (66, "100"), (28, "5"), open(0) + 2000);
+        h.read(open(0) + 2000);
+        assert_eq!(h.bought(0), ("5".into(), "1".into()));
+    }
+    /// A sleep/wake rebase drops every feed's freshness: the driver disconnects, restarts prices
+    /// as initializations and misses an opening it sees late. A clock that steps back submits
+    /// nothing and counts as a loss on the next read. The rebase itself is the source owner's
+    /// (its loss flags are set here); everything else comes through the worker.
+    #[test]
+    fn a_sleep_wake_rebase_restarts_feeds_and_misses_a_late_opening() {
+        let mut h = Live::new(None);
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (35, "100"), (70, "100"), 0);
+        h.read(open(0) - 1000);
+        // Asleep across the opening; on wake the source owner rebased its clock.
+        h.sources.book(0, (35, "100"), (70, "100"), open(0) + 4900);
+        h.read_with(open(0) + 5000, |f| f.lost = [true; 6]);
+        assert_eq!(h.disconnects(), 1);
+        assert!(
+            h.events(|e| matches!(e, source::SourceEvent::Boundary { .. }))
+                .is_empty()
+        );
+        h.sources.book(0, (34, "100"), (70, "100"), open(0) + 5900);
+        h.read(open(0) + 6000);
+        assert!(!h.participated(0));
+        assert!(
+            h.updates()
+                .iter()
+                .filter(
+                    |(at, stream, _, _)| *at == open(0) + 5000 && *stream == source::Stream::Book
+                )
+                .flat_map(|(_, _, updates, _)| updates)
+                .any(|u| matches!(u.value, Some(source::ValueUpdate::Initialize(_))))
+        );
+        assert!(
+            h.updates()
+                .iter()
+                .flat_map(|(_, _, _, coverage)| coverage)
+                .all(|c| c.end_ms <= open(0) + 5000 || c.start_ms >= open(0) + 5000)
+        );
+        // The clock steps back: nothing is submitted, and the next read counts a loss.
+        let inputs = h.driver.log.len();
+        h.read_with(open(0) + 7000, |f| f.now_utc -= 5000);
+        assert_eq!(h.driver.log.len(), inputs);
+        h.read(open(0) + 8000);
+        assert_eq!(h.disconnects(), 2);
+        assert_ne!(h.state(), "stopped");
+    }
+    #[test]
+    fn rotation_keeps_the_opening_while_reference_data_is_pending() {
+        let inputs: Vec<_> = (0..31)
+            .map(|i| ask_input(&format!("ask_{i}"), "selected_side"))
+            .chain([OPENING_INPUT.to_string()])
+            .collect();
+        let text = rules(
+            &inputs.join(","),
+            "",
+            "yes",
+            &compare("ask_0", "at_most", "5", "contract_cents"),
+        );
+        for loss in [false, true] {
+            let mut h = Live::new(Some(&text));
+            h.sources.list(&[0, 1], None, 0);
+            h.read(1000);
+            h.read(open(0) + 200);
+            assert!(h.driver.context.epoch_ms > 0);
+            assert!(h.participated(0));
+            assert_eq!(h.bought(0), ("0".into(), "0".into()));
+            h.sources.reference(&[0], "97000", 8000);
+            h.sources.book(0, (3, "100"), (97, "100"), 8000);
+            h.read_with(8200, |frame| frame.lost = [loss; 6]);
+            assert_eq!(h.bought(0), ("10".into(), "1".into()));
+        }
+    }
+    /// Decisions 10/11: 31 selected asks and an opening reference bind 63 per market, so two
+    /// markets fit the evaluator's 128. Normally the run rotates at the next full opening.
+    /// When that opening is missed (seen late) there is no
+    /// boundary, and the next registration, which would not fit, rotates instead of overflowing.
+    #[test]
+    fn a_run_rotates_at_capacity_even_after_a_missed_opening() {
+        let inputs: Vec<_> = (0..31)
+            .map(|i| ask_input(&format!("ask_{i}"), "selected_side"))
+            .chain([OPENING_INPUT.to_string()])
+            .collect();
+        let text = rules(
+            &inputs.join(","),
+            "",
+            "yes",
+            &compare("ask_0", "at_most", "5", "contract_cents"),
+        );
+        for missed in [false, true] {
+            let mut h = Live::new(Some(&text));
+            h.sources.list(&[0, 1], None, 0);
+            h.read(1000);
+            h.read(open(0) + 200);
+            let previous_epoch = h.driver.context.epoch_ms;
+            h.hold(open(0) + 200, open(1) - 60_000, 300_000, |_, _| ());
+            h.read(open(1) + if missed { 5000 } else { 200 });
+            if missed {
+                h.sources.list(&[1, 2], None, open(1) + 6000);
+                h.read(open(1) + 6000);
+            }
+            assert!(
+                h.driver.context.epoch_ms > previous_epoch,
+                "missed {missed}"
+            );
+            assert_ne!(h.state(), "stopped", "missed {missed}");
+            assert_eq!(h.participated(1), !missed);
+            let ready = open(1) + 8000;
+            h.sources.reference(&[1], "97000", ready);
+            h.sources.book(1, (3, "100"), (97, "100"), ready);
+            h.read(ready + 200);
+            if missed {
+                assert!(!h.participated(1));
+                assert_eq!(h.bought(1), ("0".into(), "0".into()));
+            } else {
+                assert_eq!(h.bought(1), ("10".into(), "1".into()));
+                assert!(
+                    h.receipt(1)
+                        .unwrap()
+                        .attempt_virtual_ms
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap()
+                        >= ready
+                );
+            }
+        }
+    }
+    /// A holding settles only from its market's final result whose provider close matches the
+    /// recorded close. The results are the reader's (read over HTTP after close, covered by the
+    /// source tests); everything else comes through the worker.
+    #[test]
+    fn a_result_settles_only_when_its_close_matches() {
+        let mut h = Live::new(Some(&yes_at_most_50()));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (40, "4"), (60, "100"), 0);
+        h.read(open(0) - 1000);
+        h.read(open(0) + 200);
+        assert_eq!(h.bought(0), ("4".into(), "1".into()));
+        // Still open: not wanted yet.
+        assert!(h.observed.wanted.is_empty());
+        h.hold(open(0) + 200, open(1) + 1000, 300_000, |_, _| ());
+        assert_eq!(
+            h.observed.wanted,
+            [(ticker(0), h.observed.go_utc + open(1) as i64)]
+        );
+        let close = h.observed.go_utc + open(1) as i64;
+        h.read_with(open(1) + 2000, |f| {
+            f.results = vec![(ticker(0), strategy::Side::No, close + 1000, f.now_utc)]
+        });
+        assert!(h.engine.paper_summary(h.run).unwrap().pending_holdings);
+        h.read_with(open(1) + 3000, |f| {
+            f.results = vec![(ticker(0), strategy::Side::No, close, f.now_utc)]
+        });
+        assert!(!h.engine.paper_summary(h.run).unwrap().pending_holdings);
+    }
+    /// The explicit check of a stopped observed run waits a bounded time for the result read it
+    /// asked for and settles in the same call. With sources stopped and holdings pending it says
+    /// Kalshi is disconnected rather than reporting success.
+    #[test]
+    fn the_explicit_check_settles_in_one_call_or_names_the_missing_source() {
+        let mut h = Live::new(Some(&yes_at_most_50()));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (40, "4"), (60, "100"), 0);
+        h.read(open(0) - 1000);
+        h.read(open(0) + 200);
+        assert_eq!(h.bought(0), ("4".into(), "1".into()));
+        h.engine
+            .paper_control(h.run, Control::StopAfterMarket)
+            .unwrap();
+        h.hold(open(0) + 200, open(1) + 1000, 300_000, |_, _| ());
+        assert_eq!(h.state(), "stopped");
+        let check = |observe: Option<Observe>| {
+            let mut state = NativePaper {
+                observe,
+                ..NativePaper::default()
+            };
+            dispatch(
+                h.engine.clone(),
+                &mut state,
+                Request::CheckSettlement { run_id: h.run },
+            )
+        };
+        assert_eq!(check(None).unwrap_err().code, "kalshi_disconnected");
+        let mut frame = h.sources.frame(open(1) + 2000, None);
+        frame.now_utc -= BEHIND;
+        let close = h.observed.go_utc + open(1) as i64;
+        let reads = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let seen = reads.clone();
+        let reply = check(Some(Arc::new(move |wanted: Option<&[Wanted]>| {
+            let mut reads = seen.lock().unwrap();
+            reads.push(wanted.unwrap().iter().map(|m| m.0.clone()).collect());
+            let mut frame = frame.clone();
+            // The read arrives on the third pass.
+            if reads.len() >= 3 {
+                frame.results = vec![(ticker(0), strategy::Side::No, close, frame.now_utc)];
+            }
+            Some(frame)
+        })))
+        .unwrap();
+        assert_eq!(reply["run"]["pending_holdings"], false);
+        assert_eq!(reads.lock().unwrap()[0], [ticker(0)]);
+    }
+    #[test]
+    fn a_deferred_first_read_keeps_its_listener_without_advancing_time() {
+        let mut h = Live::new(None);
+        h.observed.reader = None;
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (40, "100"), (60, "100"), 0);
+        let before = h.sources.worker.snapshot(1000).unwrap();
+        h.sources.seq[0] += 1;
+        h.sources.kalshi(
+            &format!(r#"{{"type":"orderbook_delta","sid":1,"seq":{},"msg":{{"market_ticker":"{}","side":"no","price_dollars":"0.60","delta_fp":"-100"}}}}"#, h.sources.seq[0], ticker(0)),
+            1100,
+        );
+        let frame = before.paper_frame(Some(&[])).unwrap();
+        assert!(frame.deferred);
+        let reader = Arc::downgrade(frame.reader.as_ref().expect("deferred read must listen"));
+        h.observed.step(&mut h.driver, frame, &h.stop).unwrap();
+        assert!(reader.upgrade().is_some());
+        assert_eq!(h.driver.virtual_ms, 0);
+        h.sources.book(0, (45, "100"), (60, "100"), 1200);
+        let after = h.sources.frame(1200, Some(&[]));
+        assert!(after.changes.iter().any(|(at, _, _)| *at == after.now_utc));
+    }
+
+    /// A verified schedule survives the first poll without seeding pre-Go price history.
+    fn go_boundary(case: &str) {
+        let loss = case == "loss";
+        let mut sources = Sources::new();
+        sources.list(&[0], (case == "changed_reference").then_some("97000"), 0);
+        sources.book(0, (40, "100"), (60, "100"), 4800);
+        if case == "previous_reader" {
+            drop(sources.frame(4850, Some(&[])));
+        }
+        let mut peek = sources.frame(4900, None);
+        let early = matches!(case, "ordinary" | "loss" | "pending_loss");
+        let mut initial = early.then(|| sources.frame(4900, Some(&[])));
+        if case == "changed_reference" {
+            sources.reference(&[0], "97100", 4940);
+        }
+        sources.book(0, (60, "100"), (40, "100"), 4950);
+        if case == "changed_reference" {
+            initial = Some(sources.frame(4970, Some(&[])));
+        }
+        if case == "reference" {
+            sources.reference(&[0], "97000", 5005);
+        }
+        sources.book(0, (40, "100"), (60, "100"), 5050);
+        let mut initial = initial.unwrap_or_else(|| sources.frame(5100, Some(&[])));
+        let mut first = sources.frame(5300, Some(&[]));
+        if loss {
+            first.lost = [true; 6];
+        }
+        if case == "late" {
+            // Go arrives after opening while decoding is still before that boundary.
+            peek.read_utc = peek.now_utc + 250;
+        }
+        let held = (case == "pending_loss").then(|| {
+            peek.now_utc -= 50;
+            initial.now_utc = peek.now_utc;
+            for (at, _, _) in &mut initial.seeds {
+                *at = initial.now_utc;
+            }
+            let mut held = initial.clone();
+            held.read_utc = peek.read_utc + 250;
+            held.seeds.clear();
+            held.confirmations.clear();
+            held.heard_utc[source::Stream::Book as usize] = None;
+            held.lost[source::Stream::Book as usize] = true;
+            held
+        });
+        let workspace = Workspace::new();
+        let engine = Arc::new(Engine::open(workspace.0.join("session.sqlite")).unwrap());
+        let text = if case == "reference" {
+            rules(
+                &[ask_input("yes_ask", "yes"), OPENING_INPUT.into()].join(","),
+                "",
+                "yes",
+                &[
+                    compare("yes_ask", "at_most", "50", "contract_cents"),
+                    compare("opening", "at_least", "96000", "usd_per_btc"),
+                ]
+                .join(","),
+            )
+        } else {
+            yes_at_most_50()
+        };
+        let version = save(&engine, &text);
+        let caller = thread::current().id();
+        let go_utc = peek.read_utc;
+        let through = u64::try_from(first.now_utc - go_utc).unwrap();
+        let held_read = AtomicBool::new(false);
+        let mut state = NativePaper {
+            observe: Some(Arc::new(move |wanted| {
+                Some(if wanted.is_none() {
+                    peek.clone()
+                } else if thread::current().id() == caller {
+                    initial.clone()
+                } else if let Some(held) = &held
+                    && !held_read.swap(true, Ordering::SeqCst)
+                {
+                    held.clone()
+                } else {
+                    first.clone()
+                })
+            })),
+            ..NativePaper::default()
+        };
+        let request = json!({"operation":"start","origin":"observed","start_uuid":"00000000-0000-4000-8000-00000000000d","version_id":version.to_string(),"settings":{"quantity":"1","minimum_price":"0","maximum_price":"100","starting_balance":"100","maximum_loss":"10","profit_target":null,"resume_next_day":false}});
+        let reply = dispatch(
+            engine.clone(),
+            &mut state,
+            decode_request(&request).unwrap(),
+        )
+        .unwrap();
+        let run = reply["run"]["run_id"].as_str().unwrap().parse().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engine
+            .paper_summary(run)
+            .unwrap()
+            .virtual_frontier_ms
+            .parse::<u64>()
+            .unwrap()
+            < through
+        {
+            assert!(
+                Instant::now() < deadline,
+                "observed playback did not reach its first read"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(state.stop(Instant::now() + Duration::from_secs(5)));
+        let receipt = engine
+            .paper_history(Some(run), None)
+            .unwrap()
+            .markets
+            .into_iter()
+            .find(|m| m.source_market_id == ticker(0));
+        if loss || matches!(case, "late" | "pending_loss" | "changed_reference") {
+            assert!(receipt.is_none_or(|r| !r.participated && r.attempt_count == "0"));
+            assert_eq!(engine.paper_summary(run).unwrap().cash, "10000000000");
+        } else {
+            let receipt = receipt.unwrap();
+            assert!(receipt.participated);
+            assert_eq!(receipt.filled_quantity.as_deref(), Some("1"));
+            let at = receipt.attempt_virtual_ms.unwrap().parse::<u64>().unwrap();
+            assert_eq!(
+                at,
+                if early { 150 } else { 200 },
+                "purchase preceded actual price/reference initialization"
+            );
+        }
+        assert_eq!(reply["run"]["go_utc_ms"], go_utc.to_string());
+    }
+
+    #[test]
+    fn go_just_before_an_opening_preserves_the_schedule_and_queued_prices() {
+        go_boundary("ordinary");
+        go_boundary("loss");
+    }
+    #[test]
+    fn go_applies_a_reference_first_seen_by_its_listener() {
+        go_boundary("reference");
+    }
+    #[test]
+    fn a_new_go_keeps_its_schedule_after_the_previous_reader_was_dropped() {
+        go_boundary("previous_reader");
+    }
+    #[test]
+    fn go_blocks_a_changed_reference_even_when_the_strategy_does_not_bind_it() {
+        go_boundary("changed_reference");
+    }
+    #[test]
+    fn go_after_open_cannot_use_an_older_processing_horizon_to_enter() {
+        go_boundary("late");
+    }
+    #[test]
+    fn go_retains_active_loss_while_a_pending_receipt_holds_its_horizon_before_go() {
+        go_boundary("pending_loss");
+    }
+
+    /// Go retried with the same id after a lost reply returns the running run without reading
+    /// the sources: it neither takes the run's buffered changes nor clears its wanted results,
+    /// and it is never refused for a source that has since gone.
+    #[test]
+    fn a_go_retry_returns_the_running_run_and_drains_nothing() {
+        let mut sources = Sources::new();
+        sources.list(&[0], None, 0);
+        sources.book(0, (35, "100"), (70, "100"), 0);
+        let frame = sources.frame(1000, None);
+        let workspace = Workspace::new();
+        let engine = Arc::new(Engine::open(workspace.0.join("session.sqlite")).unwrap());
+        let version = learning(&engine);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let gone = Arc::new(AtomicBool::new(false));
+        let away = gone.clone();
+        let mut state = NativePaper {
+            observe: Some(Arc::new(move |wanted: Option<&[Wanted]>| {
+                seen.lock()
+                    .unwrap()
+                    .push((thread::current().id(), wanted.is_some()));
+                (!away.load(Ordering::SeqCst)).then(|| frame.clone())
+            })),
+            ..NativePaper::default()
+        };
+        let go = json!({"operation":"start","origin":"observed","start_uuid":"00000000-0000-4000-8000-00000000000c","version_id":version.to_string(),"settings":{"quantity":"1","minimum_price":"0","maximum_price":"100","starting_balance":"100","maximum_loss":"10","profit_target":null,"resume_next_day":false}});
+        let first = dispatch(engine.clone(), &mut state, decode_request(&go).unwrap()).unwrap();
+        gone.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // The running driver may hold the engine briefly; Go reports that as busy.
+        let retry = loop {
+            match dispatch(engine.clone(), &mut state, decode_request(&go).unwrap()) {
+                Err(error) if error.code == "busy" && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(5))
+                }
+                result => break result.unwrap(),
+            }
+        };
+        assert_eq!(retry["run"]["run_id"], first["run"]["run_id"]);
+        let here = thread::current().id();
+        let calls = calls.lock().unwrap();
+        let caller_reads: Vec<_> = calls
+            .iter()
+            .filter_map(|(thread, read)| (*thread == here).then_some(*read))
+            .collect();
+        assert_eq!(caller_reads, [false, true]);
+        drop(calls);
+        assert!(state.stop(Instant::now() + Duration::from_secs(5)));
+    }
+    /// Go names each required input that lacks its own access or recent accepted data: a
+    /// healthy book does not supply Kalshi's last trade, and a Kraken heartbeat is not a price.
+    #[test]
+    fn go_names_the_input_without_accepted_data() {
+        let workspace = Workspace::new();
+        let engine = Arc::new(Engine::open(workspace.0.join("session.sqlite")).unwrap());
+        let strategy = |input: String| {
+            save(
+                &engine,
+                &rules(
+                    &[ask_input("yes_ask", "yes"), input].join(","),
+                    "",
+                    "yes",
+                    &compare("yes_ask", "at_most", "50", "contract_cents"),
+                ),
+            )
+        };
+        let brti = strategy(underlying_input("brti", "brti", "index_value"));
+        let trades = strategy(
+            r#"{"id":"trade","source":"kalshi","instrument":"current_contract","field":"last_trade","unit":"contract_cents","side":"yes"}"#.into(),
+        );
+        let kraken = strategy(underlying_input("kraken", "kraken", "last_trade"));
+        let go = |version: i64, frame: Option<Frame>| {
+            let mut state = NativePaper {
+                observe: frame.map(|frame| {
+                    Arc::new(move |_: Option<&[Wanted]>| Some(frame.clone())) as Observe
+                }),
+                ..NativePaper::default()
+            };
+            let result = dispatch(engine.clone(), &mut state, decode_request(&json!({"operation":"start","origin":"observed","start_uuid":"00000000-0000-4000-8000-00000000000b","version_id":version.to_string(),"settings":{"quantity":"1","minimum_price":"0","maximum_price":"100","starting_balance":"100","maximum_loss":"10","profit_target":null,"resume_next_day":false}})).unwrap());
+            state.stop(Instant::now() + Duration::from_secs(5));
+            result.map(|_| ()).map_err(|e| e.code)
+        };
+        assert_eq!(go(brti, None), Err("kalshi_disconnected"));
+        let mut sources = Sources::new();
+        sources.list(&[0], None, 0);
+        assert_eq!(
+            go(brti, Some(sources.frame(1000, None))),
+            Err("kalshi_disconnected")
+        );
+        sources.book(0, (35, "100"), (70, "100"), 1000);
+        let healthy = sources.frame(1500, None);
+        let mut stale = healthy.clone();
+        stale.read_utc += HEARD_MS;
+        assert_eq!(go(brti, Some(stale)), Err("kalshi_disconnected"));
+        assert_eq!(go(brti, Some(healthy.clone())), Err("brti_disconnected"));
+        assert_eq!(go(trades, Some(healthy)), Err("kalshi_disconnected"));
+        sources.connect(Provider::Kraken, 1500);
+        sources
+            .feed(Provider::Kraken, r#"{"method":"subscribe","success":true,"result":{"channel":"trade","symbol":"BTC/USD","snapshot":true}}"#, 1500)
+            .unwrap();
+        sources
+            .feed(Provider::Kraken, r#"{"channel":"heartbeat"}"#, 1600)
+            .unwrap();
+        sources.book(0, (35, "100"), (70, "100"), 1600);
+        assert_eq!(
+            go(kraken, Some(sources.frame(1700, None))),
+            Err("kraken_disconnected")
+        );
+        let yes = save(&engine, &yes_at_most_50());
+        let mut opposite = Sources::new();
+        opposite.list(&[0], None, 0);
+        opposite.seq[0] += 1;
+        opposite.kalshi(&format!(r#"{{"type":"orderbook_snapshot","sid":1,"seq":{},"msg":{{"market_ticker":"{}","yes_dollars_fp":[["0.40","10"]],"no_dollars_fp":[]}}}}"#, opposite.seq[0], ticker(0)), 1000);
+        assert_eq!(
+            go(yes, Some(opposite.frame(1500, None))),
+            Err("kalshi_disconnected")
+        );
+        sources
+            .feed(Provider::Kraken, r#"{"channel":"trade","type":"snapshot","data":[{"symbol":"BTC/USD","price":97000.5,"trade_id":13,"timestamp":"2026-11-30T00:00:00Z"}]}"#, 1800)
+            .unwrap();
+        assert_eq!(go(kraken, Some(sources.frame(1900, None))), Ok(()));
+    }
+    #[test]
+    fn rolling_opening_reference_warms_up_and_buys() {
+        let text = rules(
+            &[ask_input("yes_ask", "yes"), OPENING_INPUT.into()].join(","),
+            r#"{"id":"opening_average","operation":"rolling_average","of":{"reference":"opening"},"lookback_seconds":2}"#,
+            "yes",
+            r#"{"type":"compare","left":{"reference":"opening"},"comparison":"at_least","right":{"reference":"opening_average"}}"#,
+        );
+        let mut h = Live::new(Some(&text));
+        h.sources.list(&[0], Some("97000"), 0);
+        h.sources.book(0, (40, "100"), (60, "100"), 0);
+        h.read(1000);
+        h.sources.book(0, (40, "100"), (60, "100"), open(0) - 100);
+        h.read(open(0) + 200);
+        assert!(h.participated(0));
+        assert_eq!(h.bought(0), ("10".into(), "1".into()));
+        let binding = h.binding("opening", Some(0));
+        assert!(h.updates().iter().any(|(_, stream, _, coverage)| {
+            *stream == source::Stream::Metadata
+                && coverage.iter().any(|c| {
+                    c.binding_id == binding && c.end_ms >= open(0) && c.start_ms < open(0) - 2000
+                })
+        }));
+    }
+
+    #[test]
+    fn a_late_opening_reference_warms_up_from_its_receipt_inside_the_same_window() {
+        let text = rules(
+            &[ask_input("yes_ask", "yes"), OPENING_INPUT.into()].join(","),
+            r#"{"id":"opening_average","operation":"rolling_average","of":{"reference":"opening"},"lookback_seconds":2}"#,
+            "yes",
+            r#"{"type":"compare","left":{"reference":"opening"},"comparison":"at_least","right":{"reference":"opening_average"}}"#,
+        );
+        let mut h = Live::new(Some(&text));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (40, "100"), (60, "100"), 0);
+        h.read(1000);
+        h.sources.book(0, (40, "100"), (60, "100"), 4900);
+        h.read(5200);
+        assert!(h.participated(0));
+        h.sources.reference(&[0], "97000", 6000);
+        h.read(6200);
+        assert_eq!(h.bought(0), ("0".into(), "0".into()));
+        h.hold(6200, 8400, 200, |s, at| {
+            s.book(0, (40, "100"), (60, "100"), at)
+        });
+        assert_eq!(h.bought(0), ("10".into(), "1".into()));
+        assert!(
+            h.receipt(0)
+                .unwrap()
+                .attempt_virtual_ms
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+                >= 8000
+        );
+        let binding = h.binding("opening", Some(0));
+        let updates = h.updates();
+        let coverage: Vec<_> = updates
+            .iter()
+            .flat_map(|(_, _, _, coverage)| coverage)
+            .filter(|c| c.binding_id == binding)
+            .collect();
+        assert!(!coverage.is_empty());
+        assert!(coverage.iter().all(|c| c.start_ms >= 6000));
+    }
+
+    #[test]
+    fn a_final_result_received_before_an_opening_enforces_its_profit_target() {
+        let mut sources = Sources::new();
+        let workspace = Workspace::new();
+        let engine = Arc::new(Engine::open(workspace.0.join("session.sqlite")).unwrap());
+        let version = save(&engine, &yes_at_most_50());
+        let mut start = observed_start(version, sources.go() - BEHIND);
+        start.settings.limits.as_mut().unwrap().profit_target = Some(DOLLAR);
+        let reply = engine.paper_start(start).unwrap();
+        let driver = Driver::new(
+            engine.clone(),
+            reply.context.unwrap(),
+            vec![],
+            reply.summary.clone(),
+            Scenario::default(),
+        );
+        let observed = Observed::new(&engine, &reply.summary).unwrap();
+        sources.frame(0, Some(&[]));
+        let mut h = Live {
+            sources,
+            run: driver.context.run_id,
+            engine,
+            driver,
+            observed,
+            stop: AtomicBool::new(false),
+            _workspace: workspace,
+        };
+        let go = h.observed.go_utc;
+        h.sources.list(&[0, 1], None, 0);
+        h.sources.book(0, (40, "100"), (60, "100"), 0);
+        h.sources.book(1, (60, "100"), (40, "100"), 0);
+        h.read(1000);
+        h.sources.book(0, (40, "100"), (60, "100"), open(0) - 100);
+        h.read(open(0) + 200);
+        assert_eq!(h.bought(0), ("10".into(), "1".into()));
+        h.hold(open(0) + 200, open(1) + 200, 4000, |s, at| {
+            s.book(1, (60, "100"), (40, "100"), at);
+        });
+        h.sources.list(&[1, 2], None, open(1) + 500);
+        h.sources.book(2, (40, "100"), (60, "100"), open(1) + 500);
+        h.read(open(1) + 700);
+        h.hold(open(1) + 700, open(2) - 500, 4000, |s, at| {
+            s.book(1, (60, "100"), (40, "100"), at);
+            s.book(2, (40, "100"), (60, "100"), at);
+        });
+        h.sources.book(2, (40, "100"), (60, "100"), open(2) - 100);
+        h.read_with(open(2) + 200, |frame| {
+            frame.results.push((
+                ticker(0),
+                strategy::Side::Yes,
+                go + open(1) as i64,
+                go + open(2) as i64 - 100,
+            ));
+        });
+        assert!(!h.participated(2));
+        assert_eq!(h.bought(2), ("0".into(), "0".into()));
+        assert!(h.receipt(0).unwrap().settled_net.is_some());
+        let settlement = h
+            .driver
+            .log
+            .iter()
+            .position(|input| matches!(input.payload, Payload::Settlement(_)))
+            .unwrap();
+        let flushed = &h.driver.log[settlement - 1];
+        assert_eq!(flushed.virtual_ms, h.driver.log[settlement].virtual_ms);
+        assert!(matches!(
+            flushed.payload,
+            Payload::Advance | Payload::Source(_) | Payload::SourceBook { .. }
+        ));
+    }
+
+    // Suggested production helper:
+    // Frame::unavailable(last_source_utc: i64, elapsed: Duration) -> Frame.
+    // NativePaper::begin calls it on Observe=None, anchored to its last frame/Instant.
+    #[test]
+    fn stop_after_market_advances_without_a_readable_source_owner() {
+        let mut h = Live::new(None);
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (35, "100"), (70, "100"), 0);
+        h.read(open(0) - 1000);
+        h.read(open(0) + 200);
+        assert!(h.participated(0));
+        h.engine
+            .paper_control(h.run, Control::StopAfterMarket)
+            .unwrap();
+        let last = open(0) + 200;
+        let frame = Frame::unavailable(
+            h.observed.go_utc + last as i64,
+            Duration::from_millis(open(1) + 1000 - last),
+        );
+        assert!(!frame.open.iter().any(|open| *open));
+        h.observed.step(&mut h.driver, frame, &h.stop).unwrap();
+        assert_eq!(h.state(), "stopped");
+        assert!(
+            h.driver
+                .log
+                .iter()
+                .any(|i| i.virtual_ms == open(1) && matches!(i.payload, Payload::Advance))
+        );
+    }
+
     #[test]
     fn packaged_check_logic_uses_native_dispatch_and_shared_engine_without_accounts() {
         let workspace = Workspace::new();

@@ -1,6 +1,6 @@
 //! One bounded Kalshi current/next discovery, independent of screen refresh.
 use super::{Failure, Fence, Route, SourceCommand, transport::Transport, wire::*};
-use metten_engine::strategy::MarketDescriptor;
+use metten_engine::strategy::{Decimal, MarketDescriptor};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use tokio::{
@@ -22,6 +22,8 @@ struct Market<'a> {
     open_time: &'a str,
     close_time: &'a str,
     status: &'a str,
+    #[serde(borrow)]
+    floor_strike: Option<&'a RawValue>,
 }
 #[derive(Deserialize)]
 struct Detail<'a> {
@@ -30,6 +32,8 @@ struct Detail<'a> {
 }
 pub struct Discovered {
     pub markets: Vec<MarketDescriptor>,
+    /// Each confirmed market's `floor_strike`, its opening reference for observed paper (U5).
+    pub references: Vec<(String, Decimal)>,
     _charge: tokio::sync::OwnedSemaphorePermit,
 }
 #[allow(clippy::too_many_arguments)] // Keep fixed transport, cancellation and captured metadata identity explicit.
@@ -118,6 +122,7 @@ pub async fn pair(
         now.checked_sub(epoch).ok_or(Failure::InvalidRequest)?,
     )?;
     let mut confirmed = Vec::new();
+    let mut references = Vec::new();
     for market in selected {
         let parsed = fetch(
             transport,
@@ -135,16 +140,18 @@ pub async fn pair(
             data,
             _charge: _response_charge,
         } = parsed;
-        let Metadata::Market(exact) = data else {
+        let Metadata::Market(exact, reference) = data else {
             return Err(Failure::Protocol);
         };
         if exact != market {
             return Err(Failure::Protocol);
         }
+        references.extend(reference.map(|r| (exact.market_id.clone(), r)));
         confirmed.push(exact);
     }
     Ok(Discovered {
         markets: confirmed,
+        references,
         _charge: charge,
     })
 }
@@ -158,7 +165,7 @@ pub enum Metadata {
         markets: Vec<MarketDescriptor>,
         cursor: Option<String>,
     },
-    Market(MarketDescriptor),
+    Market(MarketDescriptor, Option<Decimal>),
 }
 // Only the existing worker invokes this; HTTP tasks retain route, generation and charged bytes.
 pub fn parse(
@@ -219,7 +226,11 @@ pub fn parse(
             if market.market_id != *ticker {
                 return Err(Failure::Protocol);
             }
-            Ok(Metadata::Market(market))
+            let reference = match detail.market.floor_strike {
+                Some(raw) if raw.get() != "null" => Some(usd(raw)?),
+                _ => None,
+            };
+            Ok(Metadata::Market(market, reference))
         }
         _ => Err(Failure::InvalidRequest),
     }?;
@@ -281,6 +292,7 @@ pub async fn revalidate(
     let charge = transport.memory().reserve(2 * 512)?;
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut confirmed = Vec::new();
+    let mut references = Vec::new();
     for market in markets {
         let parsed = fetch(
             transport,
@@ -298,14 +310,49 @@ pub async fn revalidate(
             data,
             _charge: _response_charge,
         } = parsed;
-        let Metadata::Market(m) = data else {
+        let Metadata::Market(m, reference) = data else {
             return Err(Failure::Protocol);
         };
+        references.extend(reference.map(|r| (m.market_id.clone(), r)));
         confirmed.push(m);
     }
     Ok(Discovered {
         markets: confirmed,
+        references,
         _charge: charge,
+    })
+}
+/// One market's final result and its provider close (UTC ms) from its Get Market reply, read at
+/// `now_utc` after close. It is known only once Kalshi reports that same market, closed by then,
+/// finalized with a yes or no result; anything else (open, determined but not final, void or
+/// unknown) keeps the holding pending, never an invented win or loss.
+pub fn final_result(
+    bytes: &[u8],
+    ticker: &str,
+    now_utc: i64,
+) -> Result<Option<(metten_engine::strategy::Side, i64)>, Failure> {
+    #[derive(Deserialize)]
+    struct Reply<'a> {
+        #[serde(borrow)]
+        market: Row<'a>,
+    }
+    #[derive(Deserialize)]
+    struct Row<'a> {
+        ticker: &'a str,
+        close_time: &'a str,
+        status: &'a str,
+        result: Option<&'a str>,
+    }
+    let row = decode::<Reply<'_>>(bytes)?.market;
+    let close = utc_ms(row.close_time)?;
+    if row.ticker != ticker || close > now_utc {
+        return Err(Failure::Protocol);
+    }
+    use metten_engine::strategy::Side;
+    Ok(match (row.status, row.result) {
+        ("finalized" | "settled", Some("yes")) => Some((Side::Yes, close)),
+        ("finalized" | "settled", Some("no")) => Some((Side::No, close)),
+        _ => None,
     })
 }
 fn descriptor(row: &Market<'_>, epoch: i64, now: i64) -> Result<MarketDescriptor, Failure> {
@@ -541,6 +588,55 @@ mod tests {
             Err(Failure::Unavailable)
         ));
     }
+    #[test]
+    fn opening_reference_and_final_result_decode_without_inventing_outcomes() {
+        let memory = super::super::memory::Memory::default();
+        let route = Route::Market("KXBTC15M-M".into());
+        let bytes = br#"{"market":{"ticker":"KXBTC15M-M","event_ticker":"KXBTC15M-E","open_time":"1970-01-01T00:15:00Z","close_time":"1970-01-01T00:30:00Z","status":"active","floor_strike":97234.56,"result":""}}"#;
+        let Metadata::Market(_, reference) = parse(&route, bytes, 0, 0, &memory).unwrap().data
+        else {
+            panic!("market");
+        };
+        assert_eq!(reference.unwrap().to_string(), "97234.56");
+        let absent = br#"{"market":{"ticker":"KXBTC15M-M","event_ticker":"KXBTC15M-E","open_time":"1970-01-01T00:15:00Z","close_time":"1970-01-01T00:30:00Z","status":"active","floor_strike":null}}"#;
+        let Metadata::Market(_, none) = parse(&route, absent, 0, 0, &memory).unwrap().data else {
+            panic!("market");
+        };
+        assert!(none.is_none());
+        let reply = |status: &str, result: &str| {
+            format!(
+                r#"{{"market":{{"ticker":"KXBTC15M-M","close_time":"1970-01-01T00:30:00Z","status":"{status}","result":"{result}","floor_strike":1}}}}"#
+            )
+        };
+        use metten_engine::strategy::Side;
+        const CLOSE: i64 = 1_800_000;
+        for (status, result, want) in [
+            ("finalized", "yes", Some((Side::Yes, CLOSE))),
+            ("settled", "no", Some((Side::No, CLOSE))),
+            ("determined", "yes", None),
+            ("closed", "", None),
+            ("finalized", "void", None),
+            ("finalized", "", None),
+        ] {
+            assert_eq!(
+                final_result(reply(status, result).as_bytes(), "KXBTC15M-M", CLOSE).unwrap(),
+                want,
+                "{status} {result}"
+            );
+        }
+        // Another market's reply, or one whose close is after the read, settles nothing.
+        assert!(final_result(reply("finalized", "yes").as_bytes(), "KXBTC15M-N", CLOSE).is_err());
+        assert!(
+            final_result(
+                reply("finalized", "yes").as_bytes(),
+                "KXBTC15M-M",
+                CLOSE - 1
+            )
+            .is_err()
+        );
+        assert!(final_result(b"{}", "KXBTC15M-M", CLOSE).is_err());
+    }
+
     #[test]
     fn parsed_metadata_reservation_survives_handoff_and_releases_on_caller_cancel() {
         let memory = super::super::memory::Memory::default();

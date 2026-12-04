@@ -61,11 +61,12 @@ impl Coinbase {
                 if m.product_id != Some("BTC-USD") {
                     return Err(Failure::Protocol);
                 }
-                if self
-                    .trades
-                    .missed(m.last_trade_id.ok_or(Failure::Protocol)?)
-                {
+                let id = m.last_trade_id.ok_or(Failure::Protocol)?;
+                if self.trades.missed(id) {
                     return Err(Failure::Transport);
+                }
+                if !self.trades.confirms(id) {
+                    return Ok(());
                 }
                 emit(Event::Heartbeat)
             }
@@ -80,6 +81,10 @@ impl Coinbase {
                     quantity_text(q)?;
                 }
                 let id = m.trade_id.ok_or(Failure::Protocol)?;
+                // Coinbase numbers BTC-USD trades consecutively: a skipped ID is a gap, never continuity.
+                if m.kind == "match" && self.trades.skipped(id) {
+                    return Err(Failure::Transport);
+                }
                 let value = usd(m.price.ok_or(Failure::Protocol)?)?;
                 let time = m.time.ok_or(Failure::Protocol)?;
                 identity(time)?;
@@ -137,6 +142,18 @@ mod tests {
             .unwrap();
         }
         assert_eq!(kinds, vec![true, false, false]);
+        // Only a heartbeat naming the last accepted trade proves the quiet interval.
+        for (id, heartbeat) in [(11, false), (12, true)] {
+            let mut seen = false;
+            let b =
+                format!(r#"{{"type":"heartbeat","product_id":"BTC-USD","last_trade_id":{id}}}"#);
+            p.decode(b.as_bytes(), |e| {
+                seen = matches!(e, Event::Heartbeat);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(seen, heartbeat, "{id}");
+        }
         assert!(
             p.decode(
                 br#"{"type":"heartbeat","product_id":"BTC-USD","last_trade_id":13}"#,
@@ -144,6 +161,39 @@ mod tests {
             )
             .is_err()
         );
+    }
+    /// Trades 10 then 12 miss trade 11: the gap fails the feed before heartbeat 12 can certify
+    /// a quiet interval.
+    #[test]
+    fn a_skipped_trade_id_is_a_gap_not_continuity() {
+        let mut p = Coinbase::default();
+        let trade = |kind: &str, id: u64| {
+            format!(
+                r#"{{"type":"{kind}","product_id":"BTC-USD","price":"68000.12","trade_id":{id},"time":"2026-11-16T00:00:00Z"}}"#
+            )
+        };
+        // Returns whether the frame was a heartbeat proving the quiet interval.
+        let feed = |p: &mut Coinbase, bytes: &str| {
+            let mut heard = false;
+            p.decode(bytes.as_bytes(), |e| {
+                heard |= matches!(e, Event::Heartbeat);
+                Ok(())
+            })
+            .map(|()| heard)
+        };
+        feed(&mut p, &trade("last_match", 10)).unwrap();
+        assert_eq!(feed(&mut p, &trade("match", 12)), Err(Failure::Transport));
+        assert!(
+            feed(
+                &mut p,
+                r#"{"type":"heartbeat","product_id":"BTC-USD","last_trade_id":12}"#
+            )
+            .is_err()
+        );
+        // After reconnecting, the initial trade restarts the sequence.
+        p.reconnect();
+        feed(&mut p, &trade("last_match", 20)).unwrap();
+        feed(&mut p, &trade("match", 21)).unwrap();
     }
     #[test]
     fn malformed_wrong_product_conflict_and_wrong_ack_are_rejected() {

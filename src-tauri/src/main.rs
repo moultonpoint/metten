@@ -965,7 +965,18 @@ fn main() {
             }else{(provider_credential::native::Keychain::local(),None)};
             let coordinator=providers::Coordinator::new();
             let revocation=coordinator.revocation();
-            let paper = paper::NativePaper::default();
+            #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+            let mut paper = paper::NativePaper::default();
+            #[cfg(target_os = "macos")]
+            {
+                let app = app.handle().clone();
+                paper.observe = Some(std::sync::Arc::new(move |wanted| {
+                    let workspace = app.state::<Workspace>();
+                    let handle = workspace.source_handle.lock().ok()?;
+                    let view = handle.as_ref()?.latest.borrow().clone()?;
+                    view.paper_frame(wanted).ok()
+                }));
+            }
             let paper_stop = paper.stop_signal();
             app.manage(Workspace { engine, #[cfg(target_os = "macos")] credentials: if source_mode { credential::Credentials::disabled() } else { credential::Credentials::setup() }, #[cfg(target_os = "macos")] providers: std::sync::Mutex::new(Some(coordinator)), #[cfg(target_os = "macos")] provider_credentials: std::sync::Mutex::new(Some(provider_credential::Credentials::new(provider_store))), source_handle: std::sync::Mutex::new(None), source_transport: std::sync::Arc::new((if source_mode {providers::transport::Transport::isolated()}else{providers::transport::Transport::new(providers::Environment::Production)}).map_err(|_| "Cannot prepare source transport")?), source_revocation: std::sync::Mutex::new(revocation), source_verifier: std::sync::Mutex::new(None), provider_operation: std::sync::Arc::new(StrategyAdmission::default()), source_read: std::sync::Arc::new(StrategyAdmission::default()), source_allowed, strategy_operation: std::sync::Arc::new(StrategyAdmission::default()), paper_operation: std::sync::Arc::new(StrategyAdmission::default()), paper_read: std::sync::Arc::new(StrategyAdmission::default()), paper:std::sync::Mutex::new(paper), paper_stop, quitting: AtomicBool::new(false), exit_ready: AtomicBool::new(false), quit_error: std::sync::Mutex::new(None) });
             {

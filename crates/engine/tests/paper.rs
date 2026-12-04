@@ -103,7 +103,7 @@ use metten_engine::{Engine, StrategyRequest, StrategyResponse};
 use metten_engine::{sources as src, strategy as rules};
 #[path = "support/paper.rs"]
 mod fixture;
-use fixture::{Driver, saved, scenario};
+use fixture::{Driver, go, saved, scenario};
 
 #[test]
 fn settled_builtin_example_does_not_qualify() {
@@ -125,6 +125,57 @@ fn settled_builtin_example_does_not_qualify() {
     assert!(engine.paper_qualification(version).unwrap().is_none());
 }
 
+/// Qualification is an allowlist: only a run recorded with observed-data provenance counts.
+#[test]
+fn unmarked_runs_never_qualify_and_only_observed_provenance_does() {
+    for (revision, qualifies) in [
+        ("observed_market_fixture", false),
+        ("v1", false),
+        (OBSERVED_REVISION, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+        let version = saved(&engine);
+        let mut start = scenario(version);
+        start.scenario_revision = revision.into();
+        let mut driver = Driver::from_start(&engine, start);
+        assert_eq!(driver.summary.scenario_revision, revision);
+        driver.prepare();
+        driver.input(61000, Payload::Book(driver.book(4_000_000)));
+        driver.input(
+            901000,
+            Payload::Settlement(scenario(version).settlement_manifest.remove(0)),
+        );
+        let history = engine
+            .paper_history(Some(driver.context.run_id), None)
+            .unwrap();
+        assert!(history.markets[0].settled_net.is_some());
+        assert_eq!(
+            engine.paper_qualification(version).unwrap().is_some(),
+            qualifies,
+            "{revision}"
+        );
+    }
+}
+
+/// A Go replay cannot relabel a started run's data origin.
+#[test]
+fn run_provenance_is_immutable_after_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+    let version = saved(&engine);
+    let driver = Driver::from_start(&engine, scenario(version));
+    let mut relabeled = scenario(version);
+    relabeled.scenario_revision = OBSERVED_REVISION.into();
+    assert_eq!(
+        engine.paper_start(go(relabeled)).unwrap_err().code,
+        "input_conflict"
+    );
+    let summary = engine.paper_summary(driver.context.run_id).unwrap();
+    assert_eq!(summary.scenario_revision, "controlled_learning_v1");
+    assert!(engine.paper_qualification(version).unwrap().is_none());
+}
+
 #[test]
 fn schema_seven_paper_receipt_qualifies_its_original_version_after_migration() {
     let dir = tempfile::tempdir().unwrap();
@@ -132,7 +183,7 @@ fn schema_seven_paper_receipt_qualifies_its_original_version_after_migration() {
     let engine = Engine::open(&path).unwrap();
     let version = saved(&engine);
     let mut start = scenario(version);
-    start.scenario_revision = "observed_market_fixture".into();
+    start.scenario_revision = OBSERVED_REVISION.into();
     let mut driver = Driver::from_start(&engine, start);
     driver.prepare();
     driver.input(61000, Payload::Book(driver.book(4_000_000)));
@@ -456,7 +507,7 @@ fn public_engine_reconnect_never_regrants_a_spent_book() {
             at,
             src::SourceEvent::Connection {
                 provider: src::Provider::Kalshi,
-                token: driver.context.book_token,
+                token: driver.context.tokens[src::Stream::Book as usize],
                 state,
             },
         );
@@ -464,7 +515,7 @@ fn public_engine_reconnect_never_regrants_a_spent_book() {
     driver.source(
         61200,
         src::SourceEvent::Metadata {
-            token: driver.context.metadata_token,
+            token: driver.context.tokens[src::Stream::Metadata as usize],
             market_id: "KXBTC15M-PAPER-NEXT".into(),
             verified: true,
         },
@@ -1055,7 +1106,7 @@ fn public_engine_retry_checks_live_event_token_and_owned_input_capacity_before_r
         0,
         src::SourceEvent::Connection {
             provider: src::Provider::Kalshi,
-            token: first.context.book_token,
+            token: first.context.tokens[src::Stream::Book as usize],
             state: src::Connection::Open,
         },
     );
@@ -1064,7 +1115,7 @@ fn public_engine_retry_checks_live_event_token_and_owned_input_capacity_before_r
     if let Payload::Source(envelope) = &mut forged.payload
         && let src::SourceEvent::Connection { token, .. } = &mut envelope.event
     {
-        *token = second.context.book_token;
+        *token = second.context.tokens[src::Stream::Book as usize];
     }
     assert_eq!(a.paper_input(forged).unwrap_err().code, "stopped_context");
     assert_eq!(a.paper_input(accepted).unwrap().summary, summary);
@@ -1242,7 +1293,7 @@ fn failed_retry_of_the_open_runs_own_go_id_still_fences_that_run() {
             provider_time_utc: None,
             event: src::SourceEvent::Connection {
                 provider: src::Provider::Kalshi,
-                token: context.book_token,
+                token: context.tokens[src::Stream::Book as usize],
                 state: src::Connection::Open,
             },
         }),

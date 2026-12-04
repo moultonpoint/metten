@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { harness } from './ui-harness.mjs';
 import { paperMoney, paperQuantity, paperReceipt } from '../src/view.ts';
 const run = overrides => ({ pending_holdings: true, run_id: '1', start_uuid: '00000000-0000-4000-8000-000000000001', strategy_version_id: '1', revision: '1', history_revision: '1', control_state: 'active', cash: '9736870000', reserved: '0', virtual_frontier_ms: '61000', last_evaluated_through_ms: '61000', completed_ordinal: '8', pending_ordinal: null, error_code: null, quantity: '10', minimum_price: '15.123456', maximum_price: '90', starting_balance: '10000000000', fee_model: 'controlled_general_taker_2026_07_07_m1', simulation_model: 'controlled_best_ask_finite_ioc_v2', scenario_revision: 'controlled_learning_v1', go_utc_ms: '1795046400000', ...overrides });
-const snapshot = (current, overrides = {}) => ({ kind: 'snapshot', run: current, effective_paused: false, effective_generation: '0', origin: 'synthetic_controlled', clock_multiplier: '20', ...overrides });
+const snapshot = (current, overrides = {}) => ({ kind: 'snapshot', run: current, effective_paused: false, effective_generation: '0', origin: 'synthetic_controlled', ...overrides });
 const receipt = overrides => ({ run_id: '1', strategy_version_id: '1', paper_market_id: '2', source_market_id: 'KXBTC15M-PAPER-NEXT', source_contract_id: 'paper-next', series_id: 'btc15m', open_utc_ms: '1795046401000', close_utc_ms: '1795047301000', close_day: '20776', reason: 'confirmed_full_fill_pending_settlement', requested_quantity: '10', attempt_state: 'full', side: 'no', price: '25000000', available_millionths: '100000000', attempt_virtual_ms: '61000', attempt_count: '1', filled_quantity: '10', cost: '250000000', fee: '13130000', debit: '263130000', payout: null, settled_net: null, winning_side: null, settlement_virtual_ms: null, settlement_recorded_at: null, ...overrides });
 const history = rows => ({ kind: 'history', page: { markets: rows, next_cursor: null } });
 async function open(h) { h.element('paper-panel').open = true; h.element('paper-panel').handlers.toggle(); await h.flush(); }
@@ -405,4 +405,55 @@ test('Now distinguishes daily settlement, holdings, reservations and the entry s
     settled_net: '736870000', payout: '1000000000' }));
   assert.match(Object.fromEntries(settled.facts)['Risk decision'], /remaining daily loss allowance/);
   assert.equal(Object.fromEntries(settled.facts)['Settled net'], '$7.3687');
+});
+
+test('Go names the observed-data blocker, and Now and History label each run origin and clock', async t => {
+  const starts = [];
+  let current = null;
+  const observed = run({ scenario_revision: 'observed_kalshi_btc15m_v1' });
+  const h = await harness(t, { paper(args) {
+    if (args.operation === 'snapshot') return current ? snapshot(current, { origin: 'observed_kalshi' }) : snapshot(null);
+    if (args.operation === 'history') return history(current ? [receipt({ origin: 'observed_kalshi' }), receipt({ run_id: '0', paper_market_id: '1', origin: 'synthetic_controlled' })] : []);
+    starts.push(args);
+    throw { code: 'coinbase_disconnected' };
+  } });
+  await open(h); h.element('paper-version').value = '1'; h.element('paper-version').handlers.change();
+  h.element('paper-origin').value = 'observed';
+  h.click('paper-go'); await h.flush();
+  assert.equal(starts[0].origin, 'observed');
+  assert.match(h.element('paper-error').textContent, /reads Coinbase\. Connect Coinbase/);
+  current = observed;
+  h.click('paper-refresh'); await h.flush();
+  assert.match(h.element('paper-fixed').textContent, /Observed Kalshi market data · real-time clock 61000 ms after Go/);
+  assert.equal(h.element('paper-origin').value, 'observed');
+  const entries = h.element('paper-history').children.map(item => item.children[0].textContent);
+  assert.match(entries[0], /Run 1 · Observed Kalshi market data · real-time clock/);
+  assert.match(entries[1], /Run 0 · Built-in synthetic example · 20× clock/);
+});
+
+test('a definite Go refusal unlocks the settings; an uncertain outcome keeps the same Go', async t => {
+  const starts = [];
+  let refusal = 'kalshi_disconnected';
+  const h = await harness(t, { paper(args) {
+    if (args.operation === 'snapshot') return snapshot(null);
+    if (args.operation === 'history') return history([]);
+    starts.push(args);
+    throw { code: refusal };
+  } });
+  await open(h); h.element('paper-version').value = '1'; h.element('paper-version').handlers.change();
+  // After each definite refusal the next Go is a new request built from the edited settings.
+  for (const [index, code] of ['kalshi_disconnected', 'kraken_history_unavailable', 'market_capacity'].entries()) {
+    refusal = code;
+    h.element('paper-quantity').value = String(index + 1);
+    h.click('paper-go'); await h.flush();
+    assert.equal(starts[index].settings.quantity, String(index + 1));
+    assert.equal(h.element('paper-settings').disabled, false, code);
+  }
+  refusal = 'unconfirmed';
+  h.element('paper-quantity').value = '4';
+  h.click('paper-go'); await h.flush();
+  assert.equal(h.element('paper-settings').disabled, true);
+  h.element('paper-quantity').value = '5';
+  h.click('paper-go'); await h.flush();
+  assert.equal(JSON.stringify(starts[4]), JSON.stringify(starts[3]));
 });

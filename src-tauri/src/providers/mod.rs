@@ -11,9 +11,9 @@ mod source;
 mod tests;
 pub mod transport;
 use source::SourceCommand;
+pub use source::{PaperReader, SourceHandle, SourceWorker};
 #[cfg(test)]
-use source::{SOURCE_STREAMS, ScheduleLoss, source_envelope};
-pub use source::{SourceHandle, SourceWorker};
+use source::{ScheduleLoss, source_envelope};
 mod wire;
 use std::sync::{
     Arc,
@@ -155,6 +155,7 @@ pub struct Intake {
     pub generation: u64,
     pub bytes: memory::Bytes,
     pub received_at: Instant,
+    paper_receipt: Option<source::PaperReceipt>,
     #[cfg(test)]
     pub receipt_ms: Option<u64>,
     pub source_tokens: Option<[metten_engine::sources::StreamToken; 6]>,
@@ -176,6 +177,7 @@ impl Intake {
             generation: fence.token(),
             bytes,
             received_at,
+            paper_receipt: None,
             #[cfg(test)]
             receipt_ms: None,
             source_tokens: None,
@@ -200,7 +202,7 @@ pub struct Fence {
 }
 impl Fence {
     #[cfg(test)]
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::with_worker_stop(watch::channel(false).0)
     }
     fn with_worker_stop(worker_stop: watch::Sender<bool>) -> Self {

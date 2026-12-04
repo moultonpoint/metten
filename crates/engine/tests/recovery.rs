@@ -342,58 +342,352 @@ fn settlement_waits_for_an_uncertain_retry_and_pays_the_final_holding_once() {
 /// nothing is paid, whether the second arrives as a run input or at an explicit check.
 #[test]
 fn a_result_contradicting_a_deferred_one_pays_nothing() {
-    for explicit in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("paper.sqlite");
-        let probe = Probe::default();
-        let engine = probe.open(&path);
-        let mut start = scenario(saved(&engine));
-        start.scenario_revision = OBSERVED_REVISION.into();
-        start.settings.limits = Some(DailyLimits {
-            maximum_loss: 50 * DOLLAR,
-            profit_target: None,
-            resume_next_day: true,
-        });
-        let mut driver = Driver::from_start(&engine, start);
-        let run = driver.context.run_id;
-        partial_then_uncertain_retry(&mut driver, &probe);
-        let deferred = scenario(1).settlement_manifest.remove(0);
-        driver.input(901000, Payload::Settlement(deferred.clone()));
-        let cash = driver.summary.cash.clone();
-        let contradicting = SettlementManifestEntry {
-            outcome_id: format!("{}:other", deferred.source_market_id),
-            winning_side: match deferred.winning_side {
-                rules::Side::Yes => rules::Side::No,
-                rules::Side::No => rules::Side::Yes,
+    for limits in [false, true] {
+        for (explicit, hidden) in [(false, false), (true, false), (false, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("paper.sqlite");
+            let probe = Probe::default();
+            let engine = probe.open(&path);
+            let mut start = scenario(saved(&engine));
+            start.scenario_revision = OBSERVED_REVISION.into();
+            start.settings.limits = limits.then_some(DailyLimits {
+                maximum_loss: 50 * DOLLAR,
+                profit_target: None,
+                resume_next_day: true,
+            });
+            let mut driver = Driver::from_start(&engine, start);
+            let run = driver.context.run_id;
+            partial_then_uncertain_retry(&mut driver, &probe);
+            let deferred = scenario(1).settlement_manifest.remove(0);
+            let first_report = deferred.clone();
+            driver.input(901000, Payload::Settlement(deferred.clone()));
+            let cash = driver.summary.cash.clone();
+            let contradicting = SettlementManifestEntry {
+                outcome_id: format!("{}:other", deferred.source_market_id),
+                winning_side: match deferred.winning_side {
+                    rules::Side::Yes => rules::Side::No,
+                    rules::Side::No => rules::Side::Yes,
+                },
+                available_ms: 902000,
+                ..deferred
+            };
+            let refused = if explicit {
+                engine.paper_control(run, Control::StopAfterMarket).unwrap();
+                driver.input(901500, Payload::Advance);
+                probe.plan(|p| p.hide_records = hidden);
+                engine.paper_check_settlement_with(run, vec![contradicting.clone()])
+            } else {
+                probe.plan(|p| p.hide_records = hidden);
+                engine.paper_input(Input {
+                    context: driver.context,
+                    ordinal: driver.ordinal + 1,
+                    virtual_ms: 902000,
+                    payload: Payload::Settlement(contradicting.clone()),
+                })
+            };
+            assert_eq!(
+                refused.unwrap_err().code,
+                if limits {
+                    "report_conflict"
+                } else {
+                    "input_conflict"
+                },
+                "explicit {explicit}, limits {limits}"
+            );
+            let summary = engine.paper_summary(run).unwrap();
+            if limits {
+                assert_eq!(summary.control_state, "unresolved");
+                assert_eq!(summary.error_code.as_deref(), Some("report_conflict"));
+            }
+            assert!(summary.cash.parse::<i64>().unwrap() <= cash.parse::<i64>().unwrap());
+            assert_eq!(count(&path, "SELECT count(*) FROM paper_settlements"), 0);
+            let sends = probe.sends();
+            drop(driver);
+            drop(engine);
+            if hidden && (limits || !explicit) {
+                // Emulate an identifiable old dispute before restart's lookup changes run errors.
+                Connection::open(&path).unwrap().execute(
+                    "UPDATE paper_markets SET reason='full' WHERE run_id=?1 AND json_extract(summary,'$.deferred_final_ms') IS NOT NULL",
+                    [run],
+                ).unwrap();
+            }
+            probe.plan(|p| p.hide_records = false);
+            let reopened = probe.open(&path);
+            let receipt = reopened
+                .paper_history(Some(run), None)
+                .unwrap()
+                .markets
+                .into_iter()
+                .find(|m| m.source_market_id == first_report.source_market_id)
+                .unwrap();
+            let cash = (summary.starting_balance.parse::<i64>().unwrap()
+                - receipt.debit.unwrap().parse::<i64>().unwrap())
+            .to_string();
+            assert_eq!(
+                reopened.paper_summary(run).unwrap().cash,
+                cash,
+                "reopen paid a disputed deferred result: explicit {explicit}, limits {limits}, hidden {hidden}"
+            );
+            assert!(reopened.paper_summary(run).unwrap().pending_holdings);
+            assert_eq!(count(&path, "SELECT count(*) FROM paper_settlements"), 0);
+            for reports in [
+                vec![],
+                vec![first_report.clone()],
+                vec![contradicting.clone()],
+            ] {
+                let checked = reopened.paper_check_settlement_with(run, reports);
+                if limits && hidden {
+                    assert_eq!(checked.unwrap_err().code, "report_conflict");
+                } else {
+                    checked.unwrap();
+                }
+                assert_eq!(reopened.paper_summary(run).unwrap().cash, cash);
+                assert!(reopened.paper_summary(run).unwrap().pending_holdings);
+                assert_eq!(count(&path, "SELECT count(*) FROM paper_settlements"), 0);
+            }
+            assert_eq!(probe.sends(), sends, "recovery submitted another order");
+            assert!(
+                reopened
+                    .paper_qualification(summary.strategy_version_id.parse().unwrap())
+                    .unwrap()
+                    .is_none()
+            );
+            if !hidden && (limits || !explicit) {
+                // Emulate old persisted records that retained only the run/receipt conflict.
+                Connection::open(&path).unwrap().execute(
+                    "UPDATE paper_markets SET reason='full' WHERE run_id=?1 AND json_extract(summary,'$.deferred_final_ms') IS NOT NULL",
+                    [run],
+                ).unwrap();
+                drop(reopened);
+                let legacy = probe.open(&path);
+                assert_eq!(
+                    legacy.paper_summary(run).unwrap().cash,
+                    cash,
+                    "legacy conflict paid on reopen"
+                );
+                assert!(legacy.paper_summary(run).unwrap().pending_holdings);
+                legacy
+                    .paper_check_settlement_with(run, vec![first_report])
+                    .unwrap();
+                assert_eq!(legacy.paper_summary(run).unwrap().cash, cash);
+                assert_eq!(count(&path, "SELECT count(*) FROM paper_settlements"), 0);
+                assert_eq!(probe.sends(), sends);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_disputed_deferred_market_does_not_freeze_an_unrelated_holding() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("paper.sqlite");
+    let probe = Probe::default();
+    let engine = probe.open(&path);
+    let mut start = scenario(saved(&engine));
+    start.scenario_revision = OBSERVED_REVISION.into();
+    start.settings.limits = Some(DailyLimits {
+        maximum_loss: 50 * DOLLAR,
+        profit_target: None,
+        resume_next_day: true,
+    });
+    let mut driver = Driver::from_start(&engine, start);
+    let run = driver.context.run_id;
+    driver.prepare();
+    driver.input(61000, Payload::Book(driver.book(10_000_000)));
+    let later = "KXBTC15M-RECOVERY-LATER";
+    driver.source(
+        900000,
+        src::SourceEvent::RegisterMarket {
+            token: driver.context.tokens[src::Stream::Metadata as usize],
+            descriptor: rules::MarketDescriptor {
+                series_id: "btc15m".into(),
+                market_id: later.into(),
+                contract_id: "later".into(),
+                open_ms: 901000,
+                close_ms: 1801000,
             },
-            available_ms: 902000,
-            ..deferred
-        };
-        let refused = if explicit {
-            engine.paper_control(run, Control::StopAfterMarket).unwrap();
-            driver.input(901500, Payload::Advance);
-            probe.plan(|p| p.hide_records = false);
-            engine.paper_check_settlement_with(run, vec![contradicting])
-        } else {
-            probe.plan(|p| p.hide_records = false);
-            engine.paper_input(Input {
+            bindings: vec![],
+            capabilities: vec![],
+        },
+    );
+    driver.source(
+        900000,
+        src::SourceEvent::Metadata {
+            token: driver.context.tokens[src::Stream::Metadata as usize],
+            market_id: later.into(),
+            verified: true,
+        },
+    );
+    let bindings: Vec<_> = engine
+        .paper_catalog(run)
+        .unwrap()
+        .into_iter()
+        .filter(
+            |b| matches!(&b.scope,rules::BindingScope::Contract {market_id,..} if market_id==later),
+        )
+        .collect();
+    let update = |d: &mut Driver, at: u64, number: Option<u64>, yes: &str, no: &str| {
+        d.source(
+            at,
+            src::SourceEvent::Update {
+                stream: src::Stream::Book,
+                token: d.context.tokens[src::Stream::Book as usize],
+                updates: bindings
+                    .iter()
+                    .map(|b| src::BindingUpdate {
+                        binding: b.clone(),
+                        unit: rules::RuleUnit::ContractCents,
+                        value: Some(match number {
+                            Some(number) => src::ValueUpdate::Observation {
+                                number,
+                                value: price(
+                                    if matches!(
+                                        b.scope,
+                                        rules::BindingScope::Contract {
+                                            side: rules::Side::Yes,
+                                            ..
+                                        }
+                                    ) {
+                                        yes
+                                    } else {
+                                        no
+                                    },
+                                ),
+                            },
+                            None => src::ValueUpdate::Initialize(price(
+                                if matches!(
+                                    b.scope,
+                                    rules::BindingScope::Contract {
+                                        side: rules::Side::Yes,
+                                        ..
+                                    }
+                                ) {
+                                    yes
+                                } else {
+                                    no
+                                },
+                            )),
+                        }),
+                        valid_until_ms: Some(at + 10_000),
+                    })
+                    .collect(),
+                coverage: vec![],
+            },
+        );
+    };
+    update(&mut driver, 900000, None, "35", "70");
+    driver.source(
+        901000,
+        src::SourceEvent::Boundary {
+            market_id: later.into(),
+        },
+    );
+    update(&mut driver, 902000, Some(1), "35", "70");
+    let book = |d: &Driver, at, number, available| Book {
+        source_market_id: later.into(),
+        source_contract_id: "later".into(),
+        side: rules::Side::No,
+        binding_id: bindings
+            .iter()
+            .find(|b| {
+                matches!(
+                    b.scope,
+                    rules::BindingScope::Contract {
+                        side: rules::Side::No,
+                        ..
+                    }
+                )
+            })
+            .unwrap()
+            .binding_id,
+        source_generation: d.context.generation,
+        value_transaction: d.context.last_value_transaction,
+        observation_number: number,
+        ask: price("25"),
+        available_millionths: available,
+        accepted_ms: at,
+        valid_until_ms: at + 10_000,
+    };
+    update(&mut driver, 961000, Some(2), "80", "25");
+    let offered = book(&driver, 961000, 2, 4_000_000);
+    driver.input(961000, Payload::Book(offered));
+    probe.plan(|p| {
+        p.lose_replies = true;
+        p.hide_records = true;
+    });
+    update(&mut driver, 962000, Some(3), "80", "25");
+    let offered = book(&driver, 962000, 3, 3_000_000);
+    driver.input(962000, Payload::Book(offered));
+    let first = SettlementManifestEntry {
+        source_market_id: later.into(),
+        source_contract_id: "later".into(),
+        close_ms: 1801000,
+        outcome_id: "later:no".into(),
+        winning_side: rules::Side::No,
+        available_ms: 1801000,
+    };
+    driver.input(1801000, Payload::Settlement(first.clone()));
+    probe.plan(|p| p.hide_records = false);
+    assert_eq!(
+        engine
+            .paper_input(Input {
                 context: driver.context,
                 ordinal: driver.ordinal + 1,
-                virtual_ms: 902000,
-                payload: Payload::Settlement(contradicting),
+                virtual_ms: 1802000,
+                payload: Payload::Settlement(SettlementManifestEntry {
+                    outcome_id: "later:yes".into(),
+                    winning_side: rules::Side::Yes,
+                    available_ms: 1802000,
+                    ..first
+                })
             })
-        };
-        assert_eq!(
-            refused.unwrap_err().code,
-            "report_conflict",
-            "explicit {explicit}"
-        );
-        let summary = engine.paper_summary(run).unwrap();
-        assert_eq!(summary.control_state, "unresolved");
-        assert_eq!(summary.error_code.as_deref(), Some("report_conflict"));
-        assert!(summary.cash.parse::<i64>().unwrap() <= cash.parse::<i64>().unwrap());
-        assert_eq!(count(&path, "SELECT count(*) FROM paper_settlements"), 0);
-    }
+            .unwrap_err()
+            .code,
+        "report_conflict"
+    );
+    let cash = engine
+        .paper_summary(run)
+        .unwrap()
+        .cash
+        .parse::<i64>()
+        .unwrap();
+    let sends = probe.sends();
+    drop(driver);
+    drop(engine);
+    let reopened = probe.open(&path);
+    reopened
+        .paper_check_settlement_with(run, vec![scenario(1).settlement_manifest.remove(0)])
+        .unwrap();
+    assert_eq!(
+        reopened
+            .paper_summary(run)
+            .unwrap()
+            .cash
+            .parse::<i64>()
+            .unwrap(),
+        cash + 10 * DOLLAR
+    );
+    assert!(reopened.paper_summary(run).unwrap().pending_holdings);
+    assert_eq!(count(&path, "SELECT count(*) FROM paper_settlements"), 1);
+    assert_eq!(probe.sends(), sends);
+    let markets = reopened.paper_history(Some(run), None).unwrap().markets;
+    assert!(
+        markets
+            .iter()
+            .find(|m| m.source_market_id == later)
+            .unwrap()
+            .payout
+            .is_none()
+    );
+    assert_eq!(
+        markets
+            .iter()
+            .find(|m| m.source_market_id == "KXBTC15M-PAPER-NEXT")
+            .unwrap()
+            .payout
+            .as_deref(),
+        Some("1000000000")
+    );
 }
 
 #[test]

@@ -28,10 +28,18 @@ All corrections implement #91's current acceptance. Owner decision 11 now permit
 waiting for data and warm-up inside a market observed from its full opening; it
 does not permit missed openings, backdating or a reduction of supported inputs.
 
-Status: implementation and local verification are complete at the final checked
-snapshot below. Independent affected review findings are corrected, with formal
-unavailable reviewer slots disclosed. The separately authorized public metadata
-check is recorded below. No authenticated observed-data paper run has started.
+Status: the Full Send review found further rollover and recovery defects after
+the earlier checked snapshot. Their corrections and current evidence are in the
+[Full Send review](#full-send-review--3-december-2026) below. Formal unavailable
+reviewer slots remain disclosed. No authenticated observed-data paper run has
+started.
+
+Current delivery instruction: the owner's renewed **Full Send** request supersedes
+the earlier open/unmerged handback below. Complete validation, the remaining
+Sol review and publication, then merge only if the full merge gate passes.
+The packaged GUI check is now recorded in round 4 below. Physical wake and
+real-feed behavior remain unverified; no additional provider or credential
+authority is inferred from this request.
 
 ## Baseline
 
@@ -436,3 +444,363 @@ purchase/settlement, authenticated stream timing, long real-time soak, macOS
 background behavior or GUI behavior was verified. The bounded public metadata
 check above does not establish universal reference stability or actual fills.
 Untracked .claude/ content and unrelated work remain preserved.
+
+
+### Full Send review — 3 December 2026
+
+Full Send authorizes completing and merging #95 when its proof, review and CI
+pass. Published-instruction discovery was refreshed at 2026-12-03 22:12:48 UTC
+and again at 23:24:17 UTC: origin's default remains main at 600873a. The root
+entry and verification procedure were rechecked; the previously read applicable
+standards and contracts at that same immutable revision remain authoritative.
+Selected code HEAD was ad0b94fe, with only the corrections below in tracked
+files and unrelated untracked .claude/ preserved.
+
+Sol-loop round 1 used GPT-6.2 Sol on Max, via T3's codex provider. It returned
+CHANGES. Usage was not exposed. The lead reproduced the reported failures and
+kept the corrections in their existing owners:
+
+- S1, blocker: a conflicting deferred final result could pay after reopen.
+  The existing market reason now durably identifies the dispute, excludes that
+  market from settlement/qualification and leaves unrelated holdings payable.
+  Recovery also recognizes an old persisted conflict when its receipt or run
+  error retains enough evidence. An old explicit check without daily limits
+  that retained neither a conflict error nor a settlement receipt cannot be
+  retrospectively distinguished; new conflicts persist their market identity.
+- S2, blocker: retirement discarded closing coverage, and a missed successor
+  could leave an expired engine source slot. Coverage is now delivered through
+  close before retirement; an explicit close advance frees the slot even if a
+  coverage input already reached that time. Both native regressions failed
+  before correction and passed afterward.
+- S3, blocker: the first 250 ms poll could discard a schedule verified before
+  the opening. Durable Go now retains that schedule, uses the source owner's
+  clock, and starts its listener before spawning playback. Prices initialize at
+  the actual read. The native regression buys at run ms 150 after the actual
+  post-opening quote, and buys nothing after an intervening continuity loss.
+  A deferred initial read retains its subscription without advancing time;
+  that regression also failed before correction and passed afterward.
+- S4, should: a successor's empty book side discarded healthy current-market
+  intervals. Missing liquidity now expires only its binding at receipt time.
+  Genuine gap/overflow cases still discard continuity. The three-mode native
+  regression covers a purchase, a real gap and actual buffer overflow.
+- S5, should: the latest-price cache retained expired ticker entries. It now
+  retires market-scoped cached values with the source slots, preserving queued
+  pre-close changes. The real-decoder regression traverses eight rollovers.
+- S6, should: a stale book lease could be rejected against a newer book before
+  ordinal classification. The existing recorder now classifies stale/replayed
+  renewals first; new ordinals still validate book identity before consumption.
+- S7, nit: the source guide now marks the old Coinbase skipped-ID behavior as
+  historical and names the current gap detection.
+
+No dependency, schema, strategy threshold or public interface was added.
+The Frame value now represents scoped absence, and the existing source reader
+creation is reused for ordinary and deferred reads. Owning engine/native
+contracts describe these changes. The affected checks below passed; the next Sol review is pending. Earlier CI
+on ad0b94f does not cover these corrections.
+
+The packaged app's prior headless check passed all nine synthetic cases again.
+An isolated GUI launch made no run or attempt. Native window capture was blocked
+by the locked macOS session, so the owner was asked to unlock it. A cooperative
+quit of the exact owned app was requested; its parent observed exit 0 before
+removing only the owned temporary workspace. No live owner or executable was
+replaced. GUI behavior remains unverified pending an unlocked session. No new
+credential, provider, account, order or money action was performed.
+
+
+Full Send corrective source was exported and checked as immutable staged tree
+`a15ea73dab0c1becc61fbe89fb53a5f5c8e7d88a`. Full release workspace passed:
+185 native cases (one existing Keychain case ignored), engine library 39,
+interruptions 25, observed 21, paper 36, paper storage 9, recovery 16, session 6,
+sources 36, strategy 63 (two explicit release cases ignored), strategy storage
+10. Both explicit full-hour release strategy cases then passed on the same
+staged tree. The release library includes the combined ordinary/observed
+processing and heap oracles. All-target, whole-workspace Clippy with warnings
+denied passed on that exported tree. Cargo checks ran serially. Formatting and
+staged whitespace passed. Frontend lint and all 53 tests passed again; Python
+credential-runner unit/self-checks, seven paper-runner and five staged-runner
+tests passed again. These record updates change documentation only; checked
+runtime/test bytes are unchanged. Package rebuilding and the next Sol pass are
+still in progress; GUI and authenticated real-feed limits above still apply.
+
+
+#### Round 2: recovery completion and Go handoff
+
+GPT-6.2 Sol on Max returned CHANGES on staged tree 49cbeae1. S2 and S4–S7
+were resolved. S1 and S3 stayed open; S8–S10 identify the remaining Go failures.
+The reviewer ran independent controlled probes without changing repository
+files. No usage total was exposed. The lead reproduced all four failures in
+focused tests before applying these corrections:
+
+- S1: with no daily limits, a contradictory deferred result arrived while its
+  retry lookup remained hidden. Reopen confirmed that purchase, overwrote the
+  market reason and credited an extra simulated $7 (10515810000 instead of
+  9815810000 cash). Purchase-check and outcome updates now preserve the durable
+  dispute reason while still recording genuine purchase debits. The existing
+  legacy classification runs before recovery can replace its run/receipt
+  evidence. The extended public test covers a lookup hidden until reopen,
+  identifiable legacy records at that boundary, repeated checks, and no resend.
+  Explicit settlement checks still refuse an unresolved purchase, and daily
+  report conflicts remain blocked; those controls are preserved.
+- S8: a reference accepted between the Go peek and the first listener existed
+  only in the later snapshots and was ignored. Changed snapshot metadata is
+  now applied at that read's horizon after queued metadata. The regression
+  purchases at run ms 200, when the listener initializes the official reference
+  and price, instead of inventing earlier history.
+- S9: a previous reader's teardown left loss flags that discarded a healthy
+  Go-known opening. Reader teardown and fresh-subscription setup now reuse the
+  existing Paper owner's bounded cleanup, retaining current facts and epochs.
+  Loss during an active subscription still fails closed; the gap control passes.
+- S10: a delayed processing horizon could assign Go before an opening already
+  past when the command arrived. Frame now carries the source-clock read stamp
+  separately from its processed-through horizon. The Go snapshot primes only
+  its known schedule at that command stamp; price/history initialization stays
+  bounded by actual accepted evidence. A regression starts Go 150 ms after the
+  opening with a horizon 100 ms before it, and confirms no entry, attempt or
+  cash change. The pending-receipt test checks the source adapter's separate
+  read clock as well as its held-back evidence horizon.
+
+The three Go regressions failed on round-2 behavior, then all six Go/admission
+cases passed in debug. The expanded dispute/reopen test passed after correction.
+No dependency, schema, engine public API, strategy threshold or evaluator
+allocation changed. The existing Frame boundary gained one clock stamp;
+source-reader cleanup and recorder updates remain with their existing owners.
+Full affected checks, rebuilt package and round-3 review are pending. The prior
+package passed its nine headless checks, but does not cover these new edits.
+The owner unlock question remains pending; no GUI or new provider/credential
+work has occurred.
+
+
+The first combined release attempt on tree 47caa377 passed all 188 native,
+39 engine library, 25 interruption, 21 observed, 36 paper, 9 paper-storage and
+16 recovery cases, then exposed a regression in the ordinary Quit/write-lock
+test. Putting legacy classification in the shared stop method performed an
+unneeded write during Quit and masked its original database-lock error. The
+classification now has a startup-only recorder operation called by Engine::open
+before stopped-boundary/reconciliation work. The original stop method is
+unchanged. This additional private operation is justified by that demonstrated
+lifecycle boundary; the code map and engine contract name its caller/checks.
+
+The Go freshness gate also uses the command's read stamp, so an old processed
+view cannot make a required feed appear recently heard. The extended admission
+case failed with the old horizon-based check and is covered by the focused Go
+suite. Final discovery at 2026-12-04T00:12:25Z again returned published main at
+600873a; guidance is unchanged and its pinned source reads are reused.
+
+
+Owner delivery instruction: **leave PR #95 open and unmerged**. The owner chose
+this option instead of unlocking the Mac for GUI inspection. Finish validation,
+review and publication of the existing corrections, retain the GUI limitation,
+and do not merge or close #91. No further unlock is requested for that handback.
+
+Full release workspace passed on staged tree
+f63b0b6c474f03943b141e5dbb1997faaa823089: 188 native and 261 engine cases,
+including the previously failing Quit case. Whole-workspace/all-target Clippy
+with warnings denied passed there. Debug recovery 16 and session 6 also passed,
+as did the focused Go/admission cases.
+
+A further S10 continuity regression reproduced an active loss flag being consumed
+while a pending receipt held the evidence horizon before Go. Observed now keeps
+six fixed pending flags until it can process that horizon; it grants neither
+clock progress nor evidence during the delay. The held-horizon regression failed
+before the correction and all seven focused Go/admission cases passed afterward.
+Only native paper code/tests and documentation changed after f63b0b6c; its engine
+suite is reused unchanged. Final complete native release, Clippy and packaged
+checks are pending for this last native correction.
+
+
+Final pre-review source: staged tree
+1247162017e7a991ab9ed12372cd6fd264292a36. Complete native release passed 189
+cases (one existing Keychain case ignored), whole-workspace/all-target Clippy
+with warnings denied passed, and both explicit full-hour release strategy cases
+passed on that exported tree. The engine integration/library bytes are unchanged
+from the passing full f63b0b6c workspace (261 engine cases); only the native
+pending-loss correction and documentation differ. Cargo checks ran serially.
+The application rebuilt from these source bytes and its nine synthetic headless
+paper checks passed. Executable SHA256:
+f56030b9595c76ab1ed6ee0d380f563466e0c979d71d8ecb4edcf71061230d07.
+No GUI process was launched; the headless verifier observed exit and cleaned
+its owned workspace. Formatting and staged whitespace passed. The 53 frontend
+checks/lint and Python runner checks remain passing evidence on unchanged files;
+the final bundle rebuilt/typechecked the frontend. These additions change only
+this verification record. Round 3 will review the current behavior diff before
+publication. The owner's open/unmerged instruction and evidence limits remain.
+
+
+#### Round 3: reference identity and wake-clock publication
+
+GPT-6.2 Sol on Max returned CHANGES on tree 227cdef6. S1, S8–S10 and S3's
+original schedule loss were resolved; S2 and S4–S7 retained their dispositions.
+The reviewer independently reproduced two further unwanted simulated $0.4168
+debits. No usage total was exposed. These are market-identity and wake/publication
+state blockers, so sol-loop's state/concurrency exception permits extending the
+review budget to at most five rounds; round 4 checks these corrections only.
+
+S11: the first verified reference was cached only after an evaluator binding
+was updated. An ask-only strategy therefore ignored a changed reference. The
+existing reference-recording block now precedes binding filtering and records
+the first verified value even with no reference binding. The lead's Go regression
+failed with a purchase before correction, then passed with no participation,
+attempt or cash change. No new state or rule-specific branch was needed.
+
+S12: a source monotonic epoch could lag wall UTC after wake, before the metadata
+task published its rebase. Go now uses wall UTC; a source/read discrepancy beyond
+the existing MAX_INTAKE_AGE bound withholds the frame until that same rebase path
+catches up. Event ordering retains the processed-through horizon. The lead's
+source-boundary regression failed when the unreconciled clock exposed a frame,
+then passed for forward/backward discrepancies, both peeks and reads, recovery
+through the ordinary rebase path, and refusal of the old view afterward. Two
+existing controlled receipt fixtures now move their UTC anchor with their
+one-second monotonic offset. All eight Go cases and sixteen source cases pass.
+
+The installed rustc is 1.100.0 at
+0ef1bc386059596dada8fb65b50425aab2ea637a. Its pinned [Apple clock implementation](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/sys/time/unix.rs#L47-L66)
+uses a monotonic clock that pauses during sleep. This source check and controlled
+clock simulation do not prove physical wake, GUI or real-feed behavior. Those
+limits and the owner's open/unmerged instruction remain unchanged.
+
+Discovery at 2026-12-04T01:12:21Z again returned main at 600873a. Applicable
+published guidance is unchanged; pinned source reads are reused. Only native
+paper/source code, their tests and owning documentation changed since round 3;
+the engine checks on unchanged f63b0b6c and the unchanged frontend/Python checks
+remain reusable. Complete native release, final Clippy/package and round 4 are
+pending at this checkpoint.
+
+
+Round-4 complete native release passed 191 tests (one existing Keychain case
+ignored) on exported tree 21b285adf4f0bac5b2e27635a909724c0c9ce356. The engine
+bytes remain those of the passing f63b0b6c workspace (261 cases); frontend/Python
+checks remain unchanged. Final Clippy, package verification and focused review
+are next. A subsequent Observed ownership-comment correction describes admitted
+identities as well as sent values; it changes no behavior or test logic.
+
+
+Final round-4 local proof: native release 191 passed on 21b285ad, and all-target,
+whole-workspace Clippy with warnings denied passed on d5590132. Only the noted
+ownership comment and work-record prose differ between those trees. The final
+app built and all nine headless paper checks passed; executable SHA256
+f831b6d6f662c40ec734287f4a9c729aacbc96f0b701586560cb480a621e4252. The verifier
+observed exit and cleaned its owned workspace. No GUI process was launched.
+Formatting/staged whitespace passed; unchanged engine, frontend and Python
+checks remain the evidence above. These additions change this record only.
+Round 4 will check S11/S12 and the changed code before publication; no approval
+or CI on these staged corrections is claimed yet.
+
+#### Round 4: reconnect with an already stale source clock
+
+GPT-6.2 Sol on Max returned CHANGES on tree 23d8a16. S11 and the original S12
+stale-frame admission were resolved. S13 remained a blocker: a metadata task
+started after wake could compare two fresh clock samples while retaining an old
+source anchor, leaving paper reads blocked indefinitely. The independent
+loopback probe accepted two references without moving that anchor.
+
+The expected correction stays in `run_metadata`, the existing source-clock
+rebase owner. It now compares wall UTC with its retained source anchor using
+the existing two-second discrepancy bound, before and after metadata work.
+The existing rebase, invalidation and revalidation paths handle recovery. No
+threshold, runtime state, dependency or interface was added. The maintained
+controlled-server check reuses the ordinary metadata test's setup: a 65-second
+stale anchor failed before the correction with paper still stopped, then passed
+with a rebased anchor, two verified references and readable paper evidence.
+The ordinary slow-result case must still complete without rebasing. Physical
+sleep/wake and real-provider recovery remain unverified.
+
+Discovery on 4 December 2026 at 01:50:49 UTC again returned `main` at 600873a.
+The root entry, verification procedure and maintainability standard were
+rechecked; the unchanged pinned source reads above are reused. The published
+tree still contains no nested instructions. Selected HEAD remains ad0b94fe;
+the staged review corrections and unrelated untracked `.claude/` are preserved.
+Complete final native, Clippy, package checks and round 5 are pending for S13.
+
+Final S13 candidate proof: all 17 debug source checks passed, including stale
+anchor recovery and the ordinary slow-result control. Complete native release
+passed 192 tests (one existing Keychain case ignored), and whole-workspace,
+all-target Clippy with warnings denied passed on exported tree
+8037f6981f62563740ac40b65909f2f30c8d3ae3. Rustfmt then restored its multiline
+layout for one expression; tree 9ad15a75 differs only in that layout. Formatting
+and staged whitespace pass. Engine source/tests are byte-identical to the
+passing 261-case f63b0b6c tree; frontend and Python files are unchanged from the
+passing evidence above. Those checks and the two explicit full-hour cases are
+reused. Cargo checks ran serially.
+
+The final app rebuilt and passed all nine synthetic headless checks. Executable
+SHA256: 47cbfac932d0ec1ce1e18fad54f9470a4c6f3902e27747e7afb9aef02241e671.
+The lead then inspected that bundle's actual window in an isolated test
+workspace: loaded, previewed and saved the learning example; selected the
+observed-data option and saw Go refused with the instruction to connect Kalshi;
+ran the synthetic example; confirmed the 20× clock and journal origin labels,
+Pause, Resume and retention of Stop after this market; and observed the run
+stop after its market with a $2.6313 simulated debit, $10 payout, $7.3687 net
+and $107.3687 cash. The same workspace reopened stopped with that receipt,
+accounting and history retained and every source disconnected. The owned
+launcher observed both exits as zero and removed its disposable workspace;
+the executable hash was unchanged. No provider connection or credential action
+was performed. Screenshots and accessibility observations establish this
+bounded GUI workflow; they do not establish real-feed or physical wake behavior.
+Round 5 will check S13 and the changed code before publication.
+
+#### Round 5: rebase and reconnect ordering
+
+GPT-6.2 Sol on Max returned CHANGES on e5fa231f. It ran all 17 source cases
+from the release binary and resolved the original S13. Two source-traced cases
+remain: S14, a wake across close can revalidate an expired market and terminate
+metadata polling; S15, a rebase can revoke the token on a queued reconnect Open
+notice. Neither new counterexample was executed by the reviewer.
+
+The lead is testing the shared premise before another correction: publishing a
+clock rebase alone restores a usable source session. The discriminating checks
+are a 65-second gap crossing close, with the old market finalized, and an Open
+notice issued while the stale anchor is being replaced. The expected change
+path remains the native source owner, its existing market retirement and
+connection startup, with controlled source tests. No extra provider check,
+engine API or runtime state is planned. The five-round review budget is spent;
+this verdict is not approval, and no further review round or push is authorized
+by the loop alone.
+
+Both counterexamples reproduced. S14's controlled-server regression failed
+because metadata became terminal after an expired market returned finalized.
+S15's existing source-worker/notice path failed to open the connection when the
+metadata rebase revoked its captured Book token. The latter first extracted the
+existing post-handshake view selection without changing its behavior, then
+drove the same rebase/Open ordering through the real worker.
+
+The shared premise was false: recovery also needs retirement in the original
+UTC coordinates and publication before a reconnect captures tokens. S14 now
+moves only expired descriptors onto the new clock with existing ReplaceMarket
+and Advance events before publishing it, and refreshes their ticker caches.
+No engine API or alternate source owner is added. The existing discovery path
+refills the freed slots; the test checks that the recovered current opening
+retains its original UTC time and remains before the read, rather than moving
+the missed opening into the future. S15 uses one private, bounded view wait at
+the two existing connection context reads. It requests any necessary existing
+rebase, waits for publication and only then captures tokens for Open. No new
+lock, queue, option or runtime state is added. All 19 focused source cases pass,
+including both regressions and the ordinary slow-work control. Complete final
+native, Clippy and package checks remain pending on these corrections.
+
+Final local S14/S15 proof: complete native release passed 194 cases (one
+existing Keychain case ignored), and workspace/all-target Clippy with warnings
+denied passed on exported tree 7126244a739629dfdc720c39baaac3af05093c11.
+The final retirement batch advances once after processing both possible slots;
+the reconnect context drops its view immediately after copying the needed
+facts. Formatting and staged whitespace pass. The unchanged engine source/tests
+retain the 261-case and two explicit full-hour evidence above; frontend and
+Python files remain unchanged from their passing checks.
+
+The corrected app rebuilt and passed all nine synthetic headless checks.
+Executable SHA256:
+a9475039e9f1a617056dc04881cde9150bb38737cb5de732d2440b8e30f9edac.
+The renderer, native dispatcher and paper GUI paths are unchanged from the
+direct GUI proof above, so that bounded workflow is reused. No GUI or real-feed
+claim is made for the new reconnect behavior; the controlled source-worker
+regressions are its direct evidence. Physical wake and authenticated feeds
+remain unverified. The packaged verifier observed exit and removed its owned
+workspace. No source, credential, account or real-money action was added.
+
+Discovery at 2026-12-04T02:31:07Z again returned published main at 600873a;
+guidance is unchanged and its pinned source reads are reused. The lead reviewed
+the final diff. All review corrections remain within #91; no next issue or
+storage expansion was started. The five Sol rounds used GPT-6.2 Sol on Max;
+execution was verified, usage was not exposed. Their last verdict remains
+CHANGES. S14/S15 are corrected and locally checked but lack independent
+approval on this final behavior. The next decision is one additional focused
+Sol round or an open/unmerged handback. No new round, push or merge has occurred.

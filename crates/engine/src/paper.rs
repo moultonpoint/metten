@@ -1040,11 +1040,27 @@ impl Run {
                 return Err(Failure::new("stale_result"));
             }
         }
+        let canonical = input.canonical()?;
+        let at = i64::try_from(input.virtual_ms).map_err(|_| Failure::new("range"))?;
         if let Payload::SourceBook { envelope, books } = &input.payload
             && let sources::SourceEvent::Update { updates, .. } = &envelope.event
         {
             if books.len() > 128 || updates.len() > 128 {
                 return Err(Failure::new("resource_limit"));
+            }
+            if updates.iter().any(|update| update.value.is_none()) {
+                let completed: i64 = lock(store)?
+                    .paper_summary(self.id)?
+                    .completed_ordinal
+                    .parse()
+                    .map_err(|_| Failure::new("storage"))?;
+                if input.ordinal <= completed
+                    && lock(store)?
+                        .paper_begin_input(self.id, input.ordinal, &canonical, at)?
+                        .is_some()
+                {
+                    return Ok(());
+                }
             }
             for book in books {
                 if updates.iter().any(|update| {
@@ -1093,8 +1109,6 @@ impl Run {
                 return Err(Failure::new("market_capacity"));
             }
         }
-        let canonical = input.canonical()?;
-        let at = i64::try_from(input.virtual_ms).map_err(|_| Failure::new("range"))?;
         let replayed = lock(store)?.paper_begin_input(self.id, input.ordinal, &canonical, at)?;
         if replayed.is_some() {
             return Ok(());

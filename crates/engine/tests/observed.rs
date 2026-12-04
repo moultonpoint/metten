@@ -1430,6 +1430,103 @@ fn late_observed_readiness_never_opens_an_automatic_live_transition() {
     );
 }
 
+#[test]
+fn stale_book_lease_renewal_keeps_the_existing_input_protocol() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+    let mut start = observed(&engine);
+    start.strategy_version_id = save(&engine, &waiting_rules(false, false, 900));
+    let mut driver = Driver::from_start(&engine, start);
+    wait_for_open(&mut driver, "40", true);
+    let at = open(0) + 500;
+    opening_reference(&mut driver, at);
+    let quote = atomic_ask(&mut driver, at, 0, "40", 1, at + 10_000);
+    let mut book = match quote.payload {
+        Payload::SourceBook { mut books, .. } => books.remove(0),
+        _ => unreachable!(),
+    };
+    book.source_generation = driver.context.generation;
+    book.value_transaction = driver.context.last_value_transaction;
+    book.valid_until_ms += 1;
+    let renewal = driver.input(
+        at + 1,
+        Payload::SourceBook {
+            envelope: src::Envelope {
+                clock: src::Clock {
+                    at_ms: at + 1,
+                    receipt_ms: at + 1,
+                    received_through_ms: at + 1,
+                    completed_frontier_ms: at,
+                },
+                provider_identity: None,
+                provider_time_utc: None,
+                event: src::SourceEvent::Update {
+                    stream: src::Stream::Book,
+                    token: driver.context.tokens[src::Stream::Book as usize],
+                    updates: vec![src::BindingUpdate {
+                        binding: binding(&driver, 0, rules::Side::Yes),
+                        unit: rules::RuleUnit::ContractCents,
+                        value: None,
+                        valid_until_ms: Some(book.valid_until_ms),
+                    }],
+                    coverage: vec![],
+                },
+            },
+            books: vec![book],
+        },
+    );
+    engine.paper_input(renewal.clone()).unwrap();
+    atomic_ask(&mut driver, at + 2, 0, "35", 2, at + 10_000);
+    let before = engine.paper_summary(driver.context.run_id).unwrap();
+    let attempts = engine
+        .paper_history(Some(driver.context.run_id), None)
+        .unwrap()
+        .markets[0]
+        .attempt_count
+        .clone();
+    let stale = engine.paper_input(renewal.clone()).unwrap_err();
+    let after = engine.paper_summary(driver.context.run_id).unwrap();
+    assert_eq!(
+        after.control_state, before.control_state,
+        "a stale renewal stopped the run"
+    );
+    assert_eq!(stale.code, "stale_input");
+    assert_eq!(after.completed_ordinal, before.completed_ordinal);
+    assert_eq!(after.cash, before.cash);
+    assert_eq!(
+        engine
+            .paper_history(Some(driver.context.run_id), None)
+            .unwrap()
+            .markets[0]
+            .attempt_count,
+        attempts
+    );
+    // The same obsolete quote submitted as a new renewal still fails its immutable-identity check.
+    let mut invalid = renewal;
+    invalid.context = driver.context;
+    invalid.ordinal = driver.ordinal + 1;
+    invalid.virtual_ms = at + 3;
+    if let Payload::SourceBook { envelope, .. } = &mut invalid.payload {
+        envelope.clock = src::Clock {
+            at_ms: at + 3,
+            receipt_ms: at + 3,
+            received_through_ms: at + 3,
+            completed_frontier_ms: at + 2,
+        };
+    }
+    assert_eq!(
+        engine.paper_input(invalid).unwrap_err().code,
+        "unavailable_evidence"
+    );
+    assert_eq!(
+        engine
+            .paper_summary(driver.context.run_id)
+            .unwrap()
+            .completed_ordinal,
+        before.completed_ordinal
+    );
+}
+
 fn prepared(driver: &mut Driver, n: u64) {
     register(driver, open(n) - 3000, n);
     asks(driver, open(n) - 2000, n, "50", "50", None);

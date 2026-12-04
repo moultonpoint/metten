@@ -292,6 +292,9 @@ impl Engine {
             )
         })?;
         recorder
+            .paper_restore_disputes()
+            .map_err(|_| recording_error("Paper dispute history could not be retained."))?;
+        recorder
             .paper_stop_all()
             .map_err(|_| recording_error("Paper stopped boundary was not confirmed."))?;
         let recorder = Arc::new(Mutex::new(recorder));

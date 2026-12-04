@@ -860,3 +860,33 @@ the added code is primarily the failing-before/passing-after timing case and
 the UTC invariant in the existing clock test. S15 retains its round-6 resolved
 disposition. S14 is locally corrected and tested, with independent approval
 still outstanding. No seventh review, correction push or merge has occurred.
+
+The owner subsequently authorized up to two further S14-only reviews, stopping
+as soon as the correction is approved, then continuation through CI and merge
+if the full gate passes. This permits rounds 7–8 at most and does not expand
+the issue or authorize other review work. Round 7 uses local candidate 39e5995;
+only this authorization prose follows its passing evidence. Fresh discovery at
+2026-12-04T03:04:21Z still returned main at 600873a; pinned guidance is unchanged.
+
+Round 7 returned **APPROVE** on 39e5995. S14, the final open finding, is
+resolved. GPT-6.2 Sol on Max independently ran the five focused release cases,
+including both clock directions and the four-second reconnect across close;
+all passed. It verified that the tested source matches the candidate and only
+authorization prose followed it. The reviewer independently traversed the
+published root and applicable guidance; no required source was missing. Its
+issue/decision evidence came from the brief and local record. Physical wake,
+authenticated feeds and new-head CI remained outside that review.
+
+The loop ends at seven rounds; the authorized eighth round is unused. S1–S13
+and S15 retain their prior resolved dispositions, and no blocker or should
+remains open. All seven rounds executed GPT-6.2 Sol on Max; usage was not
+exposed. The lead has no remaining concern on the approved behavior diff.
+The final source remains the checked 0d188e43 / 39e5995 source; these additions
+are verification prose only. Final discovery at 2026-12-04T03:09:48Z again
+returned main at 600873a, so published guidance and existing evidence remain
+applicable. Publication and current-head GitHub checks are next; no approval
+of authenticated operation or live fills is claimed.
+
+The base diff began at 33 files (+8505/-1100); before this size note it is
+33 files (+10333/-1174). Review growth includes the runtime corrections, their
+focused regressions and this existing work record. No finding was declined.

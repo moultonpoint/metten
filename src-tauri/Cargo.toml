@@ -26,6 +26,7 @@ tokio = { version = "=1.54.1", features = ["test-util", "rt-multi-thread"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10.1"
 libc = "0.2.191"
+objc2-foundation = { version = "0.3.2", features = ["NSProcessInfo", "NSString"] }
 security-framework-sys = { version = "2.17.0", features = ["OSX_10_15"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["raw_value"] }

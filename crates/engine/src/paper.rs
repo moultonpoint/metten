@@ -590,6 +590,27 @@ struct Run {
     discovering: bool,
     /// When the current source state and evaluator started, in virtual ms.
     epoch_ms: u64,
+    /// The shape and virtual time of the last decision written as evidence.
+    recorded: Option<(u64, u64)>,
+}
+/// A decision whose statuses match the last one recorded refreshes its evidence this often.
+const EVIDENCE_REFRESH_MS: u64 = 1000;
+/// What recording a decision would add beyond refreshed values: its statuses, latches and outcome.
+fn shape(market: &str, decision: &strategy::Decision) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    (market, decision.more_evidence).hash(&mut hash);
+    for id in decision.checkpoints.keys() {
+        id.hash(&mut hash);
+    }
+    for w in &decision.witnesses {
+        (&w.path, w.side.map(|side| side as u8), w.kind, w.status).hash(&mut hash);
+        (w.root_status, w.interval_state, &w.blocked_by_checkpoint).hash(&mut hash);
+    }
+    for leaf in &decision.leaves {
+        (leaf.purchase_block, leaf.reason, leaf.eligible).hash(&mut hash);
+    }
+    hash.finish()
 }
 impl Owner {
     pub(crate) fn new() -> Self {
@@ -640,16 +661,20 @@ impl Owner {
                             return Err(Failure::new("kraken_history_unavailable"));
                         }
                     }
+                    let (id, existing) = recorder.paper_prepare_id(&start.start_uuid, live)?;
                     // Discovery prepares the current/next pair in one evaluator before rotating.
+                    // A committed Go still answers by its saved identity and settings.
                     let requirements = rules.source_requirements();
-                    if start.scenario_revision == OBSERVED_REVISION
-                        && scoped_bindings(&requirements, None, 1).len()
-                            + 2 * market_bindings(&requirements)
-                            > strategy::BINDINGS
+                    if !existing
+                        && start.scenario_revision == OBSERVED_REVISION
+                        && !rules.fits_catalog(
+                            2,
+                            scoped_bindings(&requirements, None, 1).len()
+                                + 2 * market_bindings(&requirements),
+                        )
                     {
                         return Err(Failure::new("market_capacity"));
                     }
-                    let (id, existing) = recorder.paper_prepare_id(&start.start_uuid, live)?;
                     target = Some(id);
                     let prepared = if existing {
                         None
@@ -698,7 +723,17 @@ impl Owner {
                         .as_mut()
                         .filter(|r| r.id == input.context.run_id && r.open)
                         .ok_or_else(|| Failure::new("stopped_context"))?;
-                    run.input(&input, loss, store, venue, fence)?;
+                    // Paper money only: its inputs are not synced one by one. The venue's own
+                    // record and every other writer keep theirs.
+                    let relaxed = !run.live;
+                    if relaxed {
+                        lock(store)?.set_sync_each_commit(false)?;
+                    }
+                    let result = run.input(&input, loss, store, venue, fence);
+                    if relaxed {
+                        lock(store)?.set_sync_each_commit(true)?;
+                    }
+                    result?;
                     (lock(store)?.paper_summary(run.id)?, Some(run.context()))
                 }
                 Job::Control(id, control) => {
@@ -936,6 +971,7 @@ impl Run {
             minimum_book_ms: 0,
             discovering,
             epoch_ms: 0,
+            recorded: None,
         })
     }
     fn evaluator(&mut self) -> Result<&mut strategy::Evaluator, Failure> {
@@ -994,6 +1030,7 @@ impl Run {
                     },
                     *token,
                 )),
+                sources::SourceEvent::BookGap { token } => Some((sources::Stream::Book, *token)),
                 sources::SourceEvent::Subscription { stream, token, .. }
                 | sources::SourceEvent::Update { stream, token, .. } => Some((*stream, *token)),
                 sources::SourceEvent::Metadata { token, .. } => {
@@ -1081,17 +1118,30 @@ impl Run {
                 }
             }
         }
-        if self.discovering
+        let registering = matches!(
+            &input.payload,
+            Payload::Source(sources::Envelope {
+                event: sources::SourceEvent::RegisterMarket { .. },
+                ..
+            })
+        );
+        let full = if self.discovering
+            && (registering
+                || matches!(
+                    &input.payload,
+                    Payload::Source(sources::Envelope {
+                        event: sources::SourceEvent::Boundary { .. },
+                        ..
+                    })
+                )) {
+            let bindings = market_bindings(self.sources.requirements());
+            !self.evaluator()?.fits_another_market(bindings)
+        } else {
+            false
+        };
+        if full
             && !self.live
-            && matches!(
-                &input.payload,
-                Payload::Source(sources::Envelope {
-                    event: sources::SourceEvent::RegisterMarket { .. },
-                    ..
-                })
-            )
-            && self.bindings.len() + market_bindings(self.sources.requirements())
-                > strategy::BINDINGS
+            && registering
             && self.current_market.as_ref().is_some_and(|id| {
                 self.start.markets.iter().any(|m| {
                     &m.market_id == id && i128::from(m.close_ms) > i128::from(input.virtual_ms)
@@ -1135,11 +1185,9 @@ impl Run {
                 self.books.push(book.clone());
             }
             // Decision 10: rotate about every 12 hours, or earlier when the next market's
-            // bindings would not fit the evaluator's catalog.
+            // bindings and measurements would not fit the evaluator's catalog.
             // A registration that would not fit rotates too: an opening missed at the capacity
             // edge sends no boundary.
-            let full = self.bindings.len() + market_bindings(self.sources.requirements())
-                > strategy::BINDINGS;
             let rotate = self.discovering
                 && match &input.payload {
                     Payload::Source(e) => match e.event {
@@ -1454,25 +1502,37 @@ impl Run {
                     .as_ref()
                     .filter(|_| decision.phase == "Active" && self.open && self.participating)
                 {
-                    recorder.paper_decision(self.id, market, &decision)?;
-                    recorder.paper_market_progress(
-                        self.id,
-                        market,
-                        decision
-                            .leaves
-                            .iter()
-                            .find(|leaf| {
-                                decision
-                                    .witnesses
-                                    .first()
-                                    .and_then(|w| w.option_id.as_ref())
-                                    == Some(&leaf.option_id)
-                            })
-                            .map_or("unavailable_evidence", |leaf| {
-                                leaf.purchase_block.unwrap_or(leaf.reason)
-                            }),
-                        decision.leaves.iter().any(|l| l.qualified_side.is_some()),
-                    )?;
+                    // Rewriting every evidence row on every quote dominated time and disk
+                    // writes: unchanged statuses are refreshed once a second, and any change,
+                    // latch or purchasable option is recorded at once.
+                    let shape = shape(market, &decision);
+                    let qualified = decision.leaves.iter().any(|l| l.qualified_side.is_some());
+                    let fresh = !qualified
+                        && self.recorded.is_some_and(|(old, at)| {
+                            old == shape && input.virtual_ms < at + EVIDENCE_REFRESH_MS
+                        });
+                    if !fresh {
+                        self.recorded = Some((shape, input.virtual_ms));
+                        recorder.paper_decision(self.id, market, &decision)?;
+                        recorder.paper_market_progress(
+                            self.id,
+                            market,
+                            decision
+                                .leaves
+                                .iter()
+                                .find(|leaf| {
+                                    decision
+                                        .witnesses
+                                        .first()
+                                        .and_then(|w| w.option_id.as_ref())
+                                        == Some(&leaf.option_id)
+                                })
+                                .map_or("unavailable_evidence", |leaf| {
+                                    leaf.purchase_block.unwrap_or(leaf.reason)
+                                }),
+                            qualified,
+                        )?;
+                    }
                 }
                 if self.open
                     && self.participating
@@ -1801,6 +1861,10 @@ impl Input {
                 ..
             }) => *token == current.tokens[BOOK] && *state != sources::Connection::Open,
             Payload::Source(sources::Envelope {
+                event: sources::SourceEvent::BookGap { token },
+                ..
+            }) => *token == current.tokens[BOOK],
+            Payload::Source(sources::Envelope {
                 event:
                     sources::SourceEvent::Metadata {
                         token,
@@ -1948,6 +2012,7 @@ impl Input {
                     sources::SourceEvent::Connection {
                         provider, state, ..
                     } => json!(["connection", format!("{provider:?}"), format!("{state:?}")]),
+                    sources::SourceEvent::BookGap { .. } => json!(["book_gap"]),
                     sources::SourceEvent::Subscription { stream, state, .. } => {
                         json!(["subscription", format!("{stream:?}"), format!("{state:?}")])
                     }

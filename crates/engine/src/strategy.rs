@@ -2955,6 +2955,12 @@ impl Evaluator {
     pub fn allocated_bytes(&self) -> usize {
         RESERVE + self.series.iter().map(series_bytes).sum::<usize>()
     }
+    pub(crate) fn fits_another_market(&self, bindings: usize) -> bool {
+        self.strategy.fits_catalog(
+            self.context.markets.len() + 1,
+            self.context.bindings.len() + bindings,
+        )
+    }
     pub fn snapshot(&self) -> &Decision {
         &self.published
     }
@@ -5195,6 +5201,22 @@ fn change_binding(c: &EvidenceChange) -> Option<u32> {
     }
 }
 impl ValidatedStrategy {
+    /// The catalog holds both source bindings and concrete measurement series.
+    pub(crate) fn fits_catalog(&self, markets: usize, bindings: usize) -> bool {
+        let measurements = self
+            .numeric_scopes
+            .iter()
+            .map(|&(per_market, selected_side)| {
+                (if per_market { markets } else { 1 }) * (if selected_side { 2 } else { 1 })
+            })
+            .sum::<usize>();
+        markets <= BINDINGS
+            && bindings + measurements <= BINDINGS
+            && self.requirements.shared_underlying_bytes
+                + markets * self.requirements.per_market_bytes
+                <= MEMORY_LIMIT - RESERVE
+    }
+
     fn numeric_selected(&self, id: &str) -> bool {
         fixed_work(1);
         tree_work(self.numeric_info.len(), false);

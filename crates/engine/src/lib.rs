@@ -1110,6 +1110,72 @@ mod tests {
         assert!(!reply.effective_paused);
     }
 
+    /// Only a paper run's inputs skip the sync on each commit; a live run's never do, and the
+    /// strict setting is back once the input returns.
+    #[test]
+    fn only_paper_inputs_skip_the_sync_on_each_commit() {
+        type Shared<T> = Arc<Mutex<T>>;
+        struct Watch(
+            Box<dyn Venue>,
+            Shared<Option<Shared<storage::Recorder>>>,
+            Shared<Vec<bool>>,
+        );
+        impl Venue for Watch {
+            fn submit(&mut self, order: &Order) -> Option<Fill> {
+                let recorder = self.1.lock().unwrap().clone().unwrap();
+                let full = recorder.lock().unwrap().sync_each_commit();
+                self.2.lock().unwrap().push(full);
+                self.0.submit(order)
+            }
+            fn lookup(&mut self, id: &str) -> Option<(Order, Fill)> {
+                self.0.lookup(id)
+            }
+        }
+        for live in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (slot, seen) = (Shared::default(), Shared::default());
+            let watch = (slot.clone(), seen.clone());
+            let engine = Engine::open_with_venue(dir.path().join("paper.sqlite"), |venue| {
+                Box::new(Watch(venue, watch.0, watch.1))
+            })
+            .unwrap();
+            *slot.lock().unwrap() = Some(engine.recorder.clone());
+            let mut start = learning_paper_start(&engine);
+            start.settings.limits = Some(DailyLimits {
+                maximum_loss: 100 * DOLLAR,
+                profit_target: None,
+                resume_next_day: false,
+            });
+            let reply = if live {
+                engine.fixture_live_start(start)
+            } else {
+                engine.paper_start(start)
+            }
+            .unwrap();
+            let mut driver = Driver {
+                engine: &engine,
+                context: reply.context.unwrap(),
+                ordinal: 0,
+                summary: reply.summary,
+            };
+            driver.prepare();
+            if live {
+                let funds = LiveFunds {
+                    cash: 100 * DOLLAR,
+                    valid_from: 0,
+                    valid_until: 62000,
+                };
+                engine
+                    .fixture_live_funds(driver.context.run_id, funds)
+                    .unwrap();
+            }
+            driver.input(61000, Payload::Book(driver.book(100_000_000)));
+            assert_eq!(*seen.lock().unwrap(), [live]);
+            assert!(engine.recorder.lock().unwrap().sync_each_commit());
+            *slot.lock().unwrap() = None;
+        }
+    }
+
     #[test]
     fn live_daily_limit_uses_workspace_results_and_sticky_rollover_permissions() {
         const MIDNIGHT: i64 = 20_779 * 86_400_000;

@@ -107,7 +107,8 @@ pub struct Paper {
     /// for Coinbase only a heartbeat naming the last trade counts.
     heard: [Option<u64>; 6],
     /// Every accepted change since the last read, oldest first, with its receipt (worker ms); at
-    /// most `PAPER_CHANGES` per stream (`PAPER_BOOK_CHANGES` for the order book).
+    /// most `PAPER_CHANGES` per stream (`PAPER_BOOK_CHANGES` for the order book and
+    /// `PAPER_TRADE_CHANGES` for Kalshi trades).
     changes: Vec<(u64, usize, Vec<crate::paper::FrameValue>)>,
     counts: [usize; 6],
     /// Per stream, the records refused since the last read; the next read logs the loss with them.
@@ -231,10 +232,28 @@ impl Paper {
     }
     /// Every stream is lost for the run's next read; logged once per loss like `overflow`.
     fn lose_all(&mut self, reason: &str) {
-        if self.lost != [true; 6] {
-            print_loss(format_args!("all streams, {reason}"));
+        self.lose(
+            &metten_engine::sources::STREAMS,
+            format_args!("all streams, {reason}"),
+        );
+    }
+    /// `streams` are lost for the run's next read, logged once with `why`.
+    fn lose(&mut self, streams: &[metten_engine::sources::Stream], why: std::fmt::Arguments) {
+        if streams.iter().any(|s| !self.lost[*s as usize]) {
+            print_loss(why);
         }
-        self.lost = [true; 6];
+        for s in streams {
+            self.lost[*s as usize] = true;
+        }
+    }
+    /// A provider's failure loses its streams, with the adapter's code; a stop is not a failure.
+    pub(super) fn lose_provider(&mut self, provider: Provider, at: &str, error: Failure) {
+        if error != Failure::Stopped {
+            self.lose(
+                provider_streams(provider),
+                format_args!("{provider:?} disconnected ({at}): {error:?}"),
+            );
+        }
     }
     /// Called after each publication, so the woken reader's horizon includes what was queued.
     fn wake_reader(&self) {
@@ -487,6 +506,9 @@ impl SourceWorker {
             match self.kalshi.stream(item.bytes.as_slice(), &disabled) {
                 Ok(stream) => stream,
                 Err(error) => {
+                    if let Ok(mut paper) = self.paper.lock() {
+                        paper.lose_provider(item.provider, "decoding", error);
+                    }
                     item.fence.fail(error);
                     revoke_gates(&self.gates, provider_streams(item.provider))?;
                     consume(
@@ -713,6 +735,9 @@ impl SourceWorker {
                     } else {
                         std::slice::from_ref(&stream)
                     };
+                    if let Ok(mut paper) = paper.lock() {
+                        paper.lose(scopes, format_args!("Kalshi {stream:?} subscription ended"));
+                    }
                     revoke_gates(gates, scopes)?;
                     for scope in scopes {
                         blocked[*scope as usize] = true;
@@ -767,6 +792,12 @@ impl SourceWorker {
                 } else {
                     std::slice::from_ref(&stream)
                 };
+                if let Ok(mut paper) = paper.lock() {
+                    paper.lose(
+                        scopes,
+                        format_args!("Kalshi {stream:?} subscription refused (code {code})"),
+                    );
+                }
                 revoke_gates(gates, scopes)?;
                 for scope in scopes {
                     blocked[*scope as usize] = true;
@@ -1006,6 +1037,12 @@ impl SourceWorker {
                 } else {
                     std::slice::from_ref(&stream)
                 };
+                if let Ok(mut paper) = self.paper.lock() {
+                    paper.lose(
+                        streams,
+                        format_args!("Kalshi {stream:?} stream failed: {error:?}"),
+                    );
+                }
                 for affected in streams {
                     self.blocked[*affected as usize] = true;
                 }
@@ -1047,6 +1084,9 @@ impl SourceWorker {
                         .map_err(|_| Failure::Capacity)?;
                 }
                 return Err(error);
+            }
+            if let Ok(mut paper) = self.paper.lock() {
+                paper.lose_provider(item.provider, "decoding", error);
             }
             item.fence.fail(error);
             revoke_gates(&self.gates, provider_streams(item.provider))?;
@@ -2027,6 +2067,12 @@ impl SourceWorker {
             }
         }
         if loss.terminal {
+            if let Ok(mut paper) = self.paper.lock() {
+                paper.lose(
+                    &MARKET_STREAMS,
+                    format_args!("Kalshi market data stopped: {}", loss.reason.code()),
+                );
+            }
             for stream in MARKET_STREAMS {
                 self.blocked[stream as usize] = true;
             }
@@ -3109,6 +3155,9 @@ impl Coordinator {
                     Ok(connection) => connection,
                     Err(error) => {
                         use metten_engine::sources::Connection;
+                        if error != Failure::Stopped {
+                            print_loss(format_args!("{provider:?} connect failed: {error:?}"));
+                        }
                         obsolete = Some(tokens[connection_stream as usize]);
                         notice.send_replace(Some((
                             tokens[connection_stream as usize],
@@ -3200,6 +3249,9 @@ impl Coordinator {
                 )));
                 for command in commands {
                     if outbound.try_send(command).is_err() {
+                        if let Ok(mut paper) = paper.lock() {
+                            paper.lose_provider(provider, "subscribing", Failure::Capacity);
+                        }
                         session.fail(Failure::Capacity);
                         return;
                     }
@@ -3225,6 +3277,12 @@ impl Coordinator {
                             &mut metadata_validated,
                         )
                         .await
+                        // Logged before the stream it ends is dropped, so the loss has its reason.
+                        .inspect_err(|&error| {
+                            if let Ok(mut paper) = paper.lock() {
+                                paper.lose_provider(provider, "market data", error);
+                            }
+                        })
                     } else {
                         std::future::pending::<Result<(), Failure>>().await
                     }
@@ -3744,6 +3802,37 @@ mod tests {
             memory::Memory::default(),
         )
         .unwrap()
+    }
+    /// A Kalshi message the adapter cannot read fails the provider: the run's next read loses
+    /// Kalshi's streams, logged with the adapter's code, and no other provider's.
+    #[test]
+    fn a_provider_failure_loses_only_its_own_streams() {
+        use metten_engine::sources::{Connection, STREAMS, Stream};
+        let mut worker = paper_worker();
+        worker
+            .connection(
+                Provider::Kalshi,
+                worker.tokens()[Stream::Book as usize],
+                Connection::Open,
+                0,
+            )
+            .unwrap();
+        let _listening = worker.snapshot(0).unwrap().paper_frame(Some(&[])).unwrap();
+        let mut item = Intake::new(
+            Provider::Kalshi,
+            &Fence::new(),
+            worker.memory.copy(b"not json").unwrap(),
+            Instant::now(),
+        );
+        item.source_tokens = Some(worker.tokens());
+        item.receipt_ms = Some(1);
+        assert_eq!(
+            worker.process(item, 1, 0, |_| Ok(())),
+            Err(Failure::Protocol)
+        );
+        let read = worker.snapshot(2).unwrap().paper_frame(Some(&[])).unwrap();
+        let kalshi = provider_streams(Provider::Kalshi);
+        assert_eq!(read.lost, STREAMS.map(|s| kalshi.contains(&s)));
     }
     fn paper_feed(worker: &mut SourceWorker, fence: &Fence, bytes: &str, at: u64) {
         let mut item = Intake::new(

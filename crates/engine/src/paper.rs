@@ -592,8 +592,11 @@ struct Run {
     epoch_ms: u64,
     /// The shape and virtual time of the last decision written as evidence.
     recorded: Option<(u64, u64)>,
+    /// The purchase refusal recorded with that decision, if any.
+    refused: Option<&'static str>,
 }
-/// A decision whose statuses match the last one recorded refreshes its evidence this often.
+/// A live decision whose statuses match the last one recorded refreshes its evidence this
+/// often; a paper run's evidence is written only when its decision changes (issue #99).
 const EVIDENCE_REFRESH_MS: u64 = 1000;
 /// What recording a decision would add beyond refreshed values: its statuses, latches and outcome.
 fn shape(market: &str, decision: &strategy::Decision) -> u64 {
@@ -723,17 +726,7 @@ impl Owner {
                         .as_mut()
                         .filter(|r| r.id == input.context.run_id && r.open)
                         .ok_or_else(|| Failure::new("stopped_context"))?;
-                    // Paper money only: its inputs are not synced one by one. The venue's own
-                    // record and every other writer keep theirs.
-                    let relaxed = !run.live;
-                    if relaxed {
-                        lock(store)?.set_sync_each_commit(false)?;
-                    }
-                    let result = run.input(&input, loss, store, venue, fence);
-                    if relaxed {
-                        lock(store)?.set_sync_each_commit(true)?;
-                    }
-                    result?;
+                    run.input(&input, loss, store, venue, fence)?;
                     (lock(store)?.paper_summary(run.id)?, Some(run.context()))
                 }
                 Job::Control(id, control) => {
@@ -922,6 +915,39 @@ impl Owner {
     }
 }
 impl Run {
+    /// Writes `decision` as the current market's evidence and progress.
+    fn record(
+        &mut self,
+        recorder: &mut Recorder,
+        decision: &strategy::Decision,
+        shape: u64,
+        at: u64,
+    ) -> Result<(), Failure> {
+        self.recorded = Some((shape, at));
+        self.refused = None;
+        let Some(market) = self.current_market.as_deref() else {
+            return Ok(());
+        };
+        recorder.paper_decision(self.id, market, decision)?;
+        recorder.paper_market_progress(
+            self.id,
+            market,
+            decision
+                .leaves
+                .iter()
+                .find(|leaf| {
+                    decision
+                        .witnesses
+                        .first()
+                        .and_then(|w| w.option_id.as_ref())
+                        == Some(&leaf.option_id)
+                })
+                .map_or("unavailable_evidence", |leaf| {
+                    leaf.purchase_block.unwrap_or(leaf.reason)
+                }),
+            decision.leaves.iter().any(|l| l.qualified_side.is_some()),
+        )
+    }
     fn new(
         id: i64,
         start: Start,
@@ -972,6 +998,7 @@ impl Run {
             discovering,
             epoch_ms: 0,
             recorded: None,
+            refused: None,
         })
     }
     fn evaluator(&mut self) -> Result<&mut strategy::Evaluator, Failure> {
@@ -1091,9 +1118,13 @@ impl Run {
                     .parse()
                     .map_err(|_| Failure::new("storage"))?;
                 if input.ordinal <= completed
-                    && lock(store)?
-                        .paper_begin_input(self.id, input.ordinal, &canonical, at)?
-                        .is_some()
+                    && lock(store)?.paper_begin_input(
+                        self.id,
+                        input.ordinal,
+                        &canonical,
+                        at,
+                        !self.live,
+                    )?
                 {
                     return Ok(());
                 }
@@ -1158,8 +1189,10 @@ impl Run {
                 return Err(Failure::new("market_capacity"));
             }
         }
-        let replayed = lock(store)?.paper_begin_input(self.id, input.ordinal, &canonical, at)?;
-        if replayed.is_some() {
+        // Paper keeps its input record in memory until an event or checkpoint (issue #99).
+        let replayed =
+            lock(store)?.paper_begin_input(self.id, input.ordinal, &canonical, at, !self.live)?;
+        if replayed {
             return Ok(());
         }
         // Monitoring continues while a purchase is checked: consult the venue before deciding.
@@ -1496,41 +1529,33 @@ impl Run {
                         }
                     }
                 }
+                // A paper purchase refused as last time writes nothing; its decision is written
+                // below if the attempt ends otherwise.
+                let mut deferred = None;
                 if let Some(market) = self
                     .current_market
                     .as_ref()
                     .filter(|_| decision.phase == "Active" && self.open && self.participating)
                 {
                     // Rewriting every evidence row on every quote dominated time and disk
-                    // writes: unchanged statuses are refreshed once a second, and any change,
-                    // latch or purchase candidate is recorded at once.
+                    // writes: any change, latch or purchase candidate is recorded at once, and
+                    // only a live run refreshes unchanged statuses once a second.
                     let shape = shape(market, &decision);
-                    let qualified = decision.leaves.iter().any(|l| l.qualified_side.is_some());
                     let fresh = decision.candidate.is_none()
                         && self.recorded.is_some_and(|(old, at)| {
-                            old == shape && input.virtual_ms < at + EVIDENCE_REFRESH_MS
+                            old == shape
+                                && (!self.live || input.virtual_ms < at + EVIDENCE_REFRESH_MS)
                         });
-                    if !fresh {
-                        self.recorded = Some((shape, input.virtual_ms));
-                        recorder.paper_decision(self.id, market, &decision)?;
-                        recorder.paper_market_progress(
-                            self.id,
-                            market,
-                            decision
-                                .leaves
-                                .iter()
-                                .find(|leaf| {
-                                    decision
-                                        .witnesses
-                                        .first()
-                                        .and_then(|w| w.option_id.as_ref())
-                                        == Some(&leaf.option_id)
-                                })
-                                .map_or("unavailable_evidence", |leaf| {
-                                    leaf.purchase_block.unwrap_or(leaf.reason)
-                                }),
-                            qualified,
-                        )?;
+                    if !self.live
+                        && purchasable
+                        && decision.candidate.is_some()
+                        && self.refused.is_some()
+                        && self.recorded.is_some_and(|(old, _)| old == shape)
+                        && !fence.lock().unwrap().purchases_blocked()
+                    {
+                        deferred = Some(shape);
+                    } else if !fresh {
+                        self.record(&mut recorder, &decision, shape, input.virtual_ms)?;
                     }
                 }
                 if self.open
@@ -1548,7 +1573,7 @@ impl Run {
                 if self.open
                     && self.participating
                     && purchasable
-                    && let Some(candidate) = decision.candidate
+                    && let Some(candidate) = &decision.candidate
                 {
                     let descriptor = self
                         .start
@@ -1586,10 +1611,15 @@ impl Run {
                                     .as_ref()
                                     .is_some_and(|funds| funds.contains(&at));
                             let intent = if have_funds {
-                                recorder.paper_intent(self.id, &candidate, book, at)
+                                recorder.paper_intent(self.id, candidate, book, at)
                             } else {
                                 Err(Failure::new("funds_unavailable"))
                             };
+                            if let Some(shape) = deferred.take()
+                                && intent.as_ref().err().map(|e| e.code) != self.refused
+                            {
+                                self.record(&mut recorder, &decision, shape, input.virtual_ms)?;
+                            }
                             match intent {
                                 Err(error)
                                     if matches!(
@@ -1615,7 +1645,8 @@ impl Run {
                                         &candidate.market_id,
                                         error.code,
                                         true,
-                                    )?
+                                    )?;
+                                    self.refused = Some(error.code);
                                 }
                                 Err(error) => return Err(error),
                                 Ok(None) => {}
@@ -1668,6 +1699,9 @@ impl Run {
                             }
                         }
                     } else {
+                        if let Some(shape) = deferred.take() {
+                            self.record(&mut recorder, &decision, shape, input.virtual_ms)?;
+                        }
                         recorder.paper_market_progress(
                             self.id,
                             &candidate.market_id,
@@ -1675,6 +1709,10 @@ impl Run {
                             true,
                         )?;
                     }
+                }
+                // The purchase was not attempted after all.
+                if let Some(shape) = deferred {
+                    self.record(&mut recorder, &decision, shape, input.virtual_ms)?;
                 }
                 if complete {
                     break;
@@ -1747,6 +1785,7 @@ impl Run {
                 .evaluated_through_ms as i64,
             state,
             transition_market.as_deref(),
+            !self.live,
         )?;
         Ok(())
     }

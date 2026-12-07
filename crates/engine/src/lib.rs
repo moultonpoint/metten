@@ -1110,36 +1110,15 @@ mod tests {
         assert!(!reply.effective_paused);
     }
 
-    /// Only a paper run's inputs skip the sync on each commit; a live run's never do, and the
-    /// strict setting is back once the input returns.
+    /// Issue #99 decision 2: a live run still commits its input record twice per input (the
+    /// pending receipt, then its completion); a paper run's quiet inputs write nothing until an
+    /// event or the one-second checkpoint.
     #[test]
-    fn only_paper_inputs_skip_the_sync_on_each_commit() {
-        type Shared<T> = Arc<Mutex<T>>;
-        struct Watch(
-            Box<dyn Venue>,
-            Shared<Option<Shared<storage::Recorder>>>,
-            Shared<Vec<bool>>,
-        );
-        impl Venue for Watch {
-            fn submit(&mut self, order: &Order) -> Option<Fill> {
-                let recorder = self.1.lock().unwrap().clone().unwrap();
-                let full = recorder.lock().unwrap().sync_each_commit();
-                self.2.lock().unwrap().push(full);
-                self.0.submit(order)
-            }
-            fn lookup(&mut self, id: &str) -> Option<(Order, Fill)> {
-                self.0.lookup(id)
-            }
-        }
-        for live in [false, true] {
+    fn live_inputs_commit_each_input_while_paper_inputs_wait_for_an_event_or_checkpoint() {
+        for live in [true, false] {
             let dir = tempfile::tempdir().unwrap();
-            let (slot, seen) = (Shared::default(), Shared::default());
-            let watch = (slot.clone(), seen.clone());
-            let engine = Engine::open_with_venue(dir.path().join("paper.sqlite"), |venue| {
-                Box::new(Watch(venue, watch.0, watch.1))
-            })
-            .unwrap();
-            *slot.lock().unwrap() = Some(engine.recorder.clone());
+            let path = dir.path().join("paper.sqlite");
+            let engine = Engine::open(&path).unwrap();
             let mut start = learning_paper_start(&engine);
             start.settings.limits = Some(DailyLimits {
                 maximum_loss: 100 * DOLLAR,
@@ -1158,21 +1137,57 @@ mod tests {
                 ordinal: 0,
                 summary: reply.summary,
             };
-            driver.prepare();
             if live {
                 let funds = LiveFunds {
                     cash: 100 * DOLLAR,
                     valid_from: 0,
-                    valid_until: 62000,
+                    valid_until: 1_000_000,
                 };
                 engine
                     .fixture_live_funds(driver.context.run_id, funds)
                     .unwrap();
             }
-            driver.input(61000, Payload::Book(driver.book(100_000_000)));
-            assert_eq!(*seen.lock().unwrap(), [live]);
-            assert!(engine.recorder.lock().unwrap().sync_each_commit());
-            *slot.lock().unwrap() = None;
+            driver.enter();
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE input_writes(completed INTEGER, pending INTEGER);
+                 CREATE TRIGGER log_input_writes AFTER UPDATE OF completed_ordinal,pending_ordinal
+                 ON paper_runs BEGIN
+                   INSERT INTO input_writes VALUES(NEW.completed_ordinal,NEW.pending_ordinal);
+                 END",
+            )
+            .unwrap();
+            let writes = || {
+                db.prepare("SELECT completed,pending FROM input_writes ORDER BY rowid")
+                    .unwrap()
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect::<Vec<(i64, Option<i64>)>>()
+            };
+            let first = driver.ordinal + 1;
+            for at in [1100, 1200, 1300] {
+                driver.input(at, Payload::Advance);
+            }
+            if live {
+                let expected = (first..first + 3)
+                    .flat_map(|n| [(n - 1, Some(n)), (n, None)])
+                    .collect::<Vec<_>>();
+                assert_eq!(writes(), expected);
+            } else {
+                assert_eq!(writes(), []);
+                // The engine still reports the inputs it holds in memory.
+                assert_eq!(driver.summary.completed_ordinal, (first + 2).to_string());
+                assert_eq!(driver.summary.virtual_frontier_ms, "1300");
+                driver.input(2500, Payload::Advance);
+                let written = writes();
+                assert!(!written.is_empty());
+                assert!(
+                    written
+                        .iter()
+                        .all(|(_, pending)| *pending == Some(first + 3) || pending.is_none())
+                );
+            }
         }
     }
 

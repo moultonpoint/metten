@@ -4623,9 +4623,7 @@ impl Evaluator {
             }
             // Raw startup coverage includes cumulative history; arithmetic stays branch-local.
             cursor.readiness_done = true;
-            let ready = !cursor.readiness_bad;
-            self.action_changed |= self.observed_ready != ready;
-            self.observed_ready = ready;
+            self.observed_ready = !cursor.readiness_bad;
         }
         if self.market.is_none() || cursor.plan == self.condition_plans.len() {
             if let Some(o) = objective

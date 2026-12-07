@@ -4043,8 +4043,13 @@ mod tests {
             h.sources.list(&[0, 1], None, 0);
             h.read(1000);
             h.read(open(0) + 200);
+            h.sources.book(0, (60, "100"), (40, "100"), open(0) + 500);
+            h.read(open(0) + 1000);
+            h.sources.book(0, (61, "100"), (39, "100"), open(0) + 1100);
+            h.read(open(0) + 1200);
+            assert!(!h.observed.observed.is_empty());
             let previous_epoch = h.driver.context.epoch_ms;
-            h.hold(open(0) + 200, open(1) - 60_000, 300_000, |_, _| ());
+            h.hold(open(0) + 1200, open(1) - 60_000, 300_000, |_, _| ());
             h.read(open(1) + if missed { 5500 } else { 200 });
             if missed {
                 h.sources.list(&[1, 2], None, open(1) + 6000);
@@ -4054,6 +4059,10 @@ mod tests {
                 h.driver.context.epoch_ms > previous_epoch,
                 "missed {missed}"
             );
+            // The driver resets on its next read. A rotated catalog may reuse binding ids, so no
+            // number survives for a resent quote.
+            h.read(open(1) + 7000);
+            assert!(h.observed.observed.is_empty(), "missed {missed}");
             assert_ne!(h.state(), "stopped", "missed {missed}");
             assert_eq!(h.participated(1), !missed);
             let ready = open(1) + 8000;

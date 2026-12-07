@@ -1082,7 +1082,6 @@ impl Run {
             }
         }
         let canonical = input.canonical()?;
-        input.resent(&self.observations())?;
         let at = i64::try_from(input.virtual_ms).map_err(|_| Failure::new("range"))?;
         if let Payload::SourceBook { envelope, books } = &input.payload
             && let sources::SourceEvent::Update { updates, .. } = &envelope.event
@@ -1472,7 +1471,7 @@ impl Run {
                     if let Some(market) = self.current_market.as_ref()
                         && self.open
                         && entered.as_ref() == Some(market)
-                        && (decision.phase == "Active" || self.discovering && !self.live)
+                        && decision.phase == "Active"
                     {
                         let safe_to_resume = !fence.purchases_blocked()
                             && !recorder.paper_has_unconfirmed_purchase(self.id)?
@@ -1483,14 +1482,6 @@ impl Run {
                                     .is_some_and(|funds| funds.contains(&at)));
                         if recorder.paper_allow_entry(self.id, market, at, safe_to_resume)? {
                             self.participating = true;
-                            if self.discovering && !self.live && decision.phase != "Active" {
-                                recorder.paper_market_progress(
-                                    self.id,
-                                    market,
-                                    "unavailable_evidence",
-                                    false,
-                                )?;
-                            }
                             if self.start.auto_transition
                                 && !self.live
                                 && safe_to_resume
@@ -1961,7 +1952,7 @@ impl Input {
                                 && update.unit == strategy::RuleUnit::ContractCents
                                 && update.valid_until_ms == Some(book.valid_until_ms)
                                 && match update.value {
-                                    // A non-zero observation is checked against the run's own source state.
+                                    // A non-zero observation is checked at admission against the numbers the run published.
                                     Some(sources::ValueUpdate::Initialize(value)) => book.source_generation == 0 && book.value_transaction == 0 && book.accepted_ms == self.virtual_ms && book.ask == value,
                                     Some(sources::ValueUpdate::Observation { number, value }) => book.source_generation == 0 && book.value_transaction == 0 && book.accepted_ms == self.virtual_ms && book.observation_number == number && book.ask == value,
                                     None => book.source_generation == self.context.generation && book.accepted_ms <= self.virtual_ms,

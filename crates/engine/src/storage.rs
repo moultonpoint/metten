@@ -1799,7 +1799,7 @@ impl Recorder {
     ) -> Result<Vec<(String, String, u64)>, crate::paper::Failure> {
         let mut statement = self
             .connection
-            .prepare(
+            .prepare_cached(
                 "SELECT m.source_market_id,m.source_contract_id,m.close_utc_ms-r.go_utc_ms
                  FROM paper_markets m JOIN paper_runs r USING(run_id)
                  WHERE m.run_id=?1 AND m.close_utc_ms-r.go_utc_ms<=?2

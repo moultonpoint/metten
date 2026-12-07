@@ -23,3 +23,6 @@ dist/
 
 # Generated Tauri schemas
 src-tauri/gen/
+
+# Local macOS signing override (identity, entitlements, profile); see docs/strategies/paper.md
+src-tauri/tauri.macos.conf.json

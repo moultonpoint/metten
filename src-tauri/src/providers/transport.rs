@@ -881,6 +881,12 @@ impl Transport {
             Ok::<(), Failure>(())
         };
         let result = tokio::try_join!(read, write).map(|_| ());
+        // Logged before the fence is revoked below, so the run's loss carries this reason.
+        if let (Err(error), Some(paper)) = (result, &paper)
+            && let Ok(mut paper) = paper.lock()
+        {
+            paper.lose_provider(provider, "stream", error);
+        }
         // Both child futures are gone before close; neither can outlive this provider slot.
         let socket = writer.reunite(reader).map_err(|_| Failure::Unavailable)?;
         operation.connection.socket = Some(socket);

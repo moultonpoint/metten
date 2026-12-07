@@ -2,7 +2,7 @@
 use super::*;
 use std::collections::BTreeMap;
 
-const MARKET_STREAMS: [metten_engine::sources::Stream; 3] = [
+pub(crate) const MARKET_STREAMS: [metten_engine::sources::Stream; 3] = [
     metten_engine::sources::Stream::Book,
     metten_engine::sources::Stream::Trades,
     metten_engine::sources::Stream::Metadata,
@@ -55,6 +55,9 @@ pub struct SourceWorker {
 }
 /// Accepted changes a stream may hold for the observed paper run between its reads.
 const PAPER_CHANGES: usize = 128;
+/// Kalshi trades' own limit, one record per trade: 2.4 times the largest burst measured between
+/// two reads, 213 trades in 40 ms (issue #99, fourth live run).
+const PAPER_TRADE_CHANGES: usize = 512;
 /// The order book's own limit. A full queue is a feed loss, so it holds the 10-second dead-reader
 /// window at 330 changes a second, the top of the observed all-source average (issue #99).
 pub const PAPER_BOOK_CHANGES: usize = 3_300;
@@ -72,10 +75,11 @@ const PAPER_READER: Duration = Duration::from_secs(10);
 /// Quiet book receipts keep one timestamp per millisecond, separately from quote changes.
 const PAPER_BOOK_RECEIPTS: usize = PAPER_READER.as_millis() as usize + 1;
 /// Quiet receipts allow growth of both their timestamps and the confirmations built from them.
-/// About 6.7 MiB in all; a read briefly holds two, 13.4 MiB of the adapters' 48 MiB. With three
-/// sockets and their readers, both books, decoder scratch, discovery and views the steady total
-/// is 26.1 MiB and every bounded charge at once 44.9 MiB; eight full raw slots on top are refused.
-const PAPER_QUEUE_BYTES: usize = 5 * PAPER_CHANGES * PAPER_CHANGE_BYTES
+/// About 7.4 MiB in all (the 512-trade queue adds 0.75 MiB); a read briefly holds two, 14.9 MiB of
+/// the adapters' 64 MiB. With three sockets and their readers, both books, decoder scratch,
+/// discovery and views, every bounded charge at once is 46.4 MiB; eight full raw slots on top (54.4
+/// MiB) now fit.
+const PAPER_QUEUE_BYTES: usize = (4 * PAPER_CHANGES + PAPER_TRADE_CHANGES) * PAPER_CHANGE_BYTES
     + PAPER_BOOK_CHANGES * PAPER_BOOK_CHANGE_BYTES
     + 64 * PAPER_BOOK_RECEIPTS;
 /// What an observed paper run reads beside the published view, under one lock with the worker.
@@ -93,6 +97,8 @@ pub struct Paper {
     markets: BTreeMap<String, (u64, crate::paper::FrameMarket)>,
     values: Vec<(u64, usize, crate::paper::FrameValue)>,
     pending: BTreeMap<u64, Instant>,
+    /// The last published read's time (worker ms): a later read never steps back behind it.
+    through: u64,
     receipt_id: u64,
     epoch_utc_ms: Option<i64>,
     reader: std::sync::Weak<PaperReader>,
@@ -101,9 +107,12 @@ pub struct Paper {
     /// for Coinbase only a heartbeat naming the last trade counts.
     heard: [Option<u64>; 6],
     /// Every accepted change since the last read, oldest first, with its receipt (worker ms); at
-    /// most `PAPER_CHANGES` per stream (`PAPER_BOOK_CHANGES` for the order book).
+    /// most `PAPER_CHANGES` per stream (`PAPER_BOOK_CHANGES` for the order book and
+    /// `PAPER_TRADE_CHANGES` for Kalshi trades).
     changes: Vec<(u64, usize, Vec<crate::paper::FrameValue>)>,
     counts: [usize; 6],
+    /// Per stream, the records refused since the last read; the next read logs the loss with them.
+    refused: [usize; 6],
     /// A stream dropped a change (overflow), the reader stopped or the clock was rebased since the
     /// last read.
     lost: [bool; 6],
@@ -171,6 +180,7 @@ impl Paper {
         self.quiet_book_receipts = Vec::new();
         self.metadata.clear();
         self.counts = [0; 6];
+        self.refused = [0; 6];
     }
     fn record_markets(
         &mut self,
@@ -222,10 +232,28 @@ impl Paper {
     }
     /// Every stream is lost for the run's next read; logged once per loss like `overflow`.
     fn lose_all(&mut self, reason: &str) {
-        if self.lost != [true; 6] {
-            eprintln!("paper feed lost: all streams, {reason}");
+        self.lose(
+            &metten_engine::sources::STREAMS,
+            format_args!("all streams, {reason}"),
+        );
+    }
+    /// `streams` are lost for the run's next read, logged once with `why`.
+    fn lose(&mut self, streams: &[metten_engine::sources::Stream], why: std::fmt::Arguments) {
+        if streams.iter().any(|s| !self.lost[*s as usize]) {
+            print_loss(why);
         }
-        self.lost = [true; 6];
+        for s in streams {
+            self.lost[*s as usize] = true;
+        }
+    }
+    /// A provider's failure loses its streams, with the adapter's code; a stop is not a failure.
+    pub(super) fn lose_provider(&mut self, provider: Provider, at: &str, error: Failure) {
+        if error != Failure::Stopped {
+            self.lose(
+                provider_streams(provider),
+                format_args!("{provider:?} disconnected ({at}): {error:?}"),
+            );
+        }
     }
     /// Called after each publication, so the woken reader's horizon includes what was queued.
     fn wake_reader(&self) {
@@ -235,14 +263,10 @@ impl Paper {
             std::task::Wake::wake_by_ref(wake);
         }
     }
-    /// A full queue is a feed loss, never a silent skip: the run's reader sees `lost`.
+    /// A full queue is a feed loss, never a silent skip: the run's reader sees `lost`, and its next
+    /// read logs it with every record that arrived meanwhile.
     fn overflow(&mut self, stream: usize) {
-        if !self.lost[stream] {
-            eprintln!(
-                "paper feed lost: {:?} queue full",
-                metten_engine::sources::STREAMS[stream]
-            );
-        }
+        self.refused[stream] += 1;
         self.lost[stream] = true;
     }
     /// Claims a slot for one accepted change on `stream` while a run reads; overflow is a loss.
@@ -250,10 +274,10 @@ impl Paper {
         if !self.reader_listening() {
             return false;
         }
-        let limit = if stream == metten_engine::sources::Stream::Book as usize {
-            PAPER_BOOK_CHANGES
-        } else {
-            PAPER_CHANGES
+        let limit = match metten_engine::sources::STREAMS[stream] {
+            metten_engine::sources::Stream::Book => PAPER_BOOK_CHANGES,
+            metten_engine::sources::Stream::Trades => PAPER_TRADE_CHANGES,
+            _ => PAPER_CHANGES,
         };
         if self.counts[stream] == limit {
             self.overflow(stream);
@@ -321,6 +345,11 @@ impl SourceWorker {
             lease: None,
             paper: Arc::default(),
         })
+    }
+    /// A frame accepted by transport now and still decoding, until the returned value drops.
+    #[cfg(test)]
+    pub fn receiving(&self) -> impl Sized + use<> {
+        PaperReceipt::begin(&self.paper).unwrap().0
     }
     #[cfg(test)]
     pub fn tokens(&self) -> [metten_engine::sources::StreamToken; 6] {
@@ -477,6 +506,9 @@ impl SourceWorker {
             match self.kalshi.stream(item.bytes.as_slice(), &disabled) {
                 Ok(stream) => stream,
                 Err(error) => {
+                    if let Ok(mut paper) = self.paper.lock() {
+                        paper.lose_provider(item.provider, "decoding", error);
+                    }
                     item.fence.fail(error);
                     revoke_gates(&self.gates, provider_streams(item.provider))?;
                     consume(
@@ -703,6 +735,9 @@ impl SourceWorker {
                     } else {
                         std::slice::from_ref(&stream)
                     };
+                    if let Ok(mut paper) = paper.lock() {
+                        paper.lose(scopes, format_args!("Kalshi {stream:?} subscription ended"));
+                    }
                     revoke_gates(gates, scopes)?;
                     for scope in scopes {
                         blocked[*scope as usize] = true;
@@ -757,6 +792,12 @@ impl SourceWorker {
                 } else {
                     std::slice::from_ref(&stream)
                 };
+                if let Ok(mut paper) = paper.lock() {
+                    paper.lose(
+                        scopes,
+                        format_args!("Kalshi {stream:?} subscription refused (code {code})"),
+                    );
+                }
                 revoke_gates(gates, scopes)?;
                 for scope in scopes {
                     blocked[*scope as usize] = true;
@@ -896,7 +937,11 @@ impl SourceWorker {
             if let Ok(mut paper) = paper.lock() {
                 if let Some(stream) = heard {
                     paper.heard[stream] = Some(receipt);
-                    if stream != book && paper.claim(stream) {
+                    // A change queued below confirms its own stream when it is read.
+                    if stream != book
+                        && change.as_ref().is_none_or(|(s, _)| *s != stream)
+                        && paper.claim(stream)
+                    {
                         paper.confirmations.push((receipt, stream));
                     }
                 }
@@ -992,6 +1037,12 @@ impl SourceWorker {
                 } else {
                     std::slice::from_ref(&stream)
                 };
+                if let Ok(mut paper) = self.paper.lock() {
+                    paper.lose(
+                        streams,
+                        format_args!("Kalshi {stream:?} stream failed: {error:?}"),
+                    );
+                }
                 for affected in streams {
                     self.blocked[*affected as usize] = true;
                 }
@@ -1033,6 +1084,9 @@ impl SourceWorker {
                         .map_err(|_| Failure::Capacity)?;
                 }
                 return Err(error);
+            }
+            if let Ok(mut paper) = self.paper.lock() {
+                paper.lose_provider(item.provider, "decoding", error);
             }
             item.fence.fail(error);
             revoke_gates(&self.gates, provider_streams(item.provider))?;
@@ -1699,7 +1753,7 @@ impl SourceView {
                 }
                 if !view_only {
                     paper.clear_changes();
-                    paper.lost = [true; 6];
+                    paper.lose_all("source owner failed");
                 }
                 return Err(error);
             }
@@ -1714,6 +1768,10 @@ impl SourceView {
             };
             now = now.min(through);
         }
+        // A frame received in a millisecond the last read already covered stays held at that read:
+        // a step back would read as a clock rebase and restart every stream.
+        now = now.max(paper.through);
+        paper.through = now;
         let utc = |ms: u64| {
             self.epoch_utc_ms
                 .saturating_add(i64::try_from(ms).unwrap_or(i64::MAX))
@@ -1829,10 +1887,28 @@ impl SourceView {
             .reserve(PAPER_QUEUE_BYTES)
             .ok()
             .map(|charge| (Arc::new(charge), Instant::now()));
-        frame.charge = std::mem::replace(&mut paper.listening, next).map(|(charge, _)| charge);
+        let previous = std::mem::replace(&mut paper.listening, next);
+        for stream in (0..6).filter(|&s| paper.refused[s] > 0) {
+            // Each record is one change or one confirmation; the count is the whole burst.
+            print_loss(format_args!(
+                "{:?} queue full: {} records in {} ms since the last read",
+                STREAMS[stream],
+                paper.counts[stream] + paper.refused[stream],
+                previous
+                    .as_ref()
+                    .map_or(0, |(_, read)| read.elapsed().as_millis())
+            ));
+        }
+        paper.refused = [0; 6];
+        frame.charge = previous.map(|(charge, _)| charge);
         frame.lost = std::mem::take(&mut paper.lost);
         if paper.listening.is_none() {
-            paper.lose_all("no memory for the read queue");
+            // Logged once: a frame already all lost means the reservation failed last read too.
+            if frame.lost == [true; 6] {
+                paper.lost = [true; 6];
+            } else {
+                paper.lose_all("no memory for the read queue");
+            }
         }
         let mut retained = Vec::new();
         for (receipt, stream, values) in std::mem::take(&mut paper.changes) {
@@ -1841,7 +1917,8 @@ impl SourceView {
                 continue;
             }
             if receipt <= now {
-                if stream == Stream::Book as usize {
+                // A Coinbase trade is not a confirmation; only its heartbeat is (decision 7).
+                if stream != Stream::Coinbase as usize {
                     frame.confirmations.push((utc(receipt), stream));
                 }
                 frame.changes.push((utc(receipt), stream, values));
@@ -1986,10 +2063,16 @@ impl SourceWorker {
                 paper.clear_changes();
                 paper.markets.clear();
                 paper.values.clear();
-                paper.lost = [true; 6];
+                paper.lose_all("clock rebased after sleep or wake");
             }
         }
         if loss.terminal {
+            if let Ok(mut paper) = self.paper.lock() {
+                paper.lose(
+                    &MARKET_STREAMS,
+                    format_args!("Kalshi market data stopped: {}", loss.reason.code()),
+                );
+            }
             for stream in MARKET_STREAMS {
                 self.blocked[stream as usize] = true;
             }
@@ -3072,6 +3155,9 @@ impl Coordinator {
                     Ok(connection) => connection,
                     Err(error) => {
                         use metten_engine::sources::Connection;
+                        if error != Failure::Stopped {
+                            print_loss(format_args!("{provider:?} connect failed: {error:?}"));
+                        }
                         obsolete = Some(tokens[connection_stream as usize]);
                         notice.send_replace(Some((
                             tokens[connection_stream as usize],
@@ -3163,6 +3249,9 @@ impl Coordinator {
                 )));
                 for command in commands {
                     if outbound.try_send(command).is_err() {
+                        if let Ok(mut paper) = paper.lock() {
+                            paper.lose_provider(provider, "subscribing", Failure::Capacity);
+                        }
                         session.fail(Failure::Capacity);
                         return;
                     }
@@ -3188,6 +3277,12 @@ impl Coordinator {
                             &mut metadata_validated,
                         )
                         .await
+                        // Logged before the stream it ends is dropped, so the loss has its reason.
+                        .inspect_err(|&error| {
+                            if let Ok(mut paper) = paper.lock() {
+                                paper.lose_provider(provider, "market data", error);
+                            }
+                        })
                     } else {
                         std::future::pending::<Result<(), Failure>>().await
                     }
@@ -3452,8 +3547,7 @@ async fn run_metadata(
                         Ok(discovered) => {
                             *metadata_validated = true;
                             let (reply, receive) = tokio::sync::oneshot::channel();
-                            let install_started = Instant::now();
-                            let deadline = install_started + SHUTDOWN;
+                            let deadline = Instant::now() + SHUTDOWN;
                             let installed = bounded(&mut stop, deadline, async {
                                 command
                                     .send(SourceCommand::Markets {
@@ -3491,7 +3585,20 @@ async fn run_metadata(
                                 },
                                 terminal: true,
                             });
-                            return std::future::pending::<Result<(), Failure>>().await;
+                            // Market data has stopped for good; closed holdings still need
+                            // their results, read over HTTP.
+                            loop {
+                                let view = latest.borrow().clone();
+                                if let Some(view) = view {
+                                    read_one_result(transport, &mut stop, &fence, &view).await?;
+                                }
+                                wait(
+                                    &mut stop,
+                                    Instant::now() + Duration::from_secs(2),
+                                    Duration::from_secs(1),
+                                )
+                                .await?;
+                            }
                         }
                     }
                 }
@@ -3636,6 +3743,33 @@ fn clock_discontinuity(monotonic_ms: i64, utc_delta_ms: i64, idle_wait: bool) ->
         || (idle_wait && monotonic_ms as u64 > limit)
 }
 
+/// `ms` as UTC text to the millisecond, e.g. `2026-12-07T05:15:00.000Z`.
+fn utc_text(ms: i64) -> String {
+    let (days, ms) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
+        ms / 3_600_000,
+        ms / 60_000 % 60,
+        ms / 1000 % 60,
+        ms % 1000
+    )
+}
+/// Prints one feed loss, stamped with the UTC time it was found.
+pub fn print_loss(what: std::fmt::Arguments) {
+    use std::io::Write;
+    let at = utc_now_ms().map_or_else(|_| "an unknown time".into(), utc_text);
+    // Runs under the lock every feed read shares: a closed stderr must not panic it.
+    let _ = writeln!(std::io::stderr(), "paper feed lost at {at}: {what}");
+}
 fn utc_now_ms() -> Result<i64, Failure> {
     i64::try_from(
         std::time::SystemTime::now()
@@ -3669,6 +3803,37 @@ mod tests {
             memory::Memory::default(),
         )
         .unwrap()
+    }
+    /// A Kalshi message the adapter cannot read fails the provider: the run's next read loses
+    /// Kalshi's streams, logged with the adapter's code, and no other provider's.
+    #[test]
+    fn a_provider_failure_loses_only_its_own_streams() {
+        use metten_engine::sources::{Connection, STREAMS, Stream};
+        let mut worker = paper_worker();
+        worker
+            .connection(
+                Provider::Kalshi,
+                worker.tokens()[Stream::Book as usize],
+                Connection::Open,
+                0,
+            )
+            .unwrap();
+        let _listening = worker.snapshot(0).unwrap().paper_frame(Some(&[])).unwrap();
+        let mut item = Intake::new(
+            Provider::Kalshi,
+            &Fence::new(),
+            worker.memory.copy(b"not json").unwrap(),
+            Instant::now(),
+        );
+        item.source_tokens = Some(worker.tokens());
+        item.receipt_ms = Some(1);
+        assert_eq!(
+            worker.process(item, 1, 0, |_| Ok(())),
+            Err(Failure::Protocol)
+        );
+        let read = worker.snapshot(2).unwrap().paper_frame(Some(&[])).unwrap();
+        let kalshi = provider_streams(Provider::Kalshi);
+        assert_eq!(read.lost, STREAMS.map(|s| kalshi.contains(&s)));
     }
     fn paper_feed(worker: &mut SourceWorker, fence: &Fence, bytes: &str, at: u64) {
         let mut item = Intake::new(
@@ -3984,9 +4149,11 @@ mod tests {
         owner.shutdown(Instant::now() + SHUTDOWN).await.unwrap();
         assert!(waited < Duration::from_secs(5));
     }
-    /// The worst supported case: all three sockets connected with a read pending on each, both
-    /// Kalshi books, the window's source read, a decode and a discovery parse. A read still holds
-    /// two queue reservations without losing any stream, and the parse still fits.
+    /// All three sockets connected with a read pending on each, both Kalshi books, the window's
+    /// source read, a decode and a discovery parse, about 43.1 MiB at the parse: a read still holds
+    /// two queue reservations without losing any stream, and the parse still fits. It leaves out
+    /// the book replacement overlap, HTTP bodies and queued raw frames, which the total at
+    /// `PAPER_QUEUE_BYTES` counts.
     #[test]
     fn a_paper_read_fits_beside_every_other_adapter_reservation() {
         let worker = paper_worker();
@@ -4437,6 +4604,96 @@ mod tests {
         );
         assert_eq!(after.epoch_utc_ms, 0);
     }
+    /// A fatal metadata error stops market data for good, but a closed holding's result is still
+    /// read (issue #99: the live run's last result was never seen).
+    #[tokio::test]
+    async fn a_fatal_metadata_error_still_reads_closed_holdings_results() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let transport = Arc::new(transport::Transport::controlled(
+            listener.local_addr().unwrap(),
+        ));
+        let mut worker = SourceWorker::prepare_display(transport.memory().clone()).unwrap();
+        worker.epoch_utc_ms -= worker.epoch_utc_ms % 1000;
+        let epoch = worker.epoch_utc_ms;
+        let clock = (worker.epoch, epoch);
+        let peer = tokio::spawn(async move {
+            while let Ok(Ok((mut socket, _))) =
+                tokio::time::timeout(Duration::from_secs(20), listener.accept()).await
+            {
+                let mut request = Vec::new();
+                let mut chunk = [0; 1024];
+                while !request.ends_with(b"\r\n\r\n") {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    assert!(n > 0 && request.len() < 8192);
+                    request.extend_from_slice(&chunk[..n]);
+                }
+                let text = String::from_utf8(request).unwrap();
+                let body = if text.contains("/markets/KXBTC15M-OLD ") {
+                    format!(
+                        r#"{{"market":{{"ticker":"KXBTC15M-OLD","close_time":"{}","status":"finalized","result":"yes"}}}}"#,
+                        iso(epoch - 60_000)
+                    )
+                } else {
+                    // Every metadata read gets a reply it cannot decode: a fatal error.
+                    "{}".to_owned()
+                };
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        let mut owner = Coordinator::new();
+        let handle = owner.start_sources(worker).unwrap();
+        handle.enable(0, true).unwrap();
+        let prepared = handle.clone();
+        tokio::task::spawn_blocking(move || {
+            prepared.show_connection(Provider::Kalshi, metten_engine::sources::Connection::Open)?;
+            prepared.prepare_fixture_markets()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let read = |wanted: Option<&[(String, i64)]>| {
+            handle.latest.borrow().clone().unwrap().paper_frame(wanted)
+        };
+        read(Some(&[("KXBTC15M-OLD".to_owned(), epoch - 60_000)])).unwrap();
+        let (latest, command) = (handle.latest.clone(), handle.command.clone());
+        let (stop, stopped) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let mut validated = false;
+            run_metadata(
+                &transport,
+                latest,
+                command,
+                Fence::new(),
+                stopped,
+                clock,
+                &mut validated,
+            )
+            .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !read(None).is_ok_and(|frame| !frame.results.is_empty()) {
+            assert!(Instant::now() < deadline, "the result was not read");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            handle.latest.borrow().as_ref().unwrap().blocked
+                [metten_engine::sources::Stream::Metadata as usize]
+        );
+        stop.send_replace(true);
+        let _ = tokio::time::timeout(SHUTDOWN, task).await.unwrap();
+        owner.shutdown(Instant::now() + SHUTDOWN).await.unwrap();
+        peer.abort();
+    }
     #[tokio::test]
     async fn startup_checks_survive_recoverable_discovery_failure() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -4531,24 +4788,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn loss_lines_carry_utc_to_the_millisecond() {
+        // Run 2's Go (issue #99) and the leap day before it.
+        assert_eq!(utc_text(1_796_619_002_033), "2026-12-07T04:50:02.033Z");
+        assert_eq!(utc_text(1_709_164_800_000), "2024-02-29T00:00:00.000Z");
+    }
     /// Kalshi's whole-second UTC text for `ms`.
     fn iso(ms: i64) -> String {
-        let (days, secs) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000) / 1000);
-        let z = days + 719_468;
-        let era = z.div_euclid(146_097);
-        let doe = z - era * 146_097;
-        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let d = doy - (153 * mp + 2) / 5 + 1;
-        let m = if mp < 10 { mp + 3 } else { mp - 9 };
-        let y = yoe + era * 400 + i64::from(m <= 2);
-        format!(
-            "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
-            secs / 3600,
-            secs / 60 % 60,
-            secs % 60
-        )
+        format!("{}Z", &utc_text(ms)[..19])
     }
     #[tokio::test]
     async fn reconnect_publishes_its_clock_before_capturing_the_open_notice() {

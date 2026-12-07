@@ -446,7 +446,13 @@ async fn sources(
     request: tauri::ipc::Request<'_>,
     app: tauri::AppHandle,
 ) -> Result<SourceResponse, SourceFailure> {
-    let request = decode_sources(request.body())?;
+    source_request(app, decode_sources(request.body())?).await
+}
+/// The Sources command after decoding; `--paper-run` connects through it too.
+async fn source_request(
+    app: tauri::AppHandle,
+    request: SourceRequest,
+) -> Result<SourceResponse, SourceFailure> {
     let reading = matches!(
         request,
         SourceRequest::Snapshot | SourceRequest::Details(_) | SourceRequest::Inspect(_)
@@ -679,8 +685,15 @@ async fn paper(
     app: tauri::AppHandle,
     request: tauri::ipc::Request<'_>,
 ) -> Result<serde_json::Value, metten_engine::paper::Failure> {
+    paper_request(app, paper::decode(request.body())?).await
+}
+/// The Paper command after decoding; `--paper-run` starts, stops and reads its run through it.
+#[cfg(target_os = "macos")]
+async fn paper_request(
+    app: tauri::AppHandle,
+    mut request: metten_engine::paper::Request,
+) -> Result<serde_json::Value, metten_engine::paper::Failure> {
     use metten_engine::paper::{Control, Failure, Request};
-    let mut request = paper::decode(request.body())?;
     let guard = {
         let workspace = app.state::<Workspace>();
         if matches!(&request, Request::Resume { .. }) {
@@ -902,11 +915,70 @@ fn retain_quit_failure(app: &tauri::AppHandle, error: String) {
     *workspace
         .quit_error
         .lock()
-        .expect("quit error state poisoned") = Some(error);
+        .expect("quit error state poisoned") = Some(error.clone());
     workspace.quitting.store(false, Ordering::SeqCst);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.set_focus();
+    } else {
+        // `--paper-run` has no window to show the failure in.
+        eprintln!("quit failed: {error}");
+        std::process::exit(1);
+    }
+}
+
+/// `--paper-run`: the run the window's Save, Connect and Go would make, with no window; prints
+/// the engine's summary and history last, then quits as Quit does.
+#[cfg(target_os = "macos")]
+fn headless_paper_run(
+    app: tauri::AppHandle,
+    workspace: std::path::PathBuf,
+    files: [std::path::PathBuf; 2],
+) {
+    let result = paper::paper_run(
+        &workspace,
+        &app.state::<Workspace>().engine,
+        &files,
+        &mut |source| {
+            tauri::async_runtime::block_on(source_request(
+                app.clone(),
+                SourceRequest::Connect(source as usize),
+            ))
+            .map(drop)
+            .map_err(|e| format!("{source:?} unavailable: {}", e.message))
+        },
+        &|| {
+            let view = app
+                .state::<Workspace>()
+                .source_handle
+                .lock()
+                .ok()?
+                .as_ref()?
+                .latest
+                .borrow()
+                .clone()?;
+            let sources = view.wire_snapshot(0)["sources"].as_array()?.clone();
+            sources
+                .iter()
+                .find(|s| s["connection"] == "access_refused")
+                .map(|s| {
+                    format!(
+                        "{} access refused; check the stored key",
+                        s["source"].as_str().unwrap_or_default()
+                    )
+                })
+        },
+        &mut |request| tauri::async_runtime::block_on(paper_request(app.clone(), request)),
+    );
+    match result {
+        Ok(report) => {
+            println!("{report}");
+            begin_quit(&app);
+        }
+        Err(reason) => {
+            eprintln!("{reason}");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -918,6 +990,17 @@ fn main() {
     #[cfg(target_os = "macos")]
     if let Some(code) = paper::check_entry() {
         std::process::exit(code);
+    }
+    #[cfg(target_os = "macos")]
+    let paper_run = paper::run_args().transpose().unwrap_or_else(|usage| {
+        eprintln!("{usage}");
+        std::process::exit(1)
+    });
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut context = context();
+    #[cfg(target_os = "macos")]
+    if paper_run.is_some() {
+        context.config_mut().app.windows.clear();
     }
     #[cfg(target_os = "macos")]
     if let Some(code) = credential::provider_check() {
@@ -960,11 +1043,12 @@ fn main() {
         })
         .setup(move |app| {
             // Only the native process may select storage. Smoke tests use a fresh directory.
+            let directory = match std::env::var_os("METTEN_TEST_WORKSPACE") {
+                Some(path) => Ok(std::path::PathBuf::from(path)),
+                None => app.path().app_data_dir().map_err(|e| e.to_string()),
+            };
             let engine = (|| -> Result<Engine, String> {
-                let directory = match std::env::var_os("METTEN_TEST_WORKSPACE") {
-                    Some(path) => std::path::PathBuf::from(path),
-                    None => app.path().app_data_dir().map_err(|e| e.to_string())?,
-                };
+                let directory = directory.clone()?;
                 std::fs::create_dir_all(&directory).map_err(|e| format!("Cannot open workspace. Check disk space and folder permissions, then reopen. {e}"))?;
                 Engine::open(directory.join("session.sqlite"))
             })().map(std::sync::Arc::new);
@@ -997,10 +1081,16 @@ fn main() {
                 let verifier=credential::SourceVerifier::start(stream,session,app.handle().clone());
                 *app.state::<Workspace>().source_verifier.lock().expect("source verifier poisoned")=Some(verifier);
             }
+            #[cfg(target_os = "macos")]
+            if let Some(files) = paper_run {
+                app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                let app = app.handle().clone();
+                std::thread::spawn(move || headless_paper_run(app, directory.unwrap_or_default(), files));
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![snapshot, control, credential, strategies, sources, provider_credential, paper])
-        .build(context())
+        .build(context)
         .expect("Could not open the Metten application")
         .run(|app, event| match event {
             tauri::RunEvent::ExitRequested { api, .. } => {

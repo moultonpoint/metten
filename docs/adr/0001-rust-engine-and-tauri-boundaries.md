@@ -22,3 +22,7 @@ Product contract: [Gen 1 specification](../../METTEN_DESIGN_DRAFT_2026-11-12.md)
 ## Evidence update — 13 November 2026
 
 [Issue #2](../verification/issue-2.md) records the local packaged controlled-session, SQLite settings and restart/failed-save checks. The finished section of [issue #3](../verification/issue-3.md) records isolated dummy-credential add/read/replace/delete, refusal and guarded-quit checks in a local ad-hoc-signed arm64 bundle. These results support the initial integration direction without changing this decision. They do not prove distribution signing/notarization, upgrade identity continuity, other Macs, physical power-loss durability, real provider/account integration or trading readiness. The records retain their exact tested versions and limitations; this documentation update runs no new acceptance checks.
+
+## Amendment — paper input writes, 6 December 2026
+
+For paper runs only, "SQLite durability" no longer means a commit per input ([issue #99](https://github.com/moultonpoint/metten/issues/99), decision 2). A paper run keeps its input record in memory and writes it with every decision change, order, fill, settlement, market registration and stop, and at least once a second; price updates alone write nothing else. A crash may lose the current market's in-progress state, never recorded money. Live runs keep a commit per input.

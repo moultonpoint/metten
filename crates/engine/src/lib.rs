@@ -1176,6 +1176,87 @@ mod tests {
         }
     }
 
+    /// Issue #99 decision 2: a live run still commits its input record twice per input (the
+    /// pending receipt, then its completion); a paper run's quiet inputs write nothing until an
+    /// event or the one-second checkpoint.
+    #[test]
+    fn live_inputs_commit_each_input_while_paper_inputs_wait_for_an_event_or_checkpoint() {
+        for live in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("paper.sqlite");
+            let engine = Engine::open(&path).unwrap();
+            let mut start = learning_paper_start(&engine);
+            start.settings.limits = Some(DailyLimits {
+                maximum_loss: 100 * DOLLAR,
+                profit_target: None,
+                resume_next_day: false,
+            });
+            let reply = if live {
+                engine.fixture_live_start(start)
+            } else {
+                engine.paper_start(start)
+            }
+            .unwrap();
+            let mut driver = Driver {
+                engine: &engine,
+                context: reply.context.unwrap(),
+                ordinal: 0,
+                summary: reply.summary,
+            };
+            if live {
+                let funds = LiveFunds {
+                    cash: 100 * DOLLAR,
+                    valid_from: 0,
+                    valid_until: 1_000_000,
+                };
+                engine
+                    .fixture_live_funds(driver.context.run_id, funds)
+                    .unwrap();
+            }
+            driver.enter();
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE input_writes(completed INTEGER, pending INTEGER);
+                 CREATE TRIGGER log_input_writes AFTER UPDATE OF completed_ordinal,pending_ordinal
+                 ON paper_runs BEGIN
+                   INSERT INTO input_writes VALUES(NEW.completed_ordinal,NEW.pending_ordinal);
+                 END",
+            )
+            .unwrap();
+            let writes = || {
+                db.prepare("SELECT completed,pending FROM input_writes ORDER BY rowid")
+                    .unwrap()
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect::<Vec<(i64, Option<i64>)>>()
+            };
+            let first = driver.ordinal + 1;
+            for at in [1100, 1200, 1300] {
+                driver.input(at, Payload::Advance);
+            }
+            if live {
+                let expected = (first..first + 3)
+                    .flat_map(|n| [(n - 1, Some(n)), (n, None)])
+                    .collect::<Vec<_>>();
+                assert_eq!(writes(), expected);
+            } else {
+                assert_eq!(writes(), []);
+                // The engine still reports the inputs it holds in memory.
+                assert_eq!(driver.summary.completed_ordinal, (first + 2).to_string());
+                assert_eq!(driver.summary.virtual_frontier_ms, "1300");
+                driver.input(2500, Payload::Advance);
+                let written = writes();
+                assert!(!written.is_empty());
+                assert!(
+                    written
+                        .iter()
+                        .all(|(_, pending)| *pending == Some(first + 3) || pending.is_none())
+                );
+            }
+        }
+    }
+
     #[test]
     fn live_daily_limit_uses_workspace_results_and_sticky_rollover_permissions() {
         const MIDNIGHT: i64 = 20_779 * 86_400_000;

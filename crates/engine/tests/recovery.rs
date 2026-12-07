@@ -943,6 +943,149 @@ fn abrupt_exits_reopen_stopped_from_venue_evidence_without_resending() {
     }
 }
 
+/// Issue #99 decision 2: a paper run keeps quiet inputs in memory and writes its input record
+/// with an event or once a second. A crash at each write boundary loses only unwritten inputs;
+/// it reopens stopped, with cash, reservations, holdings and daily results matching exactly
+/// what was written, never a fill without its debit or a settlement paid twice. A trigger
+/// refuses the first unwritten step and the run's stop, then the engine is dropped without Quit.
+/// (`abrupt_exits_reopen_stopped_from_venue_evidence_without_resending` covers a real exit
+/// between an order and its fill, and between a fill and its commit.)
+#[test]
+fn crashes_between_paper_writes_reopen_with_only_written_money() {
+    const START: &str = "10000000000";
+    const BOUGHT: &str = "9736870000";
+    const PAID: &str = "10736870000";
+    let refuse = |when: &str| {
+        format!(
+            "CREATE TRIGGER crash {when} BEGIN SELECT RAISE(ABORT,'crash'); END;
+             CREATE TRIGGER no_stop BEFORE UPDATE OF control_state ON paper_runs
+             WHEN NEW.control_state IN ('stopped','unresolved')
+             BEGIN SELECT RAISE(ABORT,'crash'); END;"
+        )
+    };
+    for case in [
+        "quiet",
+        "after_checkpoint",
+        "before_order",
+        "before_settlement",
+        "after_settlement",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paper.sqlite");
+        let probe = Probe::default();
+        let (run, checkpoint, written) = {
+            let engine = probe.open(&path);
+            let mut start = scenario(saved(&engine));
+            start.settings.limits = Some(DailyLimits {
+                maximum_loss: 50 * DOLLAR,
+                profit_target: None,
+                resume_next_day: false,
+            });
+            let mut driver = Driver::from_start(&engine, start);
+            let run = driver.context.run_id;
+            driver.enter();
+            // At least a second after the opening's write: a checkpoint.
+            driver.input(2000, Payload::Advance);
+            let checkpoint = driver.ordinal;
+            // Within the second: held in memory only.
+            driver.input(2500, Payload::Advance);
+            driver.input(2999, Payload::Advance);
+            assert_eq!(
+                driver.summary.completed_ordinal,
+                (checkpoint + 2).to_string()
+            );
+            let db = Connection::open(&path).unwrap();
+            let mut written = checkpoint;
+            let fail = |driver: &mut Driver, at: u64, payload: Payload| {
+                let input = Input {
+                    context: driver.context,
+                    ordinal: driver.ordinal + 1,
+                    virtual_ms: at,
+                    payload,
+                };
+                assert!(engine.paper_input(input).is_err(), "{case}");
+            };
+            match case {
+                "quiet" => {}
+                "after_checkpoint" => {
+                    driver.input(3000, Payload::Advance);
+                    written = driver.ordinal;
+                }
+                "before_order" => {
+                    driver.update(61000, false);
+                    written = driver.ordinal + 1;
+                    db.execute_batch(&refuse("BEFORE INSERT ON paper_attempts"))
+                        .unwrap();
+                    let book = Payload::Book(driver.book(10_000_000));
+                    fail(&mut driver, 61000, book);
+                }
+                _ => {
+                    driver.update(61000, false);
+                    driver.input(61000, Payload::Book(driver.book(10_000_000)));
+                    assert_eq!(driver.summary.cash, BOUGHT);
+                    // The purchase's writes carry its input record; a refused settlement adds none.
+                    written = driver.ordinal + i64::from(case == "after_settlement");
+                    db.execute_batch(&refuse(if case == "before_settlement" {
+                        "BEFORE INSERT ON paper_settlements"
+                    } else {
+                        // The settlement input's completion: its pending receipt is cleared.
+                        "BEFORE UPDATE OF pending_ordinal ON paper_runs
+                         WHEN NEW.pending_ordinal IS NULL AND OLD.pending_ordinal IS NOT NULL"
+                    }))
+                    .unwrap();
+                    let settlement = scenario(1).settlement_manifest.remove(0);
+                    fail(&mut driver, 901000, Payload::Settlement(settlement));
+                }
+            }
+            // A crash: no Quit, nothing more written.
+            drop(engine);
+            db.execute_batch("DROP TRIGGER IF EXISTS crash; DROP TRIGGER IF EXISTS no_stop;")
+                .unwrap();
+            (run, checkpoint, written)
+        };
+        for pass in 0..2 {
+            // Opening validates every balance against its attempts and settlements.
+            let engine = probe.open(&path);
+            let summary = engine.paper_summary(run).unwrap();
+            assert_eq!(summary.control_state, "stopped", "{case}");
+            assert_eq!(summary.reserved, "0", "{case}");
+            assert_eq!(summary.completed_ordinal, written.to_string(), "{case}");
+            let risk = summary.daily_risk.clone().unwrap();
+            assert_eq!(risk.pending_attempts, "0", "{case}");
+            match case {
+                "quiet" | "after_checkpoint" | "before_order" => {
+                    assert_eq!(summary.cash, START, "{case}");
+                    assert!(attempts(&path).is_empty(), "{case}");
+                    assert_eq!(risk.settled_net, "0", "{case}");
+                    if case == "quiet" {
+                        assert_eq!(summary.virtual_frontier_ms, "2000");
+                        assert_eq!(written, checkpoint);
+                    }
+                }
+                _ => {
+                    assert_eq!(attempts(&path), vec![("full".into(), 10, 10)], "{case}");
+                    let first = summary.cash.clone();
+                    let checked = engine.paper_check_settlement(run).unwrap().summary;
+                    let again = engine.paper_check_settlement(run).unwrap().summary;
+                    if case == "before_settlement" && pass == 0 {
+                        assert_eq!(first, BOUGHT);
+                        assert!(summary.pending_holdings);
+                    } else {
+                        assert_eq!(first, PAID);
+                    }
+                    assert_eq!(checked.cash, PAID, "{case}");
+                    assert_eq!(again.cash, PAID, "{case}");
+                    assert_eq!(count(&path, "SELECT count(*) FROM paper_settlements"), 1);
+                    let risk = again.daily_risk.unwrap();
+                    assert_eq!(risk.settled_net, "736870000", "{case}");
+                }
+            }
+            let bought = ["before_settlement", "after_settlement"].contains(&case);
+            assert_eq!(probe.sends(), usize::from(bought), "{case}");
+        }
+    }
+}
+
 #[test]
 fn unsent_intent_is_canceled_on_reopen_and_a_failed_intent_leaves_nothing() {
     for (trigger, attempted) in [

@@ -1680,15 +1680,16 @@ fn a_continuous_run_rolls_over_at_midnight_and_rotates_after_twelve_hours() {
     assert_eq!(first.winning_side.as_deref(), Some("no"));
 }
 
-/// Evidence whose statuses did not change is rewritten once a second, not on every quote. A rule
-/// that holds but cannot buy (here the price setting blocks it) is not a purchase candidate.
+/// A paper run writes evidence only when its decision changes, never for a quote that leaves
+/// the statuses as they were (issue #99 decision 2). A rule that holds but cannot buy (here the
+/// price setting blocks it) is not a purchase candidate.
 #[test]
-fn unchanged_evidence_is_refreshed_once_a_second() {
+fn unchanged_evidence_is_written_only_when_the_decision_changes() {
     for blocked in [false, true] {
-        unchanged_evidence_refresh(blocked);
+        evidence_written_on_change(blocked);
     }
 }
-fn unchanged_evidence_refresh(blocked: bool) {
+fn evidence_written_on_change(blocked: bool) {
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
     let mut start = observed(&engine);
@@ -1739,7 +1740,101 @@ fn unchanged_evidence_refresh(blocked: bool) {
     asks(&mut driver, open(1) + 1100, 1, "36", "70", Some(2));
     assert_eq!(written(&engine), first);
     asks(&mut driver, open(1) + 2000, 1, "35", "70", Some(3));
+    assert_eq!(written(&engine), first);
+    // The decision changes: the purchase window opens, or YES at 60 stops meeting its rule.
+    asks(&mut driver, open(1) + MINUTE + 1000, 1, "60", "70", Some(4));
     assert!(written(&engine) > first);
     let history = engine.paper_history(Some(run), None).unwrap();
     assert!(history.markets.iter().all(|m| m.filled_quantity.is_none()));
+}
+
+/// Bytes SQLite appended to the write-ahead log since it was emptied: each page plus its
+/// header. Copying the log into the database later writes each logged page at most once more.
+fn logged(path: &std::path::Path) -> u64 {
+    std::fs::metadata(path.with_extension("sqlite-wal")).map_or(0, |m| m.len())
+}
+
+/// Issue #99 step 3: a paper run's price updates in the busiest stretch, a market's final three
+/// minutes, project to under 1 GB of disk writes a day at the observed 330 inputs a second. A
+/// reader holds the log so every write stays countable; a per-update write would fail this.
+#[test]
+fn busy_price_updates_project_to_under_a_gigabyte_a_day() {
+    const RATE: u64 = 330;
+    const DAY_S: u64 = 86_400;
+    const BUDGET: u64 = 1_000_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("paper.sqlite");
+    let engine = Engine::open(&path).unwrap();
+    let mut driver = Driver::from_start(&engine, observed(&engine));
+    driver.source(
+        0,
+        src::SourceEvent::Connection {
+            provider: src::Provider::Kalshi,
+            token: driver.context.tokens[src::Stream::Book as usize],
+            state: src::Connection::Open,
+        },
+    );
+    register(&mut driver, 0, 0);
+    asks(&mut driver, 0, 0, "50", "50", None);
+    register(&mut driver, open(0) + 1000, 1);
+    asks(&mut driver, open(1) - 2000, 1, "50", "50", None);
+    driver.source(
+        open(1),
+        src::SourceEvent::Boundary {
+            market_id: market(1),
+        },
+    );
+    assert_eq!(driver.summary.control_state, "active");
+    let mut number = 0;
+    // Log bytes for `count` updates from `from`, `spacing` ms apart, every quote moving.
+    let mut stretch = |driver: &mut Driver, from: u64, spacing: u64, count: u64, no: &[&str]| {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap();
+        db.execute_batch("BEGIN; SELECT count(*) FROM paper_runs;")
+            .unwrap();
+        for i in 0..count {
+            number += 1;
+            let no = no[i as usize % no.len()];
+            let yes = (100 - no.parse::<u64>().unwrap()).to_string();
+            asks(driver, from + i * spacing, 1, &yes, no, Some(number));
+        }
+        let written = logged(&path);
+        db.execute_batch("COMMIT").unwrap();
+        written
+    };
+    let busy_from = open(1) + 12 * MINUTE;
+    // A decision change: the remembered side's ask drops under the checkpoint's 40.
+    let change = stretch(&mut driver, busy_from, 1, 1, &["39"]);
+    // 330 a second: 1,000 quotes take about three seconds and leave the decision unchanged.
+    let spacing = 1000 / RATE;
+    let busy = stretch(
+        &mut driver,
+        busy_from + 1000,
+        spacing,
+        1000,
+        &["38", "37", "36"],
+    );
+    let seconds = (1000 * spacing).div_ceil(1000);
+    // The rest of the final three minutes, spread out: every update is a checkpoint.
+    let sparse_from = busy_from + 5000;
+    let sparse = (open(1) + WINDOW - 1000 - sparse_from) / 1000;
+    let per_checkpoint = stretch(&mut driver, sparse_from, 1000, sparse, &["38", "37"]) / sparse;
+    // At most twice the log: the database receives each logged page at most once more.
+    let per_day = 2 * busy * RATE * DAY_S / 1000;
+    println!(
+        "write volume: {busy} log bytes per 1,000 updates over {seconds} s; {per_checkpoint} \
+         log bytes per checkpoint ({sparse} checkpoints); a decision change {change} log bytes; \
+         projected at most {per_day} bytes a day at {RATE}/s, leaving room for {} decision \
+         changes a day",
+        (BUDGET - per_day.min(BUDGET)) / (2 * change)
+    );
+    assert!(per_day < BUDGET, "{per_day} bytes a day");
+    assert!(
+        2 * per_checkpoint * DAY_S < BUDGET,
+        "{per_checkpoint} bytes per checkpoint"
+    );
+    assert_eq!(driver.summary.control_state, "active");
 }

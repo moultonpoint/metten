@@ -593,7 +593,8 @@ struct Run {
     /// The shape and virtual time of the last decision written as evidence.
     recorded: Option<(u64, u64)>,
 }
-/// A decision whose statuses match the last one recorded refreshes its evidence this often.
+/// A live decision whose statuses match the last one recorded refreshes its evidence this
+/// often; a paper run's evidence is written only when its decision changes (issue #99).
 const EVIDENCE_REFRESH_MS: u64 = 1000;
 /// What recording a decision would add beyond refreshed values: its statuses, latches and outcome.
 fn shape(market: &str, decision: &strategy::Decision) -> u64 {
@@ -1091,9 +1092,13 @@ impl Run {
                     .parse()
                     .map_err(|_| Failure::new("storage"))?;
                 if input.ordinal <= completed
-                    && lock(store)?
-                        .paper_begin_input(self.id, input.ordinal, &canonical, at)?
-                        .is_some()
+                    && lock(store)?.paper_begin_input(
+                        self.id,
+                        input.ordinal,
+                        &canonical,
+                        at,
+                        !self.live,
+                    )?
                 {
                     return Ok(());
                 }
@@ -1158,8 +1163,10 @@ impl Run {
                 return Err(Failure::new("market_capacity"));
             }
         }
-        let replayed = lock(store)?.paper_begin_input(self.id, input.ordinal, &canonical, at)?;
-        if replayed.is_some() {
+        // Paper keeps its input record in memory until an event or checkpoint (issue #99).
+        let replayed =
+            lock(store)?.paper_begin_input(self.id, input.ordinal, &canonical, at, !self.live)?;
+        if replayed {
             return Ok(());
         }
         // Monitoring continues while a purchase is checked: consult the venue before deciding.
@@ -1502,13 +1509,14 @@ impl Run {
                     .filter(|_| decision.phase == "Active" && self.open && self.participating)
                 {
                     // Rewriting every evidence row on every quote dominated time and disk
-                    // writes: unchanged statuses are refreshed once a second, and any change,
-                    // latch or purchase candidate is recorded at once.
+                    // writes: any change, latch or purchase candidate is recorded at once, and
+                    // only a live run refreshes unchanged statuses once a second.
                     let shape = shape(market, &decision);
                     let qualified = decision.leaves.iter().any(|l| l.qualified_side.is_some());
                     let fresh = decision.candidate.is_none()
                         && self.recorded.is_some_and(|(old, at)| {
-                            old == shape && input.virtual_ms < at + EVIDENCE_REFRESH_MS
+                            old == shape
+                                && (!self.live || input.virtual_ms < at + EVIDENCE_REFRESH_MS)
                         });
                     if !fresh {
                         self.recorded = Some((shape, input.virtual_ms));
@@ -1747,6 +1755,7 @@ impl Run {
                 .evaluated_through_ms as i64,
             state,
             transition_market.as_deref(),
+            !self.live,
         )?;
         Ok(())
     }

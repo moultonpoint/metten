@@ -406,7 +406,7 @@ impl Recorder {
         at: i64,
         safe_to_resume: bool,
     ) -> Result<bool, Failure> {
-        let tx = self.connection.transaction().map_err(paper_storage)?;
+        let tx = self.paper_tx()?;
         let Some(policy) = Policy::read(&tx, run)? else {
             return Ok(true);
         };

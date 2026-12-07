@@ -72,10 +72,26 @@ const PAPER_READER: Duration = Duration::from_secs(10);
 /// Quiet book receipts keep one timestamp per millisecond, separately from quote changes.
 const PAPER_BOOK_RECEIPTS: usize = PAPER_READER.as_millis() as usize + 1;
 /// Quiet receipts allow growth of both their timestamps and the confirmations built from them.
-/// About 6.7 MiB in all; a read briefly holds two, 13.4 MiB of the adapters' 32 MiB.
+/// About 6.7 MiB in all; a read briefly holds two, 13.4 MiB of the adapters' 48 MiB. With three
+/// sockets and their readers, both books, decoder scratch, discovery and views the steady total
+/// is 26.1 MiB and every bounded charge at once 44.9 MiB; eight full raw slots on top are refused.
 const PAPER_QUEUE_BYTES: usize = 5 * PAPER_CHANGES * PAPER_CHANGE_BYTES
     + PAPER_BOOK_CHANGES * PAPER_BOOK_CHANGE_BYTES
     + 64 * PAPER_BOOK_RECEIPTS;
+// Base, two views, three sockets with their readers' frames, three books (one replacing), decoder
+// scratch, discovery and window reads, with both copies of the paper queue during a read.
+const _: () = assert!(
+    64 * 1024
+        + 2 * 256 * 1024
+        + 3 * 5 * MAX_BYTES
+        + 3 * super::kalshi::BOOK_BYTES
+        + 4 * MAX_BYTES
+        + 5 * MAX_BYTES
+        + 257 * 1024
+        + 512 * 1024
+        + 2 * PAPER_QUEUE_BYTES
+        <= memory::ADAPTER_BYTES
+);
 /// What an observed paper run reads beside the published view, under one lock with the worker.
 #[derive(Default)]
 pub struct Paper {

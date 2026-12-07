@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 use tokio::sync::OwnedSemaphorePermit;
-const BOOK_BYTES: usize = 2 * 8192 * 128 + 65536;
+pub(super) const BOOK_BYTES: usize = 2 * 8192 * 128 + 65536;
 #[derive(Deserialize)]
 struct Message<'a> {
     #[serde(rename = "type")]
@@ -837,7 +837,7 @@ mod tests {
         assert_eq!(p.books["KXBTC15M-M"].yes.len(), 8192);
         assert_eq!(memory.used(), BOOK_BYTES);
         let held = memory
-            .reserve(32 * super::super::MAX_BYTES - 2 * BOOK_BYTES + 1)
+            .reserve(super::super::memory::ADAPTER_BYTES - 2 * BOOK_BYTES + 1)
             .unwrap();
         let replacement = input.replace("\"seq\":1", "\"seq\":2");
         assert_eq!(

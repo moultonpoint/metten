@@ -1719,6 +1719,14 @@ impl SourceView {
             // A new subscription starts from current facts, not the previous reader's loss.
             paper.reset_reader();
         }
+        // Each stream's restart counter, net of view rollovers.
+        let epochs = |paper: &Paper| {
+            STREAMS.map(|s| {
+                self.gates[s as usize]
+                    .load(Ordering::SeqCst)
+                    .wrapping_sub(paper.view_revocations[s as usize])
+            })
+        };
         let deferred = |paper: &mut Paper| -> Result<crate::paper::Frame, Failure> {
             let mut frame = crate::paper::Frame {
                 deferred: true,
@@ -1735,6 +1743,8 @@ impl SourceView {
                     if paper.listening.is_none() {
                         paper.lose_all("no memory for the read queue");
                     }
+                    // A restart before the first draining read must still count as one.
+                    paper.read_epochs = Some(epochs(paper));
                 }
                 frame.reader = Some(self.paper_reader(paper)?);
             }
@@ -1860,11 +1870,7 @@ impl SourceView {
                 open(Source::Kraken, Stream::Kraken),
             ],
             heard_utc: paper.heard.map(|h| h.filter(|ms| *ms <= now).map(utc)),
-            epochs: STREAMS.map(|s| {
-                self.gates[s as usize]
-                    .load(Ordering::SeqCst)
-                    .wrapping_sub(paper.view_revocations[s as usize])
-            }),
+            epochs: epochs(&paper),
             markets,
             seeds,
             results: paper
@@ -4194,9 +4200,43 @@ mod tests {
                 .collect::<Vec<_>>(),
             [book]
         );
-        // A finished reader's counters do not carry into the next run's first read.
+        // A finished reader's counters do not carry into the next run's first read, and a deferred
+        // first read takes its own: a change held across a restart before the first draining read
+        // is dropped, and one held across no restart is delivered.
         drop((listening, held, moved, resumed, delivered));
-        assert!(worker.paper.lock().unwrap().read_epochs.is_none());
+        // Past the clock the earlier reads reached; the receipt below holds the reads there.
+        let next = worker.paper.lock().unwrap().through + 1_000;
+        let (receipt, _) = PaperReceipt::begin(&worker.paper).unwrap();
+        // A receipt at the worker's first millisecond defers the read.
+        worker
+            .paper
+            .lock()
+            .unwrap()
+            .pending
+            .insert(u64::MAX, worker.epoch);
+        let view = worker.snapshot(next + 100).unwrap();
+        let first = view.paper_frame(Some(&[])).unwrap();
+        assert!(first.deferred);
+        {
+            let mut paper = worker.paper.lock().unwrap();
+            paper.pending.remove(&u64::MAX);
+            paper.changes.push((next, book, vec![]));
+            paper.changes.push((next, coinbase, vec![]));
+        }
+        revoke_gates(&worker.gates, &[Stream::Book]).unwrap();
+        let view = worker.snapshot(next + 100).unwrap();
+        assert!(view.paper_frame(Some(&[])).unwrap().changes.is_empty());
+        drop(receipt);
+        let drained = view.paper_frame(Some(&[])).unwrap();
+        assert_eq!(
+            drained
+                .changes
+                .iter()
+                .map(|(_, stream, _)| *stream)
+                .collect::<Vec<_>>(),
+            [coinbase]
+        );
+        drop(first);
     }
     /// The reader's own read registers its thread; the running source owner's next publication
     /// after a change is queued wakes it before the heartbeat.

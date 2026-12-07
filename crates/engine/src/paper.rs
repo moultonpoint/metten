@@ -724,17 +724,7 @@ impl Owner {
                         .as_mut()
                         .filter(|r| r.id == input.context.run_id && r.open)
                         .ok_or_else(|| Failure::new("stopped_context"))?;
-                    // Paper money only: its inputs are not synced one by one. The venue's own
-                    // record and every other writer keep theirs.
-                    let relaxed = !run.live;
-                    if relaxed {
-                        lock(store)?.set_sync_each_commit(false)?;
-                    }
-                    let result = run.input(&input, loss, store, venue, fence);
-                    if relaxed {
-                        lock(store)?.set_sync_each_commit(true)?;
-                    }
-                    result?;
+                    run.input(&input, loss, store, venue, fence)?;
                     (lock(store)?.paper_summary(run.id)?, Some(run.context()))
                 }
                 Job::Control(id, control) => {

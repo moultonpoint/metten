@@ -1013,22 +1013,6 @@ impl Recorder {
         Ok(false)
     }
 
-    /// Paper money only: with `false`, commits are written but not synced until the next
-    /// checkpoint or synced commit, so a power cut can lose the newest paper inputs and never
-    /// corrupts the journal. Every other writer keeps the strict settings `open` verified.
-    pub(crate) fn set_sync_each_commit(&self, on: bool) -> Result<(), crate::paper::Failure> {
-        self.connection
-            .pragma_update(None, "synchronous", if on { "FULL" } else { "NORMAL" })
-            .map_err(paper_storage)
-    }
-    #[cfg(test)]
-    pub(crate) fn sync_each_commit(&self) -> bool {
-        self.connection
-            .query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))
-            .unwrap()
-            == 2
-    }
-
     /// Completes the pending input. A journaled (paper) input is written only when its control
     /// state changes, it opens a transition, or a second has passed since the last write.
     pub(crate) fn paper_complete_input(

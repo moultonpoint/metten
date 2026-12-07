@@ -3074,6 +3074,74 @@ mod tests {
         );
     }
 
+    /// Buys YES at most 50 only from one minute after the opening.
+    fn yes_at_most_50_after_a_minute() -> String {
+        yes_at_most_50().replace(
+            r#""when""#,
+            r#""during":{"start_seconds":60,"end_seconds":900},"when""#,
+        )
+    }
+    /// An entered market whose YES ask was observed at 45 (not yet buyable), then a full book
+    /// queue: a Kalshi feed loss at `open(0) + 2000`, before the rule's window opens.
+    fn observed_ask_then_feed_loss() -> Live {
+        let capacity = crate::providers::PAPER_BOOK_CHANGES as u64;
+        let mut h = Live::new(Some(&yes_at_most_50_after_a_minute()));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (60, "100"), (40, "100"), 0);
+        h.read(open(0) - 1000);
+        h.read(open(0) + 200);
+        assert!(h.participated(0));
+        h.sources.book(0, (45, "100"), (40, "100"), open(0) + 500);
+        h.read(open(0) + 1000);
+        for n in 0..=capacity {
+            h.sources
+                .book(0, (45 + (n % 2) as u32, "100"), (40, "100"), open(0) + 1500);
+        }
+        h.read(open(0) + 2000);
+        assert_eq!(h.disconnects(), 1);
+        h
+    }
+    /// After a feed loss the source sends the same quote again, unchanged: it is current and
+    /// buyable once the rule is met, without waiting for the price to change.
+    #[test]
+    #[ignore = "issue #99 step 4 defect B: fails today (evidence_mismatch); the fix needs an engine input-contract change"]
+    fn an_unchanged_quote_resent_after_a_feed_loss_is_bought() {
+        let mut h = observed_ask_then_feed_loss();
+        h.hold(open(0) + 2000, open(0) + 62_000, 3000, |s, at| {
+            s.book(0, (45, "100"), (40, "100"), at)
+        });
+        assert_eq!(h.disconnects(), 1);
+        assert_eq!(h.bought(0), ("10".into(), "1".into()));
+    }
+    /// After a feed loss only the NO side is sent again: the YES quote from before the loss was
+    /// not delivered again, so it is never bought.
+    #[test]
+    fn a_quote_not_resent_after_a_feed_loss_is_not_bought() {
+        let mut h = observed_ask_then_feed_loss();
+        let ticker = ticker(0);
+        h.hold(open(0) + 2000, open(0) + 62_000, 3000, |s, at| {
+            s.seq[0] += 1;
+            let message = format!(
+                r#"{{"type":"orderbook_delta","sid":1,"seq":{},"msg":{{"market_ticker":"{ticker}","side":"yes","price_dollars":"0.{:02}","delta_fp":"1"}}}}"#,
+                s.seq[0],
+                10 + at % 7,
+            );
+            s.kalshi(&message, at);
+        });
+        assert_eq!(h.disconnects(), 1);
+        // The rule is fully met on the YES ask; only its book is not current evidence.
+        let receipt = h.receipt(0).unwrap();
+        let witness = receipt.primary_witness.unwrap();
+        assert_eq!(
+            (
+                witness["observed"].as_str(),
+                witness["root_status"].as_str()
+            ),
+            (Some("45"), Some("true"))
+        );
+        assert_eq!(receipt.reason, "evidence_mismatch");
+        assert_eq!(h.bought(0), ("0".into(), "0".into()));
+    }
     /// An order-book overflow reported in the read that crosses an opening is a Kalshi loss at
     /// that opening: its schedule is no longer verified there, so the market is not entered.
     #[test]

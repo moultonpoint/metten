@@ -1880,6 +1880,8 @@ pub const STOP_FILE: &str = "stop-after-market";
 const RUN_POLL: Duration = Duration::from_millis(250);
 /// How long Go may keep naming the same disconnected source before `--paper-run` gives up.
 const LATE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+/// How long a stopped `--paper-run` asks for its last holdings' final results before printing.
+const SETTLE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 300 });
 
 /// `metten --paper-run <strategy.json> <settings.json>`; `None` when started otherwise.
 pub fn run_args() -> Option<Result<[std::path::PathBuf; 2], &'static str>> {
@@ -2000,7 +2002,7 @@ pub fn paper_run(
     );
     let failed = |e: Failure| format!("paper run {run_id}: {}", e.code);
     let mut requested = false;
-    let summary = loop {
+    let mut summary = loop {
         thread::sleep(RUN_POLL);
         // The stop is fenced before the engine can answer busy; the next poll asks again.
         if !requested && stop.exists() {
@@ -2016,6 +2018,25 @@ pub fn paper_run(
             break snapshot;
         }
     };
+    let clean = |s: &Value| {
+        s["run"]["control_state"] == "stopped"
+            && s["run"]["error_code"].is_null()
+            && s["playback_error"].is_null()
+    };
+    // The last market's result is published after its close: ask for it as the window's Check
+    // remaining outcomes does, so the printed summary is final.
+    let settle_by = Instant::now() + SETTLE_LIMIT;
+    while clean(&summary)
+        && summary["run"]["pending_holdings"] == true
+        && Instant::now() < settle_by
+    {
+        match paper(Request::CheckSettlement { run_id }) {
+            Ok(reply) => summary["run"] = reply["run"].clone(),
+            Err(e) if matches!(e.code, "run_active" | "kalshi_disconnected") => (),
+            Err(e) => return Err(failed(e)),
+        }
+        thread::sleep(RUN_POLL);
+    }
     let mut history = Vec::new();
     let mut before = None;
     loop {
@@ -2033,13 +2054,16 @@ pub fn paper_run(
         }
     }
     let report = json!({"summary":summary,"history":history});
-    if summary["run"]["control_state"] == "stopped"
-        && summary["run"]["error_code"].is_null()
-        && summary["playback_error"].is_null()
-    {
+    if clean(&summary) && summary["run"]["pending_holdings"] == false {
         return Ok(report);
     }
     println!("{report}");
+    if clean(&summary) {
+        return Err(format!(
+            "paper run {run_id} stopped, but its last market's result was not out after {} minutes",
+            SETTLE_LIMIT.as_secs() / 60
+        ));
+    }
     Err(format!(
         "paper run {run_id} ended {}: {} {}",
         summary["run"]["control_state"], summary["run"]["error_code"], summary["playback_error"]
@@ -2634,6 +2658,27 @@ mod tests {
     /// How long before the source worker's clock 0 the run went: its markets close in the past,
     /// so an explicit check on the real clock finds them closed. Reads move with it.
     const BEHIND: i64 = 7_200_000;
+    /// Moves a worker read's times `BEHIND`, onto the run's clock.
+    fn behind(frame: &mut Frame) {
+        for utc in [&mut frame.now_utc]
+            .into_iter()
+            .chain(frame.heard_utc.iter_mut().flatten())
+            .chain(frame.changes.iter_mut().map(|c| &mut c.0))
+            .chain(frame.confirmations.iter_mut().map(|c| &mut c.0))
+            .chain(frame.seeds.iter_mut().map(|c| &mut c.0))
+            .chain(frame.markets.iter_mut().map(|m| &mut m.open_utc))
+        {
+            *utc -= BEHIND;
+        }
+        for (utc, market) in &mut frame.metadata {
+            *utc -= BEHIND;
+            market.open_utc -= BEHIND;
+        }
+        for (_, _, close, receipt) in &mut frame.results {
+            *close -= BEHIND;
+            *receipt -= BEHIND;
+        }
+    }
     /// An observed run whose driver reads a real source worker; run time equals worker time.
     struct Live {
         sources: Sources,
@@ -2688,24 +2733,7 @@ mod tests {
                 .map(|(ticker, close)| (ticker.clone(), close + BEHIND))
                 .collect::<Vec<_>>();
             let mut frame = self.sources.frame(at, Some(&wanted));
-            for utc in [&mut frame.now_utc]
-                .into_iter()
-                .chain(frame.heard_utc.iter_mut().flatten())
-                .chain(frame.changes.iter_mut().map(|c| &mut c.0))
-                .chain(frame.confirmations.iter_mut().map(|c| &mut c.0))
-                .chain(frame.seeds.iter_mut().map(|c| &mut c.0))
-                .chain(frame.markets.iter_mut().map(|m| &mut m.open_utc))
-            {
-                *utc -= BEHIND;
-            }
-            for (utc, market) in &mut frame.metadata {
-                *utc -= BEHIND;
-                market.open_utc -= BEHIND;
-            }
-            for (_, _, close, receipt) in &mut frame.results {
-                *close -= BEHIND;
-                *receipt -= BEHIND;
-            }
+            behind(&mut frame);
             change(&mut frame);
             if let Err(error) = self.observed.step(&mut self.driver, frame, &self.stop) {
                 panic!("read at {at}: {error:?}");
@@ -4614,8 +4642,8 @@ mod tests {
 
     const RUN_SETTINGS: &str = r#"{"quantity":"1","minimum_price":"0","maximum_price":"100","starting_balance":"100","maximum_loss":"10","profit_target":null,"resume_next_day":false}"#;
     /// `--paper-run` on these files, with every request going through the window's dispatch
-    /// (Stop after market fenced first, as the command does). The sources deliver `frame` after
-    /// `late` empty reads; the operator touches the stop file once the run reports itself. The
+    /// (Stop after market fenced first, as the command does) and `observe` as the sources. The
+    /// operator touches the stop file once the run reports itself. The
     /// first `busy` stop requests are fenced and then refused, as a busy engine does.
     /// Returns the outcome, the sources connected and each paper request in order.
     #[allow(clippy::too_many_arguments)]
@@ -4623,8 +4651,7 @@ mod tests {
         engine: &Result<Arc<Engine>, String>,
         workspace: &std::path::Path,
         [strategy, settings]: [&str; 2],
-        frame: Frame,
-        late: usize,
+        observe: Observe,
         mut connect: impl FnMut(strategy::Source) -> Result<(), String>,
         refused: Option<&str>,
         mut busy: usize,
@@ -4635,11 +4662,8 @@ mod tests {
         ];
         std::fs::write(&files[0], strategy).unwrap();
         std::fs::write(&files[1], settings).unwrap();
-        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut state = NativePaper {
-            observe: Some(Arc::new(move |_: Option<&[Wanted]>| {
-                (reads.fetch_add(1, Ordering::SeqCst) >= late).then(|| frame.clone())
-            })),
+            observe: Some(observe),
             ..NativePaper::default()
         };
         let stop = workspace.join(STOP_FILE);
@@ -4679,6 +4703,46 @@ mod tests {
         );
         state.stop(Instant::now() + Duration::from_secs(5));
         (result, connected, requests)
+    }
+    /// Sources that deliver `frame` after `late` empty reads.
+    fn after(late: usize, frame: Frame) -> Observe {
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        Arc::new(move |_: Option<&[Wanted]>| {
+            (reads.fetch_add(1, Ordering::SeqCst) >= late).then(|| frame.clone())
+        })
+    }
+    /// Sources `BEHIND` the real clock, as `Live` runs them: Go is a second before market 0 opens
+    /// with YES at 35, the run's first read crosses that opening, and each later read moves a
+    /// minute with the books refreshed. Market 0's final YES result is read from read `result` on.
+    fn moving(result: u64) -> Observe {
+        let mut sources = Sources::new();
+        sources.list(&[0, 1], None, 0);
+        let state = Mutex::new((sources, 0_u64));
+        Arc::new(move |wanted: Option<&[Wanted]>| {
+            let (sources, reads) = &mut *state.lock().unwrap();
+            *reads += 1;
+            let at = match *reads {
+                1 => open(0) - 1000,
+                n => open(0) + 200 + (n - 2) * 60_000,
+            };
+            for n in [0, 1] {
+                sources.book(n, (35, "100"), (70, "100"), at);
+            }
+            let fixture: Option<Vec<Wanted>> =
+                wanted.map(|w| w.iter().map(|(t, c)| (t.clone(), c + BEHIND)).collect());
+            let mut frame = sources.frame(at, fixture.as_deref());
+            behind(&mut frame);
+            frame.read_utc -= BEHIND;
+            if *reads >= result {
+                for (ticker, close) in wanted.unwrap_or_default() {
+                    let receipt = frame.now_utc;
+                    frame
+                        .results
+                        .push((ticker.clone(), strategy::Side::Yes, *close, receipt));
+                }
+            }
+            Some(frame)
+        })
     }
     fn kalshi_frame() -> Frame {
         let mut sources = Sources::new();
@@ -4736,8 +4800,7 @@ mod tests {
                 &engine,
                 &workspace.0,
                 [&text, RUN_SETTINGS],
-                frame,
-                0,
+                after(0, frame),
                 |_| Ok(()),
                 None,
                 0,
@@ -4785,8 +4848,7 @@ mod tests {
             &engine,
             &workspace.0,
             [&text, RUN_SETTINGS],
-            kalshi_frame(),
-            3,
+            after(3, kalshi_frame()),
             |_| Ok(()),
             None,
             0,
@@ -4811,8 +4873,7 @@ mod tests {
             &engine,
             &workspace.0,
             [&text, RUN_SETTINGS],
-            kalshi_frame(),
-            0,
+            after(0, kalshi_frame()),
             |_| Ok(()),
             None,
             2,
@@ -4820,6 +4881,55 @@ mod tests {
         let report = result.unwrap();
         assert_eq!(report["summary"]["run"]["control_state"], "stopped");
         assert!(requests.iter().filter(|r| *r == "StopAfterMarket").count() >= 2);
+    }
+    /// A stop with a holding in the last market asks for its result, as the window's Check
+    /// remaining outcomes does, until it arrives: the printed summary and history are final.
+    #[test]
+    fn paper_run_settles_the_last_market_before_printing() {
+        let workspace = Workspace::new();
+        let engine = Engine::open(workspace.0.join("session.sqlite")).map(Arc::new);
+        let text = yes_at_most_50();
+        let (result, _, requests) = headless(
+            &engine,
+            &workspace.0,
+            [&text, RUN_SETTINGS],
+            moving(25),
+            |_| Ok(()),
+            None,
+            0,
+        );
+        let report = result.unwrap();
+        assert_eq!(report["summary"]["run"]["pending_holdings"], false);
+        let market = &report["history"][0]["page"]["markets"][0];
+        assert_eq!(market["source_market_id"], ticker(0));
+        assert_eq!(market["filled_quantity"], "1");
+        assert!(!market["settled_net"].is_null());
+        assert!(requests.iter().any(|r| r == "CheckSettlement"));
+    }
+    /// A last result still missing at the deadline: the summary is printed with the holding
+    /// pending and the command fails, so nobody reads it as final.
+    #[test]
+    fn paper_run_fails_when_the_last_result_is_not_out() {
+        let workspace = Workspace::new();
+        let engine = Engine::open(workspace.0.join("session.sqlite")).map(Arc::new);
+        let text = yes_at_most_50();
+        let (result, _, _) = headless(
+            &engine,
+            &workspace.0,
+            [&text, RUN_SETTINGS],
+            moving(u64::MAX),
+            |_| Ok(()),
+            None,
+            0,
+        );
+        let error = result.unwrap_err();
+        assert!(
+            error.contains("last market's result was not out"),
+            "{error}"
+        );
+        let run = engine.as_ref().unwrap().paper_latest().unwrap().unwrap();
+        assert_eq!(run.control_state, "stopped");
+        assert!(run.pending_holdings);
     }
     /// Go naming the same disconnected source past the limit ends the wait with one line.
     #[test]
@@ -4832,8 +4942,7 @@ mod tests {
             &engine,
             &workspace.0,
             [&text, RUN_SETTINGS],
-            kalshi_frame(),
-            usize::MAX,
+            after(usize::MAX, kalshi_frame()),
             |_| Ok(()),
             None,
             0,
@@ -4910,8 +5019,7 @@ mod tests {
                 &engine,
                 &workspace.0,
                 [strategy_text, settings],
-                kalshi_frame(),
-                0,
+                after(0, kalshi_frame()),
                 connect,
                 refused,
                 0,
@@ -4934,8 +5042,7 @@ mod tests {
             &engine,
             &workspace.0,
             [&text, RUN_SETTINGS],
-            kalshi_frame(),
-            usize::MAX,
+            after(usize::MAX, kalshi_frame()),
             |_| Ok(()),
             Some("kalshi access refused"),
             0,
@@ -4947,8 +5054,7 @@ mod tests {
             &second,
             &workspace.0,
             [&text, RUN_SETTINGS],
-            kalshi_frame(),
-            0,
+            after(0, kalshi_frame()),
             |_| Ok(()),
             None,
             0,

@@ -174,7 +174,7 @@ there is no detached reconnect task.
 
 [memory.rs](providers/memory.rs) reserves adapter payload capacity before allocation
 and retains permits with returned bytes across queue/worker ownership. Its shared
-48 MiB ceiling refuses capacity rather than waiting for other buffers to be freed.
+64 MiB ceiling refuses capacity rather than waiting for other buffers to be freed.
 Each socket reserves 4 MiB for bounded protocol framing/write/read storage; each
 returned/queued body reserves its payload allowance. Step-4 book/identity growth
 uses this same owner before allocation. TLS/kernel
@@ -281,7 +281,7 @@ accepted-price interval without counting a transient failure. Ping wakeups coale
 the library owns the pending automatic pong, independently of subscription permits.
 The keepalive counter counts explicit flush attempts, not every automatic wire pong.
 Network deadlines grant neither price validity nor history.
-The socket reader holds at most one charged received frame while waiting for an existing raw slot, bounded by the original receipt plus the unchanged two-second intake-age limit. Stop/revocation cancels that wait and the original captured tokens/receipt are retained; expiry closes/revokes rather than dropping a required frame. The queue remains eight slots and the shared 48 MiB allowance applies. Direct nonwaiting admission retains its full-queue refusal behavior.
+The socket reader holds at most one charged received frame while waiting for an existing raw slot, bounded by the original receipt plus the unchanged two-second intake-age limit. Stop/revocation cancels that wait and the original captured tokens/receipt are retained; expiry closes/revokes rather than dropping a required frame. The queue remains eight slots and the shared 64 MiB allowance applies. Direct nonwaiting admission retains its full-queue refusal behavior.
 
 
 [discovery.rs](providers/discovery.rs) orchestrates only the fixed public metadata
@@ -324,7 +324,7 @@ recheck retained permissions; neither performs I/O. Wire projection also recheck
 the exact market identity and retire with its slot. A retained snapshot is a point-
 in-time fact; current permission alone grants no ongoing price freshness.
 
-The common 48-MiB owner covers socket/raw reservations, decoder scratch, book and
+The common 64-MiB owner covers socket/raw reservations, decoder scratch, book and
 identity growth, controls and retained derived views. Each book side permits8192
 levels; old/new overlap is reserved before mutation. A required over-cap book or
 identity ledger fails capacity instead of truncating/evicting. Each view retains a

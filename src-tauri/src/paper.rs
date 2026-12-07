@@ -1196,23 +1196,29 @@ impl Observed {
                 epochs[stream as usize] = old[stream as usize];
             }
         }
+        // Decision 3 (issue #99): only a stream the run reads can cost it its provider. Every
+        // purchase reads the book, and every market's identity comes from metadata.
+        let reads: [bool; 6] = std::array::from_fn(|s| {
+            s == source::Stream::Book as usize
+                || s == source::Stream::Metadata as usize
+                || self.requirements.iter().any(|r| stream(r) == s)
+        });
         let mut lost = [false; 3];
         for (p, (provider, connection, named)) in PROVIDERS.into_iter().enumerate() {
+            let read = |s: &usize| provider_of(*s) == p && reads[*s];
             lost[p] = (self.open[p] && !frame.open[named as usize])
                 || (0..6)
-                    .filter(|&s| provider_of(s) == p)
+                    .filter(read)
                     .any(|s| frame.lost[s] || self.epochs.is_some_and(|old| old[s] != epochs[s]));
             if lost[p] {
                 if self.open[p] {
                     // A lost stream was already logged by the source owner, with its reason.
-                    if (0..6).all(|s| provider_of(s) != p || !frame.lost[s]) {
+                    if !(0..6).filter(read).any(|s| frame.lost[s]) {
                         if frame.open[named as usize] {
                             // Name the streams whose source-owner counter moved.
                             let moved = (0..6)
-                                .filter(|&s| {
-                                    provider_of(s) == p
-                                        && self.epochs.is_some_and(|old| old[s] != epochs[s])
-                                })
+                                .filter(read)
+                                .filter(|&s| self.epochs.is_some_and(|old| old[s] != epochs[s]))
                                 .map(|s| format!("{:?}", source::STREAMS[s]))
                                 .collect::<Vec<_>>();
                             crate::providers::print_loss(format_args!(
@@ -3294,6 +3300,51 @@ mod tests {
     }
     /// A purchase window one second long, with no change and no lease renewal inside it, is
     /// evaluated at its start: the rule's deadline is an input of its own.
+    /// Kalshi delivered bursts of more than 64 trades within one read interval every few minutes
+    /// of the live run (issue #99), overflowing the trades queue. A run whose rules read no trade
+    /// keeps its quote and buys on it; one whose rule reads Kalshi trades counts the loss.
+    #[test]
+    fn a_trade_burst_costs_only_a_run_that_reads_trades() {
+        let traded = r#"{"id":"traded","source":"kalshi","instrument":"current_contract","field":"last_trade","unit":"contract_cents","side":"yes"}"#;
+        for reads_trades in [false, true] {
+            let inputs = if reads_trades {
+                format!("{},{traded}", ask_input("yes_ask", "yes"))
+            } else {
+                ask_input("yes_ask", "yes")
+            };
+            let text = format!(
+                r#"{{"format":2,"name":"Window","inputs":[{inputs}],"purchase_options":[{{"id":"buy","during":{{"start_seconds":60,"end_seconds":61}},"side":{{"type":"fixed","side":"yes"}},"when":{}}}]}}"#,
+                compare("yes_ask", "at_most", "50", "contract_cents"),
+            );
+            let mut h = Live::new(Some(&text));
+            h.sources.list(&[0], None, 0);
+            h.sources.book(0, (40, "100"), (60, "100"), 0);
+            h.sources.kalshi(
+                r#"{"type":"subscribed","msg":{"sid":2,"channel":"trade"}}"#,
+                0,
+            );
+            h.read(open(0) - 1000);
+            h.read(open(0) + 200);
+            assert!(h.participated(0));
+            let refresh = |s: &mut Sources, at| s.book(0, (40, "100"), (60, "100"), at);
+            h.hold(open(0) + 200, open(0) + 30_000, 4000, refresh);
+            for n in 1..=70 {
+                h.sources.kalshi(
+                    &format!(
+                        r#"{{"type":"trade","sid":2,"seq":{n},"msg":{{"market_ticker":"{}","trade_id":"t{n}","ts_ms":1,"yes_price_dollars":"0.40","no_price_dollars":"0.60"}}}}"#,
+                        ticker(0)
+                    ),
+                    open(0) + 30_100,
+                );
+            }
+            h.read(open(0) + 30_500);
+            h.hold(open(0) + 30_500, open(0) + 66_000, 4000, refresh);
+            assert_eq!(h.disconnects(), usize::from(reads_trades), "{reads_trades}");
+            if !reads_trades {
+                assert_eq!(h.bought(0), ("10".into(), "1".into()));
+            }
+        }
+    }
     #[test]
     fn a_one_second_purchase_window_is_not_missed() {
         let text = format!(

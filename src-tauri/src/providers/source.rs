@@ -106,6 +106,8 @@ pub struct Paper {
     /// most `PAPER_CHANGES` per stream (`PAPER_BOOK_CHANGES` for the order book).
     changes: Vec<(u64, usize, Vec<crate::paper::FrameValue>)>,
     counts: [usize; 6],
+    /// Per stream, the records refused since the last read; the next read logs the loss with them.
+    refused: [usize; 6],
     /// A stream dropped a change (overflow), the reader stopped or the clock was rebased since the
     /// last read.
     lost: [bool; 6],
@@ -173,6 +175,7 @@ impl Paper {
         self.quiet_book_receipts = Vec::new();
         self.metadata.clear();
         self.counts = [0; 6];
+        self.refused = [0; 6];
     }
     fn record_markets(
         &mut self,
@@ -237,19 +240,10 @@ impl Paper {
             std::task::Wake::wake_by_ref(wake);
         }
     }
-    /// A full queue is a feed loss, never a silent skip: the run's reader sees `lost`.
+    /// A full queue is a feed loss, never a silent skip: the run's reader sees `lost`, and its next
+    /// read logs it with every record that arrived meanwhile.
     fn overflow(&mut self, stream: usize) {
-        if !self.lost[stream] {
-            // Each held record is one change or one confirmation, since the last read emptied it.
-            print_loss(format_args!(
-                "{:?} queue full: {} records in {} ms since the last read",
-                metten_engine::sources::STREAMS[stream],
-                self.counts[stream] + 1,
-                self.listening
-                    .as_ref()
-                    .map_or(0, |(_, read)| read.elapsed().as_millis())
-            ));
-        }
+        self.refused[stream] += 1;
         self.lost[stream] = true;
     }
     /// Claims a slot for one accepted change on `stream` while a run reads; overflow is a loss.
@@ -1845,7 +1839,20 @@ impl SourceView {
             .reserve(PAPER_QUEUE_BYTES)
             .ok()
             .map(|charge| (Arc::new(charge), Instant::now()));
-        frame.charge = std::mem::replace(&mut paper.listening, next).map(|(charge, _)| charge);
+        let previous = std::mem::replace(&mut paper.listening, next);
+        for stream in (0..6).filter(|&s| paper.refused[s] > 0) {
+            // Each record is one change or one confirmation; the count is the whole burst.
+            print_loss(format_args!(
+                "{:?} queue full: {} records in {} ms since the last read",
+                STREAMS[stream],
+                paper.counts[stream] + paper.refused[stream],
+                previous
+                    .as_ref()
+                    .map_or(0, |(_, read)| read.elapsed().as_millis())
+            ));
+        }
+        paper.refused = [0; 6];
+        frame.charge = previous.map(|(charge, _)| charge);
         frame.lost = std::mem::take(&mut paper.lost);
         if paper.listening.is_none() {
             // Logged once: a frame already all lost means the reservation failed last read too.

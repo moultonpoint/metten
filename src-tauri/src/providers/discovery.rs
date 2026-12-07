@@ -95,10 +95,9 @@ pub async fn pair(
             return Err(Failure::Protocol);
         };
         for descriptor in rows {
-            if descriptor.close_ms > now - epoch
-                && candidates
-                    .iter()
-                    .all(|m: &MarketDescriptor| m.market_id != descriptor.market_id)
+            if candidates
+                .iter()
+                .all(|m: &MarketDescriptor| m.market_id != descriptor.market_id)
             {
                 if candidates.len() == 400 {
                     return Err(Failure::Capacity);
@@ -211,12 +210,15 @@ pub fn parse(
             if rows.0.len() > 200 {
                 return Err(Failure::Capacity);
             }
+            let mut markets = Vec::with_capacity(rows.0.len());
+            for row in rows.0 {
+                // Kalshi's lower close-time cutoff is inclusive, in whole seconds.
+                if utc_ms(row.close_time)? > now {
+                    markets.push(descriptor(&row, epoch, now)?);
+                }
+            }
             Ok(Metadata::Page {
-                markets: rows
-                    .0
-                    .iter()
-                    .map(|m| descriptor(m, epoch, now))
-                    .collect::<Result<_, _>>()?,
+                markets,
                 cursor: page.cursor.map(|c| c.into_owned()),
             })
         }
@@ -564,6 +566,36 @@ mod tests {
         assert!(select_pair(vec![m("m", 0), m("ambiguous", 1), m("n", 900000)], 2).is_err());
     }
     #[test]
+    fn a_finalized_row_at_the_close_cutoff_cannot_block_the_current_and_next_market() {
+        let bytes = br#"{"markets":[
+            {"ticker":"KXBTC15M-NEXT","event_ticker":"KXBTC15M-NEXT","open_time":"1970-01-01T00:30:00Z","close_time":"1970-01-01T00:45:00Z","status":"initialized"},
+            {"ticker":"KXBTC15M-CURRENT","event_ticker":"KXBTC15M-CURRENT","open_time":"1970-01-01T00:15:00Z","close_time":"1970-01-01T00:30:00Z","status":"active"},
+            {"ticker":"KXBTC15M-OLD","event_ticker":"KXBTC15M-OLD","open_time":"1970-01-01T00:00:00Z","close_time":"1970-01-01T00:15:00Z","status":"finalized"}
+        ],"cursor":""}"#;
+        let route = Route::Markets {
+            min_close_ts: 900,
+            max_close_ts: 4500,
+            cursor: None,
+        };
+        let memory = super::super::memory::Memory::default();
+        let Metadata::Page { markets, .. } = parse(&route, bytes, 0, 900000, &memory).unwrap().data
+        else {
+            panic!("market page");
+        };
+        assert_eq!(
+            select_pair(markets, 900000)
+                .unwrap()
+                .into_iter()
+                .map(|market| market.market_id)
+                .collect::<Vec<_>>(),
+            ["KXBTC15M-CURRENT", "KXBTC15M-NEXT"],
+        );
+        assert!(matches!(
+            parse(&route, bytes, 0, 899999, &memory),
+            Err(Failure::Protocol)
+        ));
+    }
+    #[test]
     fn initialized_future_can_prepare_but_elapsed_initialized_market_is_unavailable() {
         let bytes=br#"{"market":{"ticker":"KXBTC15M-M","event_ticker":"KXBTC15M-E","open_time":"1970-01-01T00:15:00Z","close_time":"1970-01-01T00:30:00Z","status":"initialized"}}"#;
         let route = Route::Market("KXBTC15M-M".into());
@@ -654,7 +686,7 @@ mod tests {
         drop(receive);
         assert_eq!(memory.used(), 0);
         let held = memory
-            .reserve(32 * super::super::MAX_BYTES - 4 * super::super::MAX_BYTES + 1)
+            .reserve(super::super::memory::ADAPTER_BYTES - 4 * super::super::MAX_BYTES + 1)
             .unwrap();
         assert!(matches!(
             parse(

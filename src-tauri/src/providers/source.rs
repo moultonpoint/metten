@@ -55,10 +55,29 @@ pub struct SourceWorker {
 }
 /// Accepted changes a stream may hold for the observed paper run between its reads.
 const PAPER_CHANGES: usize = 128;
+/// The order book's own limit. A full queue is a feed loss, so it holds the 10-second dead-reader
+/// window at 330 changes a second, the top of the observed all-source average (issue #99).
+pub const PAPER_BOOK_CHANGES: usize = 3_300;
+/// Reserved per buffered book change: four readings with a ticker of at most 128 bytes and a
+/// `sid:seq` identity, plus its queue and read slots.
+const PAPER_BOOK_CHANGE_BYTES: usize = 1536;
+const _: () = assert!(
+    4 * (std::mem::size_of::<crate::paper::FrameValue>() + 128 + 48) + 56
+        <= PAPER_BOOK_CHANGE_BYTES
+);
 /// Reserved per buffered change: at most four readings, each with bounded text.
 const PAPER_CHANGE_BYTES: usize = 2048;
 /// A reader silent this long has stopped: the buffer is released and every stream marked lost.
 const PAPER_READER: Duration = Duration::from_secs(10);
+/// Quiet book receipts keep one timestamp per millisecond, separately from quote changes.
+const PAPER_BOOK_RECEIPTS: usize = PAPER_READER.as_millis() as usize + 1;
+/// Quiet receipts allow growth of both their timestamps and the confirmations built from them.
+/// About 6.7 MiB in all; a read briefly holds two, 13.4 MiB of the adapters' 48 MiB. With three
+/// sockets and their readers, both books, decoder scratch, discovery and views the steady total
+/// is 26.1 MiB and every bounded charge at once 44.9 MiB; eight full raw slots on top are refused.
+const PAPER_QUEUE_BYTES: usize = 5 * PAPER_CHANGES * PAPER_CHANGE_BYTES
+    + PAPER_BOOK_CHANGES * PAPER_BOOK_CHANGE_BYTES
+    + 64 * PAPER_BOOK_RECEIPTS;
 /// What an observed paper run reads beside the published view, under one lock with the worker.
 #[derive(Default)]
 pub struct Paper {
@@ -69,6 +88,7 @@ pub struct Paper {
     /// Final results read after close: (market, winner, provider close UTC ms).
     found: Vec<(String, metten_engine::strategy::Side, i64, i64)>,
     confirmations: Vec<(u64, usize)>,
+    quiet_book_receipts: Vec<u64>,
     metadata: Vec<(u64, crate::paper::FrameMarket)>,
     markets: BTreeMap<String, (u64, crate::paper::FrameMarket)>,
     values: Vec<(u64, usize, crate::paper::FrameValue)>,
@@ -81,7 +101,7 @@ pub struct Paper {
     /// for Coinbase only a heartbeat naming the last trade counts.
     heard: [Option<u64>; 6],
     /// Every accepted change since the last read, oldest first, with its receipt (worker ms); at
-    /// most `PAPER_CHANGES` per stream.
+    /// most `PAPER_CHANGES` per stream (`PAPER_BOOK_CHANGES` for the order book).
     changes: Vec<(u64, usize, Vec<crate::paper::FrameValue>)>,
     counts: [usize; 6],
     /// A stream dropped a change (overflow), the reader stopped or the clock was rebased since the
@@ -91,6 +111,8 @@ pub struct Paper {
     view_revocations: [u64; 6],
     /// While an observed run reads changes: the buffer's reservation and the last read.
     listening: Option<(Arc<tokio::sync::OwnedSemaphorePermit>, Instant)>,
+    /// Wakes the thread that last read changes as soon as new ones are queued.
+    wake: Option<Arc<IntakeWake>>,
 }
 /// The playback owns its buffer subscription; final drop releases it even on a quiet feed.
 pub struct PaperReader {
@@ -140,11 +162,15 @@ impl Drop for PaperReceipt {
 impl Paper {
     fn reset_reader(&mut self) {
         self.listening = None;
+        self.clear_changes();
+        self.lost = [false; 6];
+    }
+    fn clear_changes(&mut self) {
         self.changes.clear();
         self.confirmations.clear();
+        self.quiet_book_receipts = Vec::new();
         self.metadata.clear();
         self.counts = [0; 6];
-        self.lost = [false; 6];
     }
     fn record_markets(
         &mut self,
@@ -182,29 +208,69 @@ impl Paper {
             }
         }
     }
-    /// Claims a slot for one accepted change on `stream` while a run reads; overflow is a loss.
-    fn claim(&mut self, stream: usize) -> bool {
+    fn reader_listening(&mut self) -> bool {
         if self
             .listening
             .as_ref()
             .is_some_and(|(_, read)| read.elapsed() > PAPER_READER)
         {
             self.listening = None;
-            self.changes.clear();
-            self.confirmations.clear();
-            self.metadata.clear();
-            self.counts = [0; 6];
-            self.lost = [true; 6];
+            self.clear_changes();
+            self.lose_all("reader silent for 10 s");
         }
-        if self.listening.is_none() {
+        self.listening.is_some()
+    }
+    /// Every stream is lost for the run's next read; logged once per loss like `overflow`.
+    fn lose_all(&mut self, reason: &str) {
+        if self.lost != [true; 6] {
+            eprintln!("paper feed lost: all streams, {reason}");
+        }
+        self.lost = [true; 6];
+    }
+    /// Called after each publication, so the woken reader's horizon includes what was queued.
+    fn wake_reader(&self) {
+        if (!self.changes.is_empty() || !self.metadata.is_empty())
+            && let Some(wake) = &self.wake
+        {
+            std::task::Wake::wake_by_ref(wake);
+        }
+    }
+    /// A full queue is a feed loss, never a silent skip: the run's reader sees `lost`.
+    fn overflow(&mut self, stream: usize) {
+        if !self.lost[stream] {
+            eprintln!(
+                "paper feed lost: {:?} queue full",
+                metten_engine::sources::STREAMS[stream]
+            );
+        }
+        self.lost[stream] = true;
+    }
+    /// Claims a slot for one accepted change on `stream` while a run reads; overflow is a loss.
+    fn claim(&mut self, stream: usize) -> bool {
+        if !self.reader_listening() {
             return false;
         }
-        if self.counts[stream] == PAPER_CHANGES {
-            self.lost[stream] = true;
+        let limit = if stream == metten_engine::sources::Stream::Book as usize {
+            PAPER_BOOK_CHANGES
+        } else {
+            PAPER_CHANGES
+        };
+        if self.counts[stream] == limit {
+            self.overflow(stream);
             return false;
         }
         self.counts[stream] += 1;
         true
+    }
+    fn confirm_quiet_book(&mut self, receipt: u64) {
+        if !self.reader_listening() || self.quiet_book_receipts.last() == Some(&receipt) {
+            return;
+        }
+        if self.quiet_book_receipts.len() == PAPER_BOOK_RECEIPTS {
+            self.overflow(metten_engine::sources::Stream::Book as usize);
+            return;
+        }
+        self.quiet_book_receipts.push(receipt);
     }
 }
 impl SourceWorker {
@@ -821,6 +887,8 @@ impl SourceWorker {
                 _ => None,
             };
             let change = paper_change(&event);
+            let book = metten_engine::sources::Stream::Book as usize;
+            let snapshot = matches!(&event, wire::Event::Prices(p) if p.initialize);
             let metadata_changed = matches!(event, wire::Event::MetadataChanged);
             accepted =
                 apply_source_event(state, number, event, &tokens, clock, lease, &mut consume)?
@@ -828,22 +896,35 @@ impl SourceWorker {
             if let Ok(mut paper) = paper.lock() {
                 if let Some(stream) = heard {
                     paper.heard[stream] = Some(receipt);
-                    if paper.claim(stream) {
+                    if stream != book && paper.claim(stream) {
                         paper.confirmations.push((receipt, stream));
                     }
                 }
                 if let Some((stream, values)) = change {
+                    // Book snapshots can seed a new generation even at an unchanged quote.
+                    let mut changed = stream != book || snapshot;
                     for value in &values {
+                        let mut same_quote = false;
                         paper.values.retain(|(_, s, old)| {
-                            !(*s == stream
+                            let replaces = *s == stream
                                 && old.field == value.field
                                 && old.side == value.side
-                                && old.market == value.market)
+                                && old.market == value.market;
+                            if replaces {
+                                same_quote =
+                                    (old.value, old.quantity) == (value.value, value.quantity);
+                            }
+                            !replaces
                         });
+                        changed |= !same_quote;
                         paper.values.push((receipt, stream, value.clone()));
                     }
-                    if paper.claim(stream) {
-                        paper.changes.push((receipt, stream, values));
+                    if changed {
+                        if paper.claim(stream) {
+                            paper.changes.push((receipt, stream, values));
+                        }
+                    } else {
+                        paper.confirm_quiet_book(receipt);
                     }
                 } else if heard == Some(metten_engine::sources::Stream::Coinbase as usize) {
                     // A confirming heartbeat also recovers the exact trade it names after an outage.
@@ -1591,11 +1672,11 @@ impl SourceView {
                 if paper.listening.is_none() {
                     paper.listening = self
                         .memory
-                        .reserve(6 * PAPER_CHANGES * PAPER_CHANGE_BYTES)
+                        .reserve(PAPER_QUEUE_BYTES)
                         .ok()
                         .map(|charge| (Arc::new(charge), Instant::now()));
                     if paper.listening.is_none() {
-                        paper.lost = [true; 6];
+                        paper.lose_all("no memory for the read queue");
                     }
                 }
                 frame.reader = Some(self.paper_reader(paper)?);
@@ -1617,10 +1698,7 @@ impl SourceView {
                     return deferred(&mut paper);
                 }
                 if !view_only {
-                    paper.changes.clear();
-                    paper.confirmations.clear();
-                    paper.metadata.clear();
-                    paper.counts = [0; 6];
+                    paper.clear_changes();
                     paper.lost = [true; 6];
                 }
                 return Err(error);
@@ -1748,23 +1826,41 @@ impl SourceView {
         }
         let next = self
             .memory
-            .reserve(6 * PAPER_CHANGES * PAPER_CHANGE_BYTES)
+            .reserve(PAPER_QUEUE_BYTES)
             .ok()
             .map(|charge| (Arc::new(charge), Instant::now()));
         frame.charge = std::mem::replace(&mut paper.listening, next).map(|(charge, _)| charge);
         frame.lost = std::mem::take(&mut paper.lost);
         if paper.listening.is_none() {
-            paper.lost = [true; 6];
+            paper.lose_all("no memory for the read queue");
         }
         let mut retained = Vec::new();
         for (receipt, stream, values) in std::mem::take(&mut paper.changes) {
+            // A pending receipt must not carry lost prices into the next read after the flag clears.
+            if frame.lost[stream] {
+                continue;
+            }
             if receipt <= now {
+                if stream == Stream::Book as usize {
+                    frame.confirmations.push((utc(receipt), stream));
+                }
                 frame.changes.push((utc(receipt), stream, values));
             } else {
                 retained.push((receipt, stream, values));
             }
         }
         paper.changes = retained;
+        let book = Stream::Book as usize;
+        if frame.lost[book] {
+            paper.quiet_book_receipts.clear();
+        }
+        paper.quiet_book_receipts.retain(|&receipt| {
+            if receipt > now {
+                return true;
+            }
+            frame.confirmations.push((utc(receipt), book));
+            false
+        });
         for (receipt, stream) in std::mem::take(&mut paper.confirmations) {
             if receipt <= now {
                 frame.confirmations.push((utc(receipt), stream));
@@ -1797,6 +1893,14 @@ impl SourceView {
         counts[Stream::Metadata as usize] += paper.metadata.len();
         paper.counts = counts;
         frame.reader = Some(self.paper_reader(&mut paper)?);
+        if paper
+            .wake
+            .as_ref()
+            .is_none_or(|wake| wake.worker.id() != std::thread::current().id())
+        {
+            paper.wake = Some(Arc::new(IntakeWake::default()));
+        }
+        frame.wake = paper.wake.clone();
         Ok(frame)
     }
     pub fn snapshot(&self) -> Result<&metten_engine::sources::SourceSnapshot, Failure> {
@@ -1879,12 +1983,9 @@ impl SourceWorker {
             if let Ok(mut paper) = self.paper.lock() {
                 paper.epoch_utc_ms = Some(epoch);
                 paper.heard = [None; 6];
-                paper.changes.clear();
-                paper.confirmations.clear();
-                paper.metadata.clear();
+                paper.clear_changes();
                 paper.markets.clear();
                 paper.values.clear();
-                paper.counts = [0; 6];
                 paper.lost = [true; 6];
             }
         }
@@ -2362,6 +2463,9 @@ impl Coordinator {
                         publish.send_replace(Some(Arc::new(view)));
                         if let Some(reply) = dispatched {
                             let _ = reply.send(Ok(()));
+                        }
+                        if let Ok(paper) = source.paper.lock() {
+                            paper.wake_reader();
                         }
                     }
                     Err(Failure::Stopped) if source.schedule.borrow().is_some() => (),
@@ -3348,7 +3452,8 @@ async fn run_metadata(
                         Ok(discovered) => {
                             *metadata_validated = true;
                             let (reply, receive) = tokio::sync::oneshot::channel();
-                            let deadline = Instant::now() + SHUTDOWN;
+                            let install_started = Instant::now();
+                            let deadline = install_started + SHUTDOWN;
                             let installed = bounded(&mut stop, deadline, async {
                                 command
                                     .send(SourceCommand::Markets {
@@ -3806,6 +3911,127 @@ mod tests {
             view.paper_frame(Some(&[])).unwrap().now_utc,
             worker.epoch_utc_ms + ms as i64 + 100
         );
+    }
+    #[test]
+    fn overflow_does_not_replay_queued_prices_after_a_held_receipt_is_released() {
+        use metten_engine::sources::Stream;
+        let mut worker = paper_worker();
+        worker.epoch = Instant::now() - Duration::from_secs(1);
+        worker.epoch_utc_ms -= 1000;
+        let (receipt, accepted) = PaperReceipt::begin(&worker.paper).unwrap();
+        let at = accepted.duration_since(worker.epoch).as_millis() as u64;
+        let view = worker.snapshot(at + 100).unwrap();
+        let listening = view.paper_frame(Some(&[])).unwrap();
+        let book = Stream::Book as usize;
+        let coinbase = Stream::Coinbase as usize;
+        {
+            let mut paper = worker.paper.lock().unwrap();
+            paper.changes.push((at, book, vec![]));
+            paper.changes.push((at, coinbase, vec![]));
+            paper.confirm_quiet_book(at);
+            paper.counts[book] = PAPER_BOOK_CHANGES;
+            assert!(!paper.claim(book));
+        }
+        let held = view.paper_frame(Some(&[])).unwrap();
+        assert!(held.lost[book]);
+        assert!(held.changes.is_empty());
+        drop(receipt);
+        let resumed = view.paper_frame(Some(&[])).unwrap();
+        assert!(
+            resumed
+                .confirmations
+                .iter()
+                .all(|(_, stream)| *stream != book)
+        );
+        assert_eq!(
+            resumed
+                .changes
+                .iter()
+                .map(|(_, stream, _)| *stream)
+                .collect::<Vec<_>>(),
+            [coinbase]
+        );
+        drop(listening);
+    }
+    /// The reader's own read registers its thread; the running source owner's next publication
+    /// after a change is queued wakes it before the heartbeat.
+    #[tokio::test]
+    async fn a_queued_change_wakes_the_thread_that_reads_paper() {
+        let worker = paper_worker();
+        let paper = worker.paper.clone();
+        let mut owner = Coordinator::new();
+        let handle = owner.start_sources(worker).unwrap();
+        let mut latest = handle.latest.clone();
+        let view = latest
+            .wait_for(Option::is_some)
+            .await
+            .unwrap()
+            .clone()
+            .unwrap();
+        let (registered, ready) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let frame = view.paper_frame(Some(&[])).unwrap();
+            registered.send(()).unwrap();
+            let started = std::time::Instant::now();
+            frame.wake.as_ref().unwrap().wait(Duration::from_secs(10));
+            started.elapsed()
+        });
+        ready.recv().unwrap();
+        paper.lock().unwrap().changes.push((0, 0, vec![]));
+        let waited = tokio::task::spawn_blocking(move || reader.join().unwrap())
+            .await
+            .unwrap();
+        owner.shutdown(Instant::now() + SHUTDOWN).await.unwrap();
+        assert!(waited < Duration::from_secs(5));
+    }
+    /// The worst supported case: all three sockets connected with a read pending on each, both
+    /// Kalshi books, the window's source read, a decode and a discovery parse. A read still holds
+    /// two queue reservations without losing any stream, and the parse still fits.
+    #[test]
+    fn a_paper_read_fits_beside_every_other_adapter_reservation() {
+        let worker = paper_worker();
+        let view = worker.snapshot(0).unwrap();
+        let memory = &worker.memory;
+        let _held: Vec<_> = [4 * MAX_BYTES; 3]
+            .into_iter()
+            .chain([MAX_BYTES; 3])
+            .chain([kalshi::BOOK_BYTES; 2])
+            .chain([512 * 1024, 4 * MAX_BYTES, 256 * 1024 + 2 * 512])
+            .map(|bytes| memory.reserve(bytes).unwrap())
+            .collect();
+        let _reader = view.paper_frame(Some(&[])).unwrap();
+        // A driver step holds the read's old reservation while the next one is taken.
+        let step = view.paper_frame(Some(&[])).unwrap();
+        let route = Route::ExchangeStatus;
+        assert!(discovery::parse(&route, br#"{"exchange_active":true}"#, 0, 0, memory).is_ok());
+        drop(step);
+        assert_eq!(view.paper_frame(Some(&[])).unwrap().lost, [false; 6]);
+    }
+    #[test]
+    fn quiet_book_receipts_confirm_only_through_the_processed_horizon() {
+        let mut worker = paper_worker();
+        worker.epoch = Instant::now() - Duration::from_secs(1);
+        worker.epoch_utc_ms -= 1000;
+        let (pending, accepted) = PaperReceipt::begin(&worker.paper).unwrap();
+        let at = accepted.duration_since(worker.epoch).as_millis() as u64;
+        let epoch = worker.epoch_utc_ms;
+        let view = worker.snapshot(at + 100).unwrap();
+        let _listening = view.paper_frame(Some(&[])).unwrap();
+        {
+            let mut paper = worker.paper.lock().unwrap();
+            paper.confirm_quiet_book(at - 1);
+            paper.confirm_quiet_book(at - 1);
+            paper.confirm_quiet_book(at);
+        }
+
+        let book = metten_engine::sources::Stream::Book as usize;
+        let held = view.paper_frame(Some(&[])).unwrap();
+        assert_eq!(held.confirmations, [(epoch + at as i64 - 1, book)]);
+        assert!(held.changes.is_empty());
+        drop(pending);
+        let resumed = view.paper_frame(Some(&[])).unwrap();
+        assert_eq!(resumed.confirmations, [(epoch + at as i64, book)]);
+        assert!(resumed.changes.is_empty());
     }
     #[tokio::test]
     async fn a_real_transport_receipt_holds_back_paper_until_the_worker_processes_it() {

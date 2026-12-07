@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 use tokio::sync::OwnedSemaphorePermit;
-const BOOK_BYTES: usize = 2 * 8192 * 128 + 65536;
+pub(super) const BOOK_BYTES: usize = 2 * 8192 * 128 + 65536;
 #[derive(Deserialize)]
 struct Message<'a> {
     #[serde(rename = "type")]
@@ -131,9 +131,10 @@ impl Kalshi {
             "orderbook_snapshot" | "orderbook_delta" => Some(Stream::Book),
             "trade" => Some(Stream::Trades),
             "cfbenchmarks_value" | "cfbenchmarks_value_indexlist" => Some(Stream::Brti),
-            "market_lifecycle_v2" | "event_lifecycle" | "event_fee_update" => {
-                Some(Stream::Metadata)
-            }
+            "market_lifecycle_v2"
+            | "event_lifecycle"
+            | "event_fee_update"
+            | "milestone_updated" => Some(Stream::Metadata),
             _ => None,
         }
     }
@@ -401,6 +402,25 @@ impl Kalshi {
                 return Err(Failure::Protocol);
             }
             // The read-only slice does not calculate fees or authorize purchases.
+            return emit(Event::Heartbeat);
+        }
+        if m.kind == "milestone_updated" {
+            #[derive(Deserialize)]
+            struct Milestone<'a> {
+                milestone_id: &'a str,
+                last_updated_ts_us: u64,
+                #[serde(borrow)]
+                milestone: &'a RawValue,
+            }
+            let raw = m.msg.ok_or(Failure::Protocol)?.get();
+            if !raw.starts_with('{') {
+                return Err(Failure::Protocol);
+            }
+            let update: Milestone<'_> = decode(raw.as_bytes())?;
+            identity(update.milestone_id)?;
+            if update.last_updated_ts_us == 0 || !update.milestone.get().starts_with('{') {
+                return Err(Failure::Protocol);
+            }
             return emit(Event::Heartbeat);
         }
         let p: Payload<'_> = decode(m.msg.ok_or(Failure::Protocol)?.get().as_bytes())?;
@@ -680,13 +700,29 @@ mod tests {
         for bytes in [
             br#"{"type":"event_lifecycle","sid":1,"seq":1,"msg":{"event_ticker":"OTHER-EVENT","exchange_index":0,"title":"Created \"quoted\"","subtitle":"Details","collateral_return_type":"MECNET","series_ticker":"OTHER"}}"#.as_slice(),
             br#"{"type":"event_fee_update","sid":1,"seq":2,"msg":{"event_ticker":"OTHER-EVENT","fee_type_override":null,"fee_multiplier_override":null}}"#,
+            br#"{"type":"milestone_updated","sid":1,"seq":3,"msg":{"milestone_id":"other-milestone","last_updated_ts_us":1796140552100001,"milestone":{}}}"#,
         ] {
             let mut heartbeat = false;
             adapter.decode(bytes, &[], |event| {heartbeat=matches!(event, Event::Heartbeat); Ok(())}).unwrap();
             assert!(heartbeat);
         }
+        assert_eq!(
+            adapter.stream(
+                br#"{"type":"milestone_updated","sid":1,"seq":3}"#,
+                &[false; 6]
+            ),
+            Ok(Some(Stream::Metadata))
+        );
+        assert_eq!(
+            adapter.decode(
+                br#"{"type":"milestone_updated","sid":1,"seq":4,"msg":["other-milestone",1796140552100001,{}]}"#,
+                &[],
+                |_| Ok(())
+            ),
+            Err(Failure::Protocol)
+        );
         let mut changed = false;
-        adapter.decode(br#"{"type":"market_lifecycle_v2","sid":1,"seq":3,"msg":{"market_ticker":"KXBTC15M-M"}}"#, &["KXBTC15M-M".into()], |event| {changed=matches!(event,Event::MetadataChanged);Ok(())}).unwrap();
+        adapter.decode(br#"{"type":"market_lifecycle_v2","sid":1,"seq":5,"msg":{"market_ticker":"KXBTC15M-M","event_type":"close_date_updated","close_ts":1796140800}}"#, &["KXBTC15M-M".into()], |event| {changed=matches!(event,Event::MetadataChanged);Ok(())}).unwrap();
         assert!(changed);
         for payload in [
             r#"{"event_ticker":"OTHER-EVENT"}"#,
@@ -801,7 +837,7 @@ mod tests {
         assert_eq!(p.books["KXBTC15M-M"].yes.len(), 8192);
         assert_eq!(memory.used(), BOOK_BYTES);
         let held = memory
-            .reserve(32 * super::super::MAX_BYTES - 2 * BOOK_BYTES + 1)
+            .reserve(super::super::memory::ADAPTER_BYTES - 2 * BOOK_BYTES + 1)
             .unwrap();
         let replacement = input.replace("\"seq\":1", "\"seq\":2");
         assert_eq!(

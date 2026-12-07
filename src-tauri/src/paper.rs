@@ -177,10 +177,16 @@ impl NativePaper {
                         // The control clock keeps moving if the source owner stops publishing.
                         let mut anchor =
                             (observed.go_utc + driver.virtual_ms as i64, Instant::now());
+                        let mut wake: Option<Arc<crate::providers::IntakeWake>> = None;
                         while !stopped.load(Ordering::SeqCst)
                             && driver.summary.control_state != "stopped"
                         {
-                            thread::sleep(Duration::from_millis(250));
+                            // Read as soon as a change arrives; the heartbeat moves the clock,
+                            // rule deadlines and results when nothing does.
+                            match &wake {
+                                Some(wake) => wake.wait(HEARTBEAT),
+                                None => thread::sleep(HEARTBEAT),
+                            }
                             let frame = match observe(Some(&observed.wanted)) {
                                 Some(frame) if !frame.deferred && frame.now_utc > anchor.0 => {
                                     anchor = (frame.now_utc, Instant::now());
@@ -193,6 +199,9 @@ impl NativePaper {
                                 }
                                 _ => Frame::unavailable(anchor.0, anchor.1.elapsed()),
                             };
+                            if frame.wake.is_some() {
+                                wake = frame.wake.clone();
+                            }
                             observed.step(&mut driver, frame, &stopped)?;
                         }
                         return Ok(());
@@ -600,7 +609,8 @@ pub struct Frame {
     /// since the last read.
     pub lost: [bool; 6],
     pub markets: Vec<FrameMarket>,
-    /// Every accepted change since the last read, oldest first: (receipt UTC ms, stream, values).
+    /// Accepted value events since the last read, oldest first: (receipt UTC ms, stream, values).
+    /// An in-sequence book delta with unchanged best prices and sizes confirms the stream only.
     pub changes: Vec<(i64, usize, Vec<FrameValue>)>,
     /// Accepted stream confirmations, with their receipt on the worker clock.
     pub confirmations: Vec<(i64, usize)>,
@@ -615,6 +625,8 @@ pub struct Frame {
     /// The memory reserved for `changes`, released when this read is dropped.
     pub charge: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     pub reader: Option<Arc<crate::providers::PaperReader>>,
+    /// Wakes this reading thread when the source owner queues new changes.
+    pub(crate) wake: Option<Arc<crate::providers::IntakeWake>>,
 }
 impl Frame {
     fn unavailable(last_utc: i64, elapsed: Duration) -> Self {
@@ -656,8 +668,12 @@ pub struct FrameValue {
 /// within the last 10 seconds.
 const HEARD_MS: i64 = 10_000;
 const WINDOW_MS: u64 = 900_000;
-/// The paper guide: an opening seen later than this was missed, and its market is not entered.
-const LATE_OPENING_MS: u64 = 1000;
+/// The longest an observed run waits between reads when no change arrives.
+const HEARTBEAT: Duration = Duration::from_millis(250);
+/// An opening read later than this was missed, and its market is not entered. Changes replay in
+/// receipt order, so a read a few seconds late (the engine takes ~12 ms per change) still enters
+/// exactly at the opening.
+const LATE_OPENING_MS: u64 = 5000;
 /// Per provider: its connection stream and the source whose access it needs.
 const PROVIDERS: [(source::Provider, source::Stream, strategy::Source); 3] = [
     (
@@ -1151,15 +1167,30 @@ impl Observed {
         self.reset_if_rotated(driver, stop)?;
         let run = driver.context.run_id;
         let last = driver.virtual_ms;
+        // Kalshi revokes its market views (book, trades, metadata) just after each opening. Heard
+        // in the read that crosses an opening, that revocation is reported one read later, so the
+        // opening is still entered. Every other stream's loss is reported at once.
+        let mut epochs = frame.epochs;
+        if let Some(old) = self.epochs
+            && self
+                .markets
+                .iter()
+                .any(|(_, open, _)| last < *open && *open <= at)
+        {
+            for stream in [
+                source::Stream::Book,
+                source::Stream::Trades,
+                source::Stream::Metadata,
+            ] {
+                epochs[stream as usize] = old[stream as usize];
+            }
+        }
         let mut lost = [false; 3];
         for (p, (provider, connection, named)) in PROVIDERS.into_iter().enumerate() {
             lost[p] = (self.open[p] && !frame.open[named as usize])
-                || (0..6).filter(|&s| provider_of(s) == p).any(|s| {
-                    frame.lost[s]
-                        || self
-                            .epochs
-                            .is_some_and(|epochs| epochs[s] != frame.epochs[s])
-                });
+                || (0..6)
+                    .filter(|&s| provider_of(s) == p)
+                    .any(|s| frame.lost[s] || self.epochs.is_some_and(|old| old[s] != epochs[s]));
             if lost[p] {
                 if self.open[p] {
                     driver.event(
@@ -1195,7 +1226,7 @@ impl Observed {
                 self.open[p] = true;
             }
         }
-        self.epochs = Some(frame.epochs);
+        self.epochs = Some(epochs);
         let changes = std::mem::take(&mut frame.changes);
         let mut metadata = std::mem::take(&mut frame.metadata);
         // A newly listening or rotated evaluator starts from current metadata at the horizon.
@@ -2617,6 +2648,170 @@ mod tests {
         assert!(h.participated(1));
         assert_ne!(h.state(), "stopped");
     }
+    /// Kalshi's lifecycle notice for the closing market is heard in the read that crosses the
+    /// successor's opening: the opening is still entered, and the revocation is a loss one read on.
+    #[test]
+    fn a_lifecycle_notice_heard_with_an_opening_does_not_miss_it() {
+        let mut h = Live::new(None);
+        h.sources.list(&[0, 1], None, 0);
+        h.sources.kalshi(
+            r#"{"type":"subscribed","msg":{"sid":4,"channel":"market_lifecycle_v2"}}"#,
+            0,
+        );
+        h.sources.book(0, (35, "100"), (70, "100"), 0);
+        h.sources.book(1, (35, "100"), (70, "100"), 0);
+        h.read(open(0) - 1000);
+        h.read(open(0) + 200);
+        h.hold(open(0) + 200, open(1) - 800, 4000, |s, at| {
+            s.book(1, (35, "100"), (70, "100"), at)
+        });
+        h.sources.book(1, (35, "100"), (70, "100"), open(1) - 500);
+        h.read(open(1) - 100);
+        let notice = format!(
+            r#"{{"type":"market_lifecycle_v2","sid":4,"seq":1,"msg":{{"market_ticker":"{}"}}}}"#,
+            ticker(0)
+        );
+        h.sources.kalshi(&notice, open(1) + 300);
+        h.read(open(1) + 600);
+        assert!(h.participated(1));
+        assert_eq!(h.disconnects(), 0);
+        h.read(open(1) + 900);
+        assert_eq!(h.disconnects(), 1);
+    }
+    #[test]
+    fn book_burst_observes_the_temporary_ask() {
+        for (messages, expected_fill) in [(129_u64, false), (132, true)] {
+            let mut run = Live::new(Some(&yes_at_most_50()));
+            run.sources.list(&[0], None, 0);
+            run.sources.book(0, (60, "100"), (70, "100"), 0);
+            run.read(open(0) - 1_000);
+            run.read(open(0) + 200);
+            assert!(run.participated(0));
+
+            let first_receipt = open(0) + 500;
+            let go = run.observed.go_utc;
+            let ticker = ticker(0);
+            for index in 0..messages {
+                let (price, quantity_change) = match index {
+                    30 => ("0.40", "1"),
+                    31 => ("0.60", "4"),
+                    32 => ("0.60", "-4"),
+                    _ if expected_fill => ("0.20", "1"),
+                    _ => ("0.40", "1"),
+                };
+                run.sources.seq[0] += 1;
+                let sequence = run.sources.seq[0];
+                let message = format!(
+                    r#"{{"type":"orderbook_delta","sid":1,"seq":{sequence},"msg":{{"market_ticker":"{ticker}","side":"no","price_dollars":"{price}","delta_fp":"{quantity_change}"}}}}"#
+                );
+                run.sources.kalshi(&message, first_receipt + index);
+            }
+            run.read_with(open(0) + 900, |frame| {
+                let book = source::Stream::Book as usize;
+                assert!(!frame.lost[book]);
+                if expected_fill {
+                    assert_eq!(
+                        frame
+                            .changes
+                            .iter()
+                            .filter(|entry| entry.1 == book)
+                            .map(|(utc, _, _)| (utc - go) as u64)
+                            .collect::<Vec<_>>(),
+                        [first_receipt + 30, first_receipt + 31, first_receipt + 32]
+                    );
+                    let mut receipts = frame
+                        .confirmations
+                        .iter()
+                        .filter(|(_, stream)| *stream == book)
+                        .map(|(utc, _)| (utc - go) as u64)
+                        .collect::<Vec<_>>();
+                    receipts.sort_unstable();
+                    assert_eq!(
+                        receipts,
+                        (first_receipt..first_receipt + messages).collect::<Vec<_>>()
+                    );
+                }
+            });
+
+            if expected_fill {
+                assert_eq!(run.bought(0), ("4".into(), "1".into()));
+                assert_eq!(
+                    run.receipt(0).unwrap().attempt_virtual_ms,
+                    Some((first_receipt + 31).to_string())
+                );
+                assert_eq!(run.disconnects(), 0);
+            } else {
+                // The book queue holds the whole burst: no loss, and the ask is bought.
+                assert_eq!(run.bought(0), ("4".into(), "1".into()));
+                assert_eq!(run.disconnects(), 0);
+            }
+        }
+    }
+
+    /// A full book queue is a feed loss, never a silent skip: the run reads no quote from the
+    /// gap, records Kalshi disconnected and buys nothing on it. Fresh data after the loss resumes
+    /// the market it had already entered.
+    #[test]
+    fn a_full_book_queue_is_a_feed_loss_and_the_entered_market_resumes() {
+        let capacity = crate::providers::PAPER_BOOK_CHANGES as u64;
+        let book = source::Stream::Book as usize;
+        let mut h = Live::new(Some(&yes_at_most_50()));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (60, "100"), (40, "100"), 0);
+        h.read(open(0) - 1000);
+        h.read(open(0) + 200);
+        assert!(h.participated(0));
+        // One more changed quote than the queue holds. A buyable ask appears and goes again
+        // inside the gap: a queue that dropped quotes silently could still have bought it.
+        let at = |n: u64| open(0) + 300 + n / 16;
+        for n in 0..capacity {
+            let yes = if n == capacity / 2 {
+                40
+            } else {
+                60 + (n % 2) as u32
+            };
+            h.sources.book(0, (yes, "100"), (40, "100"), at(n));
+        }
+        h.sources.book(0, (60, "100"), (40, "100"), at(capacity));
+        h.read_with(at(capacity) + 100, |frame| {
+            assert!(frame.lost[book]);
+            assert!(frame.changes.iter().all(|(_, stream, _)| *stream != book));
+        });
+        assert_eq!(h.disconnects(), 1);
+        assert_eq!(h.bought(0), ("0".into(), "0".into()));
+        // Fresh data after the loss: the entered market carries on.
+        let fresh = at(capacity) + 1000;
+        h.sources.book(0, (40, "100"), (60, "100"), fresh);
+        h.read(fresh + 200);
+        assert_eq!(h.disconnects(), 1);
+        assert_eq!(h.bought(0), ("10".into(), "1".into()));
+        assert_eq!(
+            h.receipt(0).unwrap().attempt_virtual_ms,
+            Some(fresh.to_string())
+        );
+    }
+
+    /// An order-book overflow reported in the read that crosses an opening is a Kalshi loss at
+    /// that opening: its schedule is no longer verified there, so the market is not entered.
+    #[test]
+    fn book_buffer_overflow_across_an_opening_misses_that_market() {
+        let mut h = Live::new(Some(&yes_at_most_50()));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (40, "100"), (60, "100"), 0);
+        h.read(open(0) - 400);
+        for i in 0..=crate::providers::PAPER_BOOK_CHANGES as u64 {
+            h.sources
+                .book(0, (40, "100"), (60, "100"), open(0) - 200 + i / 32);
+        }
+        h.read_with(open(0) + 50, |frame| {
+            assert!(frame.lost[source::Stream::Book as usize]);
+        });
+        assert_eq!(h.disconnects(), 1);
+        assert!(!h.participated(0));
+        h.sources.book(0, (40, "100"), (60, "100"), open(0) + 100);
+        h.read(open(0) + 200);
+        assert_eq!(h.bought(0), ("0".into(), "0".into()));
+    }
     /// A book change received just before an opening is applied before the boundary that could
     /// spend it, though the read comes after: the entry fill uses the new quantity.
     #[test]
@@ -2890,9 +3085,9 @@ mod tests {
                 );
             } else {
                 if loss == "overflow" {
-                    for n in 0..129 {
+                    for n in 0..crate::providers::PAPER_BOOK_CHANGES as u64 {
                         h.sources
-                            .book(0, (60, "100"), (40, "100"), open(0) + 1201 + n);
+                            .book(0, (60, "100"), (40, "100"), open(0) + 1201 + n / 16);
                     }
                 }
                 h.sources.book(0, (60, "100"), (40, "100"), open(0) + 1800);
@@ -2986,12 +3181,12 @@ mod tests {
             s.book(0, (60, "100"), (40, "100"), at);
             s.heartbeat(at);
         });
-        h.read(open(1) + 2000);
+        h.read(open(1) + 6000);
         assert!(!h.participated(1));
-        h.sources.list(&[1, 2], None, open(1) + 2500);
-        h.sources.book(2, (60, "100"), (40, "100"), open(1) + 2500);
-        h.sources.heartbeat(open(1) + 2500);
-        h.read(open(1) + 3000);
+        h.sources.list(&[1, 2], None, open(1) + 6500);
+        h.sources.book(2, (60, "100"), (40, "100"), open(1) + 6500);
+        h.sources.heartbeat(open(1) + 6500);
+        h.read(open(1) + 7000);
         assert_ne!(h.state(), "stopped");
         assert!(
             h.driver
@@ -3238,6 +3433,40 @@ mod tests {
         h.read(open(0) + 19_000);
         assert_eq!(h.bought(0), ("3".into(), "1".into()));
     }
+    /// Only Kalshi's own rollover is deferred across an opening: BRTI withdrawn just before it is
+    /// a loss in the crossing read, and nothing is bought on the withdrawn value.
+    #[test]
+    fn brti_withdrawn_before_an_opening_is_lost_in_the_crossing_read() {
+        let text = rules(
+            &[
+                ask_input("yes_ask", "yes"),
+                underlying_input("brti", "brti", "index_value"),
+            ]
+            .join(","),
+            "",
+            "yes",
+            &[
+                compare("brti", "at_least", "90000", "usd_per_btc"),
+                compare("yes_ask", "at_most", "50", "contract_cents"),
+            ]
+            .join(","),
+        );
+        let mut h = Live::new(Some(&text));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (45, "3"), (55, "100"), 0);
+        h.sources.brti(0);
+        h.sources.tick("91000", 0);
+        h.read(open(0) - 1000);
+        h.sources.seq[1] += 1;
+        let withdrawn = format!(
+            r#"{{"type":"cfbenchmarks_value_indexlist","sid":2,"seq":{},"msg":{{"index_ids":[]}}}}"#,
+            h.sources.seq[1]
+        );
+        h.sources.kalshi(&withdrawn, open(0) - 300);
+        h.read(open(0) + 200);
+        assert_eq!(h.bought(0), ("0".into(), "0".into()));
+        assert_eq!(h.disconnects(), 1);
+    }
     /// A strategy reading both `yes_ask` and `no_ask` receives both from one book change.
     #[test]
     fn yes_and_no_ask_inputs_are_both_supplied() {
@@ -3362,7 +3591,7 @@ mod tests {
             h.read(open(0) + 200);
             let previous_epoch = h.driver.context.epoch_ms;
             h.hold(open(0) + 200, open(1) - 60_000, 300_000, |_, _| ());
-            h.read(open(1) + if missed { 5000 } else { 200 });
+            h.read(open(1) + if missed { 5500 } else { 200 });
             if missed {
                 h.sources.list(&[1, 2], None, open(1) + 6000);
                 h.read(open(1) + 6000);

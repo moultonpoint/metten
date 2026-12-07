@@ -100,6 +100,13 @@ db.close()
         self.assertIn("exceeded its bound", result.output)
         self.assertLess(len(result.output), RUNNER["OUTPUT_LIMIT"] + 200)
 
+    def test_stop_to_a_closed_stdin_is_not_resent_at_cleanup(self):
+        app = self.bundle("import os, time\nos.close(0)\nprint('x' * 100000, flush=True)\ntime.sleep(0.5)\n")
+        result = RUNNER["run"](app)
+        self.assertEqual(result.code, 1)
+        self.assertIn("exceeded its bound", result.output)
+        self.assertIsNone(result.process)
+
 
 if __name__ == "__main__":
     unittest.main()

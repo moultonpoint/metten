@@ -10,6 +10,8 @@ mod source;
 #[cfg(test)]
 mod tests;
 pub mod transport;
+#[cfg(test)]
+pub use source::PAPER_BOOK_CHANGES;
 use source::SourceCommand;
 pub use source::{PaperReader, SourceHandle, SourceWorker};
 #[cfg(test)]

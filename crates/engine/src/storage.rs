@@ -7,11 +7,38 @@ use std::{fs::File, path::Path, time::Duration};
 pub(crate) struct Recorder {
     connection: Connection,
     _lock: WorkspaceLock,
+    /// Whether any market may hold a deferred final result: unknown at opening, set when one is
+    /// deferred, cleared once none remains, so most inputs skip the scan for them.
+    deferred: std::cell::Cell<bool>,
     #[cfg(test)]
     pub(crate) fail_next_paper_latest: std::cell::Cell<bool>,
 }
 
 struct WorkspaceLock(File);
+
+/// Statements run on every paper input are parsed once and reused from the connection's cache.
+pub(super) trait Cached {
+    fn execute_cached<P: rusqlite::Params>(&self, sql: &str, params: P) -> rusqlite::Result<usize>;
+    fn query_row_cached<T, P: rusqlite::Params>(
+        &self,
+        sql: &str,
+        params: P,
+        row: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T>;
+}
+impl Cached for Connection {
+    fn execute_cached<P: rusqlite::Params>(&self, sql: &str, params: P) -> rusqlite::Result<usize> {
+        self.prepare_cached(sql)?.execute(params)
+    }
+    fn query_row_cached<T, P: rusqlite::Params>(
+        &self,
+        sql: &str,
+        params: P,
+        row: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        self.prepare_cached(sql)?.query_row(params, row)
+    }
+}
 
 impl Drop for WorkspaceLock {
     fn drop(&mut self) {
@@ -36,6 +63,14 @@ impl Recorder {
         let connection = Connection::open(path).map_err(|e| e.to_string())?;
         connection
             .busy_timeout(Duration::from_millis(250))
+            .map_err(|e| e.to_string())?;
+        connection.set_prepared_statement_cache_capacity(64);
+        // Keep each cached plan across new bound values instead of re-planning on every bind.
+        connection
+            .set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG,
+                true,
+            )
             .map_err(|e| e.to_string())?;
         connection
             .execute_batch(
@@ -171,6 +206,7 @@ impl Recorder {
             Self {
                 connection,
                 _lock: lock,
+                deferred: std::cell::Cell::new(true),
                 #[cfg(test)]
                 fail_next_paper_latest: std::cell::Cell::new(false),
             },
@@ -708,7 +744,7 @@ impl Recorder {
         &self,
         run_id: i64,
     ) -> Result<crate::paper::RunSummary, crate::paper::Failure> {
-        self.connection.query_row("SELECT run_id,strategy_version_id,revision,control_state,cash,reserved,virtual_frontier_ms,last_evaluated_through_ms,completed_ordinal,pending_ordinal,error_code,quantity,minimum_price,maximum_price,starting_balance,fee_model,simulation_model,scenario_revision,go_utc_ms,(SELECT coalesce(sum(evidence_revision),0) FROM paper_markets m WHERE m.run_id=paper_runs.run_id)+(SELECT count(*) FROM paper_attempts a WHERE a.run_id=paper_runs.run_id)+(SELECT count(*) FROM paper_settlements s WHERE s.run_id=paper_runs.run_id),start_uuid,EXISTS(SELECT 1 FROM paper_attempts a LEFT JOIN paper_settlements s USING(run_id,paper_market_id) WHERE a.run_id=paper_runs.run_id AND a.state IN ('full','partial') AND s.settlement_id IS NULL),auto_transition,(SELECT source_market_id FROM paper_markets WHERE paper_market_id=transition_market_id) FROM paper_runs WHERE run_id=?1",[run_id],|r|Ok(crate::paper::RunSummary {
+        self.connection.query_row_cached("SELECT run_id,strategy_version_id,revision,control_state,cash,reserved,virtual_frontier_ms,last_evaluated_through_ms,completed_ordinal,pending_ordinal,error_code,quantity,minimum_price,maximum_price,starting_balance,fee_model,simulation_model,scenario_revision,go_utc_ms,(SELECT coalesce(sum(evidence_revision),0) FROM paper_markets m WHERE m.run_id=paper_runs.run_id)+(SELECT count(*) FROM paper_attempts a WHERE a.run_id=paper_runs.run_id)+(SELECT count(*) FROM paper_settlements s WHERE s.run_id=paper_runs.run_id),start_uuid,EXISTS(SELECT 1 FROM paper_attempts a LEFT JOIN paper_settlements s USING(run_id,paper_market_id) WHERE a.run_id=paper_runs.run_id AND a.state IN ('full','partial') AND s.settlement_id IS NULL),auto_transition,(SELECT source_market_id FROM paper_markets WHERE paper_market_id=transition_market_id) FROM paper_runs WHERE run_id=?1",[run_id],|r|Ok(crate::paper::RunSummary {
             run_id:r.get::<_,i64>(0)?.to_string(),strategy_version_id:r.get::<_,i64>(1)?.to_string(),revision:r.get::<_,i64>(2)?.to_string(),control_state:r.get(3)?,cash:r.get::<_,i64>(4)?.to_string(),reserved:r.get::<_,i64>(5)?.to_string(),virtual_frontier_ms:r.get::<_,i64>(6)?.to_string(),last_evaluated_through_ms:r.get::<_,i64>(7)?.to_string(),completed_ordinal:r.get::<_,i64>(8)?.to_string(),pending_ordinal:r.get::<_,Option<i64>>(9)?.map(|n|n.to_string()),error_code:r.get(10)?,quantity:r.get::<_,i64>(11)?.to_string(),minimum_price:crate::paper::contract_cents(r.get::<_,i64>(12)?),maximum_price:crate::paper::contract_cents(r.get::<_,i64>(13)?),starting_balance:r.get::<_,i64>(14)?.to_string(),fee_model:r.get(15)?,simulation_model:r.get(16)?,scenario_revision:r.get(17)?,go_utc_ms:r.get::<_,i64>(18)?.to_string(),history_revision:r.get::<_,i64>(19)?.to_string(),start_uuid:r.get(20)?,pending_holdings:r.get(21)?,recovery:None,daily_risk:None,current_risk_block:None,auto_transition:r.get(22)?,transition_market:r.get(23)?
         })).map_err(paper_storage).and_then(|mut summary| {
             summary.recovery = self.paper_recovery(run_id, None)?;
@@ -716,7 +752,7 @@ impl Recorder {
                 .and_then(|(go, at)| go.checked_add(at))
                 .ok_or_else(|| crate::paper::Failure::new("range"))?;
             if summary.control_state == "active" {
-                summary.current_risk_block = self.connection.query_row(
+                summary.current_risk_block = self.connection.query_row_cached(
                 "SELECT json_extract(summary,'$.current_risk_block') FROM paper_markets
                  WHERE run_id=?1 AND participated=1 AND open_utc_ms<=?2 AND close_utc_ms>?2",
                 params![run_id, utc], |row| row.get::<_,Option<String>>(0),
@@ -734,7 +770,7 @@ impl Recorder {
         run: i64,
         market: Option<i64>,
     ) -> Result<Option<crate::paper::Recovery>, crate::paper::Failure> {
-        self.connection.query_row("SELECT a.paper_market_id,m.source_market_id,a.side,a.quantity,a.state,a.filled_quantity,(SELECT coalesce(sum(x.filled_quantity),0) FROM paper_attempts x WHERE x.paper_market_id=a.paper_market_id AND x.state IN ('full','partial')),a.interrupted FROM paper_attempts a JOIN paper_markets m USING(run_id,paper_market_id) WHERE a.run_id=?1 AND (?2 IS NULL OR a.paper_market_id=?2) AND (a.interrupted IS NOT NULL OR a.state IN ('intent','dispatched','unknown')) ORDER BY a.state IN ('intent','dispatched','unknown') DESC,a.attempt_id DESC LIMIT 1",params![run,market],|r|Ok(crate::paper::Recovery {
+        self.connection.query_row_cached("SELECT a.paper_market_id,m.source_market_id,a.side,a.quantity,a.state,a.filled_quantity,(SELECT coalesce(sum(x.filled_quantity),0) FROM paper_attempts x WHERE x.paper_market_id=a.paper_market_id AND x.state IN ('full','partial')),a.interrupted FROM paper_attempts a JOIN paper_markets m USING(run_id,paper_market_id) WHERE a.run_id=?1 AND (?2 IS NULL OR a.paper_market_id=?2) AND (a.interrupted IS NOT NULL OR a.state IN ('intent','dispatched','unknown')) ORDER BY a.state IN ('intent','dispatched','unknown') DESC,a.attempt_id DESC LIMIT 1",params![run,market],|r|Ok(crate::paper::Recovery {
             paper_market_id:r.get::<_,i64>(0)?.to_string(),source_market_id:r.get(1)?,side:r.get(2)?,requested_quantity:r.get::<_,i64>(3)?.to_string(),state:r.get(4)?,filled_quantity:r.get::<_,i64>(5)?.to_string(),confirmed_quantity:r.get::<_,i64>(6)?.to_string(),interrupted:r.get(7)?
         })).optional().map_err(paper_storage)
     }
@@ -876,7 +912,7 @@ impl Recorder {
             return Err(Failure::new("range"));
         }
         let tx = self.connection.transaction().map_err(paper_storage)?;
-        let (state,last,saved,pending,revision,frontier):(String,i64,Option<String>,Option<i64>,Option<i64>,i64)=tx.query_row("SELECT control_state,completed_ordinal,completed_receipt,pending_ordinal,completed_revision,virtual_frontier_ms FROM paper_runs WHERE run_id=?1",[run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).map_err(paper_storage)?;
+        let (state,last,saved,pending,revision,frontier):(String,i64,Option<String>,Option<i64>,Option<i64>,i64)=tx.query_row_cached("SELECT control_state,completed_ordinal,completed_receipt,pending_ordinal,completed_revision,virtual_frontier_ms FROM paper_runs WHERE run_id=?1",[run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).map_err(paper_storage)?;
         if state == "stopped" {
             return Err(Failure::new("stopped_context"));
         }
@@ -900,16 +936,32 @@ impl Recorder {
             None
         };
         if let Some(code) = fence {
-            tx.execute("UPDATE paper_runs SET control_state='stopped',error_code=?2,revision=revision+1 WHERE run_id=?1",params![run,code]).map_err(paper_storage)?;
+            tx.execute_cached("UPDATE paper_runs SET control_state='stopped',error_code=?2,revision=revision+1 WHERE run_id=?1",params![run,code]).map_err(paper_storage)?;
             tx.commit().map_err(paper_storage)?;
             return Err(Failure::new(code));
         }
         if at < frontier {
             return Err(Failure::new("range"));
         }
-        tx.execute("UPDATE paper_runs SET pending_ordinal=?2,pending_receipt=?3,revision=revision+1 WHERE run_id=?1",params![run,ordinal,receipt]).map_err(paper_storage)?;
+        tx.execute_cached("UPDATE paper_runs SET pending_ordinal=?2,pending_receipt=?3,revision=revision+1 WHERE run_id=?1",params![run,ordinal,receipt]).map_err(paper_storage)?;
         tx.commit().map_err(paper_storage)?;
         Ok(None)
+    }
+
+    /// Paper money only: with `false`, commits are written but not synced until the next
+    /// checkpoint or synced commit, so a power cut can lose the newest paper inputs and never
+    /// corrupts the journal. Every other writer keeps the strict settings `open` verified.
+    pub(crate) fn set_sync_each_commit(&self, on: bool) -> Result<(), crate::paper::Failure> {
+        self.connection
+            .pragma_update(None, "synchronous", if on { "FULL" } else { "NORMAL" })
+            .map_err(paper_storage)
+    }
+    #[cfg(test)]
+    pub(crate) fn sync_each_commit(&self) -> bool {
+        self.connection
+            .query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+            == 2
     }
 
     pub(crate) fn paper_complete_input(
@@ -925,7 +977,7 @@ impl Recorder {
         let frontier =
             i64::try_from(input.virtual_ms).map_err(|_| crate::paper::Failure::new("range"))?;
         let tx = self.connection.transaction().map_err(paper_storage)?;
-        let changed=tx.execute("UPDATE paper_runs SET completed_ordinal=pending_ordinal,completed_receipt=pending_receipt,completed_result='complete',completed_revision=revision+1,pending_ordinal=NULL,pending_receipt=NULL,virtual_frontier_ms=?4,last_evaluated_through_ms=?5,control_state=CASE WHEN ?6='stopped' AND EXISTS(SELECT 1 FROM paper_attempts WHERE run_id=?1 AND state IN ('intent','dispatched','unknown')) THEN 'unresolved' ELSE ?6 END,revision=revision+1 WHERE run_id=?1 AND pending_ordinal=?2 AND pending_receipt=?3 AND virtual_frontier_ms<=?4 AND last_evaluated_through_ms<=?5 AND ?5<=?4",params![run,ordinal,receipt,frontier,evaluated,state]).map_err(paper_storage)?;
+        let changed=tx.execute_cached("UPDATE paper_runs SET completed_ordinal=pending_ordinal,completed_receipt=pending_receipt,completed_result='complete',completed_revision=revision+1,pending_ordinal=NULL,pending_receipt=NULL,virtual_frontier_ms=?4,last_evaluated_through_ms=?5,control_state=CASE WHEN ?6='stopped' AND EXISTS(SELECT 1 FROM paper_attempts WHERE run_id=?1 AND state IN ('intent','dispatched','unknown')) THEN 'unresolved' ELSE ?6 END,revision=revision+1 WHERE run_id=?1 AND pending_ordinal=?2 AND pending_receipt=?3 AND virtual_frontier_ms<=?4 AND last_evaluated_through_ms<=?5 AND ?5<=?4",params![run,ordinal,receipt,frontier,evaluated,state]).map_err(paper_storage)?;
         if changed != 1 {
             return Err(crate::paper::Failure::new("unconfirmed"));
         }
@@ -1251,7 +1303,7 @@ impl Recorder {
         &self,
         run: Option<i64>,
     ) -> Result<Vec<(i64, i64, String)>, crate::paper::Failure> {
-        let mut statement = self.connection.prepare("SELECT run_id,attempt_id,state FROM paper_attempts WHERE state IN ('intent','dispatched','unknown') AND (?1 IS NULL OR run_id=?1) ORDER BY attempt_id").map_err(paper_storage)?;
+        let mut statement = self.connection.prepare_cached("SELECT run_id,attempt_id,state FROM paper_attempts WHERE state IN ('intent','dispatched','unknown') AND (?1 IS NULL OR run_id=?1) ORDER BY attempt_id").map_err(paper_storage)?;
         statement
             .query_map([run], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .map_err(paper_storage)?
@@ -1376,7 +1428,7 @@ impl Recorder {
         use crate::paper::Failure;
         let tx = self.connection.transaction().map_err(paper_storage)?;
         let market: i64 = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT paper_market_id FROM paper_markets WHERE run_id=?1 AND source_market_id=?2",
                 params![run, source],
                 |r| r.get(0),
@@ -1404,7 +1456,7 @@ impl Recorder {
             let at = i64::try_from(checkpoint.at_ms).map_err(|_| Failure::new("range"))?;
             let transaction =
                 i64::try_from(checkpoint.transaction).map_err(|_| Failure::new("range"))?;
-            let recorded = tx.execute("INSERT INTO paper_evidence(run_id,paper_market_id,evidence_key,first_virtual_ms,last_virtual_ms,first_transaction,last_transaction,first_witness,latest_witness) VALUES(?1,?2,?3,?4,?4,?5,?5,?6,?6) ON CONFLICT(paper_market_id,evidence_key) DO UPDATE SET repetitions=repetitions WHERE first_witness=excluded.first_witness",params![run,market,key,at,transaction,witness]).map_err(evidence_error)?;
+            let recorded = tx.execute_cached("INSERT INTO paper_evidence(run_id,paper_market_id,evidence_key,first_virtual_ms,last_virtual_ms,first_transaction,last_transaction,first_witness,latest_witness) VALUES(?1,?2,?3,?4,?4,?5,?5,?6,?6) ON CONFLICT(paper_market_id,evidence_key) DO UPDATE SET repetitions=repetitions WHERE first_witness=excluded.first_witness",params![run,market,key,at,transaction,witness]).map_err(evidence_error)?;
             if recorded != 1 {
                 return Err(Failure::new("input_conflict"));
             }
@@ -1435,14 +1487,14 @@ impl Recorder {
             let qualified = decision.leaves.iter().any(|leaf| {
                 leaf.qualified_side.is_some() && witness.option_id.as_ref() == Some(&leaf.option_id)
             });
-            tx.execute("INSERT INTO paper_evidence(run_id,paper_market_id,evidence_key,first_virtual_ms,last_virtual_ms,first_transaction,last_transaction,first_witness,latest_witness,first_qualified_witness) VALUES(?1,?2,?3,?4,?4,?5,?5,?6,?6,CASE WHEN ?7 THEN ?6 END) ON CONFLICT(paper_market_id,evidence_key) DO UPDATE SET last_virtual_ms=max(last_virtual_ms,excluded.last_virtual_ms),last_transaction=max(last_transaction,excluded.last_transaction),repetitions=repetitions+1,latest_witness=excluded.latest_witness,first_qualified_witness=coalesce(first_qualified_witness,excluded.first_qualified_witness)",params![run,market,key,at,transaction,encoded,qualified]).map_err(evidence_error)?;
+            tx.execute_cached("INSERT INTO paper_evidence(run_id,paper_market_id,evidence_key,first_virtual_ms,last_virtual_ms,first_transaction,last_transaction,first_witness,latest_witness,first_qualified_witness) VALUES(?1,?2,?3,?4,?4,?5,?5,?6,?6,CASE WHEN ?7 THEN ?6 END) ON CONFLICT(paper_market_id,evidence_key) DO UPDATE SET last_virtual_ms=max(last_virtual_ms,excluded.last_virtual_ms),last_transaction=max(last_transaction,excluded.last_transaction),repetitions=repetitions+1,latest_witness=excluded.latest_witness,first_qualified_witness=coalesce(first_qualified_witness,excluded.first_qualified_witness)",params![run,market,key,at,transaction,encoded,qualified]).map_err(evidence_error)?;
         }
         let primary = &decision.witnesses[0];
         let leaf = decision
             .leaves
             .iter()
             .find(|leaf| primary.option_id.as_ref() == Some(&leaf.option_id));
-        let (quantity,minimum,maximum,cash,confirmed,configured):(i64,i64,i64,i64,i64,bool)=tx.query_row(
+        let (quantity,minimum,maximum,cash,confirmed,configured):(i64,i64,i64,i64,i64,bool)=tx.query_row_cached(
             "SELECT quantity-coalesce(a.filled,0),minimum_price,maximum_price,cash-reserved,
              coalesce(a.filled,0),EXISTS(SELECT 1 FROM run_risk WHERE run_id=?1)
              FROM paper_runs LEFT JOIN (SELECT sum(filled_quantity) AS filled FROM paper_attempts
@@ -1468,7 +1520,7 @@ impl Recorder {
             .transpose()?;
         let check=serde_json::json!({"evaluated_at_ms":decision.evaluated_through_ms.to_string(),"offered_price":offered.map(|price|price.to_string()),"minimum_price":paper::contract_cents(minimum),"maximum_price":paper::contract_cents(maximum),"available_funds":cash.to_string(),"required_debit":required_debit.map(|debit|debit.to_string())}).to_string();
         let witness = serde_json::to_string(primary).map_err(|_| Failure::new("resource_limit"))?;
-        tx.execute("UPDATE paper_markets SET summary=json_set(summary,'$.primary_witness',json(?3),'$.purchase_check',json(?4),'$.more_evidence',json(?5)),evidence_revision=evidence_revision+1 WHERE run_id=?1 AND paper_market_id=?2",params![run,market,witness,check,if decision.more_evidence {"true"}else{"false"}]).map_err(paper_storage)?;
+        tx.execute_cached("UPDATE paper_markets SET summary=json_set(summary,'$.primary_witness',json(?3),'$.purchase_check',json(?4),'$.more_evidence',json(?5)),evidence_revision=evidence_revision+1 WHERE run_id=?1 AND paper_market_id=?2",params![run,market,witness,check,if decision.more_evidence {"true"}else{"false"}]).map_err(paper_storage)?;
         tx.commit().map_err(paper_storage)
     }
 
@@ -1479,7 +1531,7 @@ impl Recorder {
         reason: &str,
         qualified: bool,
     ) -> Result<(), crate::paper::Failure> {
-        self.connection.execute(
+        self.connection.execute_cached(
             "UPDATE paper_markets SET summary=CASE
                  WHEN ?4 AND ?3 IN ('insufficient_funds','daily_budget','funds_unavailable','price',
                                     'evidence_mismatch','objective_blocked','unavailable_evidence','purchases_paused')
@@ -1622,6 +1674,7 @@ impl Recorder {
                 params![run, entry.source_market_id, at, encoded],
             )
             .map_err(paper_storage)?;
+            self.deferred.set(true);
             return tx.commit().map_err(paper_storage);
         }
         tx.execute(
@@ -1662,8 +1715,11 @@ impl Recorder {
         at: i64,
     ) -> Result<(), crate::paper::Failure> {
         use crate::paper::{Failure, SettlementManifestEntry};
+        if !self.deferred.get() {
+            return Ok(());
+        }
         let entries = {
-            let mut statement = self.connection.prepare(
+            let mut statement = self.connection.prepare_cached(
                 "SELECT r.run_id,m.source_market_id,r.settlement_manifest,r.virtual_frontier_ms,json_extract(m.summary,'$.deferred_entry')
                  FROM paper_markets m JOIN paper_runs r USING(run_id)
                  WHERE (?1 IS NULL OR r.run_id=?1) AND json_extract(m.summary,'$.deferred_final_ms') IS NOT NULL
@@ -1695,6 +1751,16 @@ impl Recorder {
             };
             self.paper_settle(run, &entry, at.max(frontier))?;
         }
+        let remaining = self
+            .connection
+            .query_row_cached(
+                "SELECT EXISTS(SELECT 1 FROM paper_markets
+                 WHERE json_extract(summary,'$.deferred_final_ms') IS NOT NULL)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(paper_storage)?;
+        self.deferred.set(remaining);
         Ok(())
     }
 
@@ -1705,7 +1771,7 @@ impl Recorder {
         run: i64,
         source: &str,
     ) -> Result<(u64, Option<crate::strategy::Side>, bool, bool), crate::paper::Failure> {
-        let (confirmed,low,high,attempted,unresolved):(i64,Option<String>,Option<String>,bool,bool)=self.connection.query_row("SELECT coalesce(sum(a.filled_quantity) FILTER (WHERE a.state IN ('full','partial')),0),min(a.side) FILTER (WHERE a.state IN ('full','partial')),max(a.side) FILTER (WHERE a.state IN ('full','partial')),count(a.attempt_id)>0,EXISTS(SELECT 1 FROM paper_attempts x WHERE x.run_id=?1 AND x.state IN ('intent','dispatched','unknown')) FROM paper_markets m LEFT JOIN paper_attempts a USING(run_id,paper_market_id) WHERE m.run_id=?1 AND m.source_market_id=?2",params![run,source],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).map_err(paper_storage)?;
+        let (confirmed,low,high,attempted,unresolved):(i64,Option<String>,Option<String>,bool,bool)=self.connection.query_row_cached("SELECT coalesce(sum(a.filled_quantity) FILTER (WHERE a.state IN ('full','partial')),0),min(a.side) FILTER (WHERE a.state IN ('full','partial')),max(a.side) FILTER (WHERE a.state IN ('full','partial')),count(a.attempt_id)>0,EXISTS(SELECT 1 FROM paper_attempts x WHERE x.run_id=?1 AND x.state IN ('intent','dispatched','unknown')) FROM paper_markets m LEFT JOIN paper_attempts a USING(run_id,paper_market_id) WHERE m.run_id=?1 AND m.source_market_id=?2",params![run,source],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).map_err(paper_storage)?;
         if low != high {
             return Err(paper_storage(rusqlite::Error::InvalidQuery));
         }
@@ -1766,7 +1832,7 @@ impl Recorder {
         &self,
         run: i64,
     ) -> Result<bool, crate::paper::Failure> {
-        self.connection.query_row("SELECT EXISTS(SELECT 1 FROM paper_attempts WHERE run_id=?1 AND state IN ('intent','dispatched','unknown'))", [run], |row| row.get(0)).map_err(paper_storage)
+        self.connection.query_row_cached("SELECT EXISTS(SELECT 1 FROM paper_attempts WHERE run_id=?1 AND state IN ('intent','dispatched','unknown'))", [run], |row| row.get(0)).map_err(paper_storage)
     }
 
     /// Settles a stopped run's confirmed holdings from its manifest or, for an observed run, from
@@ -1836,7 +1902,7 @@ impl Recorder {
         run: i64,
     ) -> Result<Option<String>, crate::paper::Failure> {
         self.connection
-            .query_row(
+            .query_row_cached(
                 "SELECT completed_revision FROM paper_runs WHERE run_id=?1",
                 [run],
                 |r| r.get::<_, Option<i64>>(0),
@@ -1856,7 +1922,7 @@ impl Recorder {
         }
         let id: Option<i64> = self
             .connection
-            .query_row("SELECT max(run_id) FROM paper_runs", [], |r| r.get(0))
+            .query_row_cached("SELECT max(run_id) FROM paper_runs", [], |r| r.get(0))
             .map_err(paper_storage)?;
         id.map(|id| self.paper_summary(id)).transpose()
     }

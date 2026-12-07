@@ -1275,6 +1275,64 @@ fn capacity_and_late_boundaries_cannot_reset_a_monitored_window() {
 }
 
 #[test]
+fn market_measurements_count_toward_observed_rollover_capacity() {
+    let inputs: Vec<_> = (0..21)
+        .map(|i| serde_json::json!({"id":format!("ask_{i}"),"source":"kalshi","instrument":"current_contract","field":"buyable_ask","unit":"contract_cents","side":"selected_side"}))
+        .collect();
+    // Three markets need 126 raw bindings, but the six selected-side measurements
+    // push the evaluator over its 128 combined catalog entries.
+    let text = serde_json::json!({
+        "format": 2, "name": "Market measurement rollover", "inputs": inputs,
+        "measurements": [{"id":"average","operation":"rolling_average","of":{"reference":"ask_0"},"lookback_seconds":1}],
+        "purchase_options":[{"id":"buy","side":{"type":"fixed","side":"yes"},"when":{"type":"compare","left":{"reference":"average"},"comparison":"less_than","right":{"value":"30","unit":"contract_cents"}}}]
+    }).to_string();
+    for missed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+        let mut start = observed(&engine);
+        start.strategy_version_id = save(&engine, &text);
+        let mut driver = Driver::from_start(&engine, start);
+        // Discover the market already in progress at Go. It occupies catalog space even
+        // though paper cannot join it, and it closes just after Go in this fixture.
+        driver.source(
+            0,
+            src::SourceEvent::RegisterMarket {
+                token: driver.context.tokens[src::Stream::Metadata as usize],
+                descriptor: rules::MarketDescriptor {
+                    series_id: "btc15m".into(),
+                    market_id: "KXBTC15M-OBS-before-go".into(),
+                    contract_id: "contract-before-go".into(),
+                    open_ms: 1 - WINDOW as i64,
+                    close_ms: 1,
+                },
+                bindings: vec![],
+                capabilities: vec![],
+            },
+        );
+        register(&mut driver, 0, 0);
+        let epoch = driver.context.epoch_ms;
+        driver.input(1, Payload::Advance);
+        if missed {
+            driver.input(open(0) + 1, Payload::Advance);
+        } else {
+            driver.source(
+                open(0),
+                src::SourceEvent::Boundary {
+                    market_id: market(0),
+                },
+            );
+        }
+        register(&mut driver, open(0) + 1, 1);
+        assert!(driver.context.epoch_ms > epoch);
+        assert_eq!(participated(&engine, driver.context.run_id, 0), !missed);
+        assert_eq!(
+            driver.summary.control_state,
+            if missed { "waiting" } else { "active" }
+        );
+    }
+}
+
+#[test]
 fn observed_latch_survives_required_history_warming_again_after_a_gap() {
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
@@ -1617,4 +1675,68 @@ fn a_continuous_run_rolls_over_at_midnight_and_rotates_after_twelve_hours() {
         .find(|m| m.source_market_id == market(1))
         .unwrap();
     assert_eq!(first.winning_side.as_deref(), Some("no"));
+}
+
+/// Evidence whose statuses did not change is rewritten once a second, not on every quote. A rule
+/// that holds but cannot buy (here the price setting blocks it) is not a purchase candidate.
+#[test]
+fn unchanged_evidence_is_refreshed_once_a_second() {
+    for blocked in [false, true] {
+        unchanged_evidence_refresh(blocked);
+    }
+}
+fn unchanged_evidence_refresh(blocked: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+    let mut start = observed(&engine);
+    if blocked {
+        start.strategy_version_id = save(
+            &engine,
+            r#"{"format":2,"name":"Blocked","inputs":[{"id":"ask","source":"kalshi","instrument":"current_contract","field":"buyable_ask","unit":"contract_cents","side":"selected_side"}],"purchase_options":[{"id":"buy","side":{"type":"fixed","side":"yes"},"when":{"type":"compare","left":{"reference":"ask"},"comparison":"at_most","right":{"value":"50","unit":"contract_cents"}}}]}"#,
+        );
+        start.settings.maximum_price = price("20");
+    }
+    let mut driver = Driver::from_start(&engine, start);
+    driver.source(
+        0,
+        src::SourceEvent::Connection {
+            provider: src::Provider::Kalshi,
+            token: driver.context.tokens[src::Stream::Book as usize],
+            state: src::Connection::Open,
+        },
+    );
+    register(&mut driver, 0, 0);
+    asks(&mut driver, 0, 0, "35", "70", None);
+    register(&mut driver, open(0) + 1000, 1);
+    asks(&mut driver, open(1) - 2000, 1, "35", "70", None);
+    driver.source(
+        open(1),
+        src::SourceEvent::Boundary {
+            market_id: market(1),
+        },
+    );
+    let run = driver.context.run_id;
+    let written = |engine: &Engine| -> u64 {
+        let history = engine.paper_history(Some(run), None).unwrap();
+        let entered = history
+            .markets
+            .iter()
+            .find(|m| m.source_market_id == market(1))
+            .unwrap();
+        let id = entered.paper_market_id.parse().unwrap();
+        let page = engine.paper_evidence(run, id, None).unwrap();
+        page.evidence
+            .iter()
+            .map(|e| e.repetitions.parse::<u64>().unwrap())
+            .sum()
+    };
+    asks(&mut driver, open(1) + 1000, 1, "35", "70", Some(1));
+    let first = written(&engine);
+    assert!(first > 0);
+    asks(&mut driver, open(1) + 1100, 1, "36", "70", Some(2));
+    assert_eq!(written(&engine), first);
+    asks(&mut driver, open(1) + 2000, 1, "35", "70", Some(3));
+    assert!(written(&engine) > first);
+    let history = engine.paper_history(Some(run), None).unwrap();
+    assert!(history.markets.iter().all(|m| m.filled_quantity.is_none()));
 }

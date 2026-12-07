@@ -1,4 +1,4 @@
-use super::{Recorder, paper_storage};
+use super::{Cached, Recorder, paper_storage};
 use crate::paper::{DailyLimits, DailyRisk, Failure, objective_bound};
 use crate::strategy::Decimal;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -55,7 +55,7 @@ impl Policy {
     }
 
     fn pending(self, db: &Connection) -> Result<(i64, i64), Failure> {
-        db.query_row(
+        db.query_row_cached(
             "SELECT coalesce(sum(a.cost+a.fee) FILTER (WHERE a.state IN ('full','partial')),0),
                     coalesce(sum(a.reserved) FILTER (WHERE a.state IN ('intent','dispatched','unknown')),0)
              FROM run_risk r JOIN paper_attempts a USING(run_id)
@@ -67,7 +67,7 @@ impl Policy {
     }
 
     fn settled(self, db: &Connection, day: i64) -> Result<i64, Failure> {
-        db.query_row(
+        db.query_row_cached(
             "SELECT coalesce(sum(s.net),0) FROM paper_settlements s
              JOIN run_risk r USING(run_id) WHERE r.scope=?1 AND s.close_day=?2",
             params![self.scope, day],

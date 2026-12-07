@@ -415,21 +415,26 @@ pub fn dispatch(
                     .iter()
                     .map(|m| (m.0.clone(), go + m.2 as i64))
                     .collect();
-                let frame = state
+                if pending.is_empty() {
+                    state.check_cursor = None;
+                    break Vec::new();
+                }
+                let Some(frame) = state
                     .observe
                     .as_ref()
                     .and_then(|observe| observe(Some(&wanted)))
-                    .filter(|frame| frame.open[strategy::Source::Kalshi as usize]);
-                // Results are read from Kalshi: without it a pending holding cannot settle.
-                let Some(frame) = frame.filter(|_| !pending.is_empty()) else {
-                    if pending.is_empty() {
-                        state.check_cursor = None;
-                        break Vec::new();
-                    }
+                else {
                     return Err(Failure::new("kalshi_disconnected"));
                 };
+                // Results are read over HTTP: one already read settles even while Kalshi's live
+                // stream is down; a later check looks again for the rest.
+                let connected = frame.open[strategy::Source::Kalshi as usize];
                 let results = settlements(&pending, &frame.results, at, go);
+                if results.is_empty() && !connected {
+                    return Err(Failure::new("kalshi_disconnected"));
+                }
                 if results.len() == pending.len()
+                    || !connected
                     || Instant::now() >= deadline
                     || state.stop.load(Ordering::SeqCst)
                 {
@@ -2034,13 +2039,19 @@ pub fn paper_run(
     // The last market's result is published after its close: ask for it as the window's Check
     // remaining outcomes does, so the printed summary is final.
     let settle_by = Instant::now() + SETTLE_LIMIT;
+    let mut refused = None;
     while clean(&summary)
         && summary["run"]["pending_holdings"] == true
         && Instant::now() < settle_by
     {
         match paper(Request::CheckSettlement { run_id }) {
-            Ok(reply) => summary["run"] = reply["run"].clone(),
-            Err(e) if matches!(e.code, "run_active" | "kalshi_disconnected") => (),
+            Ok(reply) => {
+                summary["run"] = reply["run"].clone();
+                refused = None;
+            }
+            Err(e) if matches!(e.code, "run_active" | "kalshi_disconnected") => {
+                refused = Some(e.code)
+            }
             Err(e) => return Err(failed(e)),
         }
         thread::sleep(RUN_POLL);
@@ -2068,8 +2079,13 @@ pub fn paper_run(
     println!("{report}");
     if clean(&summary) {
         return Err(format!(
-            "paper run {run_id} stopped, but its last market's result was not out after {} minutes",
-            SETTLE_LIMIT.as_secs() / 60
+            "paper run {run_id} stopped, but its last market's result was not out after {} minutes: {}",
+            SETTLE_LIMIT.as_secs() / 60,
+            match refused {
+                Some("kalshi_disconnected") => "Kalshi not connected",
+                Some(_) => "the run had not ended",
+                None => "Kalshi had not published it",
+            }
         ));
     }
     Err(format!(
@@ -4954,12 +4970,56 @@ mod tests {
         );
         let error = result.unwrap_err();
         assert!(
-            error.contains("last market's result was not out"),
+            error.ends_with("result was not out after 0 minutes: Kalshi had not published it"),
             "{error}"
         );
         let run = engine.as_ref().unwrap().paper_latest().unwrap().unwrap();
         assert_eq!(run.control_state, "stopped");
         assert!(run.pending_holdings);
+    }
+    /// `observe` with Kalshi's live stream down from read `from` on, as the live run's source
+    /// reported it at the close (issue #99); results read over HTTP still arrive.
+    fn offline(from: u64, observe: Observe) -> Observe {
+        let reads = std::sync::atomic::AtomicU64::new(0);
+        Arc::new(move |wanted: Option<&[Wanted]>| {
+            let read = reads.fetch_add(1, Ordering::SeqCst) + 1;
+            observe(wanted).map(|mut frame| {
+                frame.open[strategy::Source::Kalshi as usize] &= read < from;
+                frame
+            })
+        })
+    }
+    /// Kalshi's stream drops before the close. Its result, read over HTTP, still settles the
+    /// holding; without one, the command says it was waiting on Kalshi.
+    #[test]
+    fn paper_run_settles_with_kalshi_down_or_says_it_waited_on_kalshi() {
+        let text = yes_at_most_50();
+        for result in [18, u64::MAX] {
+            let workspace = Workspace::new();
+            let engine = Engine::open(workspace.0.join("session.sqlite")).map(Arc::new);
+            let (outcome, _, _) = headless(
+                &engine,
+                &workspace.0,
+                [&text, RUN_SETTINGS],
+                offline(16, moving(result)),
+                |_| Ok(()),
+                None,
+                0,
+            );
+            let run = engine.as_ref().unwrap().paper_latest().unwrap().unwrap();
+            assert_eq!(run.control_state, "stopped");
+            if result == 18 {
+                let report = outcome.unwrap();
+                assert_eq!(report["summary"]["run"]["pending_holdings"], false);
+                let market = &report["history"][0]["page"]["markets"][0];
+                assert_eq!(market["filled_quantity"], "1");
+                assert!(!market["settled_net"].is_null());
+            } else {
+                let error = outcome.unwrap_err();
+                assert!(error.ends_with(": Kalshi not connected"), "{error}");
+                assert!(run.pending_holdings);
+            }
+        }
     }
     /// Go naming the same disconnected source past the limit ends the wait with one line.
     #[test]

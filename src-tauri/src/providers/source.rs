@@ -3507,7 +3507,20 @@ async fn run_metadata(
                                 },
                                 terminal: true,
                             });
-                            return std::future::pending::<Result<(), Failure>>().await;
+                            // Market data has stopped for good; closed holdings still need
+                            // their results, read over HTTP.
+                            loop {
+                                let view = latest.borrow().clone();
+                                if let Some(view) = view {
+                                    read_one_result(transport, &mut stop, &fence, &view).await?;
+                                }
+                                wait(
+                                    &mut stop,
+                                    Instant::now() + Duration::from_secs(2),
+                                    Duration::from_secs(1),
+                                )
+                                .await?;
+                            }
                         }
                     }
                 }
@@ -4452,6 +4465,96 @@ mod tests {
                 .all(|m| !m.verified)
         );
         assert_eq!(after.epoch_utc_ms, 0);
+    }
+    /// A fatal metadata error stops market data for good, but a closed holding's result is still
+    /// read (issue #99: the live run's last result was never seen).
+    #[tokio::test]
+    async fn a_fatal_metadata_error_still_reads_closed_holdings_results() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let transport = Arc::new(transport::Transport::controlled(
+            listener.local_addr().unwrap(),
+        ));
+        let mut worker = SourceWorker::prepare_display(transport.memory().clone()).unwrap();
+        worker.epoch_utc_ms -= worker.epoch_utc_ms % 1000;
+        let epoch = worker.epoch_utc_ms;
+        let clock = (worker.epoch, epoch);
+        let peer = tokio::spawn(async move {
+            while let Ok(Ok((mut socket, _))) =
+                tokio::time::timeout(Duration::from_secs(20), listener.accept()).await
+            {
+                let mut request = Vec::new();
+                let mut chunk = [0; 1024];
+                while !request.ends_with(b"\r\n\r\n") {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    assert!(n > 0 && request.len() < 8192);
+                    request.extend_from_slice(&chunk[..n]);
+                }
+                let text = String::from_utf8(request).unwrap();
+                let body = if text.contains("/markets/KXBTC15M-OLD ") {
+                    format!(
+                        r#"{{"market":{{"ticker":"KXBTC15M-OLD","close_time":"{}","status":"finalized","result":"yes"}}}}"#,
+                        iso(epoch - 60_000)
+                    )
+                } else {
+                    // Every metadata read gets a reply it cannot decode: a fatal error.
+                    "{}".to_owned()
+                };
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        let mut owner = Coordinator::new();
+        let handle = owner.start_sources(worker).unwrap();
+        handle.enable(0, true).unwrap();
+        let prepared = handle.clone();
+        tokio::task::spawn_blocking(move || {
+            prepared.show_connection(Provider::Kalshi, metten_engine::sources::Connection::Open)?;
+            prepared.prepare_fixture_markets()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let read = |wanted: Option<&[(String, i64)]>| {
+            handle.latest.borrow().clone().unwrap().paper_frame(wanted)
+        };
+        read(Some(&[("KXBTC15M-OLD".to_owned(), epoch - 60_000)])).unwrap();
+        let (latest, command) = (handle.latest.clone(), handle.command.clone());
+        let (stop, stopped) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let mut validated = false;
+            run_metadata(
+                &transport,
+                latest,
+                command,
+                Fence::new(),
+                stopped,
+                clock,
+                &mut validated,
+            )
+            .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !read(None).is_ok_and(|frame| !frame.results.is_empty()) {
+            assert!(Instant::now() < deadline, "the result was not read");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            handle.latest.borrow().as_ref().unwrap().blocked
+                [metten_engine::sources::Stream::Metadata as usize]
+        );
+        stop.send_replace(true);
+        let _ = tokio::time::timeout(SHUTDOWN, task).await.unwrap();
+        owner.shutdown(Instant::now() + SHUTDOWN).await.unwrap();
+        peer.abort();
     }
     #[tokio::test]
     async fn startup_checks_survive_recoverable_discovery_failure() {

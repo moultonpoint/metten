@@ -1155,9 +1155,11 @@ impl Recorder {
     }
 
     pub(crate) fn paper_stop_all(&mut self) -> Result<(), crate::paper::Failure> {
-        if let Some(j) = self.journal.take() {
-            write_journal(&self.connection, &j)?;
+        // Kept until written: a failed Quit can be retried.
+        if let Some(j) = &self.journal {
+            write_journal(&self.connection, j)?;
         }
+        self.journal = None;
         let active: bool = self
             .connection
             .query_row(

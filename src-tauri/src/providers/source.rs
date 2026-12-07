@@ -118,6 +118,8 @@ pub struct Paper {
     lost: [bool; 6],
     /// View fences for rollovers or scoped absence, without a lost paper stream.
     view_revocations: [u64; 6],
+    /// The stream counters the last read that took changes reported.
+    read_epochs: Option<[u64; 6]>,
     /// While an observed run reads changes: the buffer's reservation and the last read.
     listening: Option<(Arc<tokio::sync::OwnedSemaphorePermit>, Instant)>,
     /// Wakes the thread that last read changes as soon as new ones are queued.
@@ -173,6 +175,7 @@ impl Paper {
         self.listening = None;
         self.clear_changes();
         self.lost = [false; 6];
+        self.read_epochs = None;
     }
     fn clear_changes(&mut self) {
         self.changes.clear();
@@ -1716,6 +1719,14 @@ impl SourceView {
             // A new subscription starts from current facts, not the previous reader's loss.
             paper.reset_reader();
         }
+        // Each stream's restart counter, net of view rollovers.
+        let epochs = |paper: &Paper| {
+            STREAMS.map(|s| {
+                self.gates[s as usize]
+                    .load(Ordering::SeqCst)
+                    .wrapping_sub(paper.view_revocations[s as usize])
+            })
+        };
         let deferred = |paper: &mut Paper| -> Result<crate::paper::Frame, Failure> {
             let mut frame = crate::paper::Frame {
                 deferred: true,
@@ -1732,6 +1743,8 @@ impl SourceView {
                     if paper.listening.is_none() {
                         paper.lose_all("no memory for the read queue");
                     }
+                    // A restart before the first draining read must still count as one.
+                    paper.read_epochs = Some(epochs(paper));
                 }
                 frame.reader = Some(self.paper_reader(paper)?);
             }
@@ -1857,11 +1870,7 @@ impl SourceView {
                 open(Source::Kraken, Stream::Kraken),
             ],
             heard_utc: paper.heard.map(|h| h.filter(|ms| *ms <= now).map(utc)),
-            epochs: STREAMS.map(|s| {
-                self.gates[s as usize]
-                    .load(Ordering::SeqCst)
-                    .wrapping_sub(paper.view_revocations[s as usize])
-            }),
+            epochs: epochs(&paper),
             markets,
             seeds,
             results: paper
@@ -1916,6 +1925,15 @@ impl SourceView {
             if frame.lost[stream] {
                 continue;
             }
+            // Still held when its stream's counter moved, so it may predate that restart: the run
+            // treats the move as a loss and must not take this as a later quote.
+            if receipt > now
+                && paper
+                    .read_epochs
+                    .is_some_and(|old| old[stream] != frame.epochs[stream])
+            {
+                continue;
+            }
             if receipt <= now {
                 // A Coinbase trade is not a confirmation; only its heartbeat is (decision 7).
                 if stream != Stream::Coinbase as usize {
@@ -1927,6 +1945,7 @@ impl SourceView {
             }
         }
         paper.changes = retained;
+        paper.read_epochs = Some(frame.epochs);
         let book = Stream::Book as usize;
         if frame.lost[book] {
             paper.quiet_book_receipts.clear();
@@ -4117,6 +4136,108 @@ mod tests {
             [coinbase]
         );
         drop(listening);
+    }
+    #[test]
+    fn a_change_held_across_a_stream_restart_is_not_delivered_later() {
+        use metten_engine::sources::Stream;
+        let mut worker = paper_worker();
+        worker.epoch = Instant::now() - Duration::from_secs(1);
+        worker.epoch_utc_ms -= 1000;
+        let (receipt, accepted) = PaperReceipt::begin(&worker.paper).unwrap();
+        let at = accepted.duration_since(worker.epoch).as_millis() as u64;
+        let view = worker.snapshot(at + 100).unwrap();
+        let listening = view.paper_frame(Some(&[])).unwrap();
+        let book = Stream::Book as usize;
+        let coinbase = Stream::Coinbase as usize;
+        {
+            let mut paper = worker.paper.lock().unwrap();
+            paper.changes.push((at, book, vec![]));
+            paper.changes.push((at, coinbase, vec![]));
+        }
+        let held = view.paper_frame(Some(&[])).unwrap();
+        assert!(held.changes.is_empty());
+        revoke_gates(&worker.gates, &[Stream::Book]).unwrap();
+        let restarted = worker.snapshot(at + 100).unwrap();
+        let moved = restarted.paper_frame(Some(&[])).unwrap();
+        assert!(!moved.lost[book]);
+        assert_ne!(moved.epochs[book], held.epochs[book]);
+        drop(receipt);
+        let resumed = restarted.paper_frame(Some(&[])).unwrap();
+        assert_eq!(
+            resumed
+                .changes
+                .iter()
+                .map(|(_, stream, _)| *stream)
+                .collect::<Vec<_>>(),
+            [coinbase]
+        );
+        // A rollover moves the gate and its view revocation together: continuity, so a change
+        // held across it is still delivered.
+        let (receipt, accepted) = PaperReceipt::begin(&worker.paper).unwrap();
+        let later = accepted.duration_since(worker.epoch).as_millis() as u64 + 200;
+        worker
+            .paper
+            .lock()
+            .unwrap()
+            .changes
+            .push((later, book, vec![]));
+        assert!(restarted.paper_frame(Some(&[])).unwrap().changes.is_empty());
+        {
+            let mut paper = worker.paper.lock().unwrap();
+            revoke_gates(&worker.gates, &MARKET_STREAMS).unwrap();
+            for stream in MARKET_STREAMS {
+                paper.view_revocations[stream as usize] += 1;
+            }
+        }
+        let rolled = worker.snapshot(later + 100).unwrap();
+        assert!(rolled.paper_frame(Some(&[])).unwrap().changes.is_empty());
+        drop(receipt);
+        let delivered = rolled.paper_frame(Some(&[])).unwrap();
+        assert_eq!(
+            delivered
+                .changes
+                .iter()
+                .map(|(_, stream, _)| *stream)
+                .collect::<Vec<_>>(),
+            [book]
+        );
+        // A finished reader's counters do not carry into the next run's first read, and a deferred
+        // first read takes its own: a change held across a restart before the first draining read
+        // is dropped, and one held across no restart is delivered.
+        drop((listening, held, moved, resumed, delivered));
+        // Past the clock the earlier reads reached; the receipt below holds the reads there.
+        let next = worker.paper.lock().unwrap().through + 1_000;
+        let (receipt, _) = PaperReceipt::begin(&worker.paper).unwrap();
+        // A receipt at the worker's first millisecond defers the read.
+        worker
+            .paper
+            .lock()
+            .unwrap()
+            .pending
+            .insert(u64::MAX, worker.epoch);
+        let view = worker.snapshot(next + 100).unwrap();
+        let first = view.paper_frame(Some(&[])).unwrap();
+        assert!(first.deferred);
+        {
+            let mut paper = worker.paper.lock().unwrap();
+            paper.pending.remove(&u64::MAX);
+            paper.changes.push((next, book, vec![]));
+            paper.changes.push((next, coinbase, vec![]));
+        }
+        revoke_gates(&worker.gates, &[Stream::Book]).unwrap();
+        let view = worker.snapshot(next + 100).unwrap();
+        assert!(view.paper_frame(Some(&[])).unwrap().changes.is_empty());
+        drop(receipt);
+        let drained = view.paper_frame(Some(&[])).unwrap();
+        assert_eq!(
+            drained
+                .changes
+                .iter()
+                .map(|(_, stream, _)| *stream)
+                .collect::<Vec<_>>(),
+            [coinbase]
+        );
+        drop(first);
     }
     /// The reader's own read registers its thread; the running source owner's next publication
     /// after a change is queued wakes it before the heartbeat.

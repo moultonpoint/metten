@@ -2359,7 +2359,6 @@ struct ConditionCursor {
     readiness_raw: usize,
     readiness_bad: bool,
     readiness_done: bool,
-    resetting: bool,
     plan: usize,
     side: usize,
     node: usize,
@@ -2735,6 +2734,8 @@ pub struct Evaluator {
     leaf_plans: Vec<LeafPlan>,
     action_changed: bool,
     wait_for_data_at_open: bool,
+    /// Observed paper: every required input was ready at the last evaluation. Rules do not wait
+    /// for it (each waits for what it reads); only an automatic live transition does.
     observed_ready: bool,
     #[cfg(test)]
     fail_after_mutation: bool,
@@ -2966,6 +2967,9 @@ impl Evaluator {
     }
     pub(crate) fn wait_for_data_at_open(&mut self) {
         self.wait_for_data_at_open = true;
+    }
+    pub(crate) fn all_inputs_ready(&self) -> bool {
+        !self.wait_for_data_at_open || self.observed_ready
     }
     pub(crate) fn current_market(&self) -> Option<&str> {
         self.market.as_deref().filter(|id| {
@@ -3688,9 +3692,7 @@ impl Evaluator {
                 }
                 if p.output.is_none() {
                     p.output_objective = objective.clone();
-                    let phase = if self.market.is_some()
-                        && (!self.wait_for_data_at_open || self.observed_ready)
-                    {
+                    let phase = if self.market.is_some() {
                         "Active"
                     } else if self.market.is_none() && self.ready_at.is_some() {
                         "Ready — waiting for next market"
@@ -4591,65 +4593,37 @@ impl Evaluator {
         batch: &AdvanceBatch,
     ) -> bool {
         fixed_work(1);
-        if self.wait_for_data_at_open && self.market.is_some() {
-            if !cursor.readiness_done {
-                if !cursor.readiness_bad
-                    && let Some(raw) = self.raw.get(cursor.readiness_raw)
-                {
-                    inspect_entry(raw);
-                    cursor.readiness_raw += 1;
-                    let relevant = match &raw.descriptor.scope {
-                        BindingScope::Underlying => true,
-                        BindingScope::Market { market_id }
-                        | BindingScope::Contract { market_id, .. } => {
-                            Some(market_id.as_str()) == self.market.as_deref()
-                        }
-                    };
-                    if relevant {
-                        tree_work(self.strategy.requirements.startup_ms.len(), false);
-                        let history = self
-                            .strategy
-                            .requirements
-                            .startup_ms
-                            .get(&raw.descriptor.input_id)
-                            .copied()
-                            .unwrap_or(0);
-                        cursor.readiness_bad |= raw.value.is_none()
-                            || raw.valid_until <= self.frontier
-                            || raw.covered_cells < history;
+        if self.wait_for_data_at_open && self.market.is_some() && !cursor.readiness_done {
+            if !cursor.readiness_bad
+                && let Some(raw) = self.raw.get(cursor.readiness_raw)
+            {
+                inspect_entry(raw);
+                cursor.readiness_raw += 1;
+                let relevant = match &raw.descriptor.scope {
+                    BindingScope::Underlying => true,
+                    BindingScope::Market { market_id }
+                    | BindingScope::Contract { market_id, .. } => {
+                        Some(market_id.as_str()) == self.market.as_deref()
                     }
-                    return false;
+                };
+                if relevant {
+                    tree_work(self.strategy.requirements.startup_ms.len(), false);
+                    let history = self
+                        .strategy
+                        .requirements
+                        .startup_ms
+                        .get(&raw.descriptor.input_id)
+                        .copied()
+                        .unwrap_or(0);
+                    cursor.readiness_bad |= raw.value.is_none()
+                        || raw.valid_until <= self.frontier
+                        || raw.covered_cells < history;
                 }
-                // Raw startup coverage includes cumulative history; arithmetic stays branch-local.
-                cursor.readiness_done = true;
-                cursor.resetting = self.observed_ready && cursor.readiness_bad;
-                let ready = !cursor.readiness_bad;
-                self.action_changed |= self.observed_ready != ready;
-                self.observed_ready = ready;
+                return false;
             }
-            if cursor.resetting {
-                // Preserve latched checkpoints; an unfinished hold/crossing cannot span missing data.
-                tree_work(self.temporal.len(), true);
-                if self.temporal.pop_first().is_some() {
-                    return false;
-                }
-                tree_work(self.truths.len(), true);
-                if self.truths.pop_first().is_some() {
-                    return false;
-                }
-                tree_work(self.continuities.len(), true);
-                if self.continuities.pop_first().is_some() {
-                    return false;
-                }
-                tree_work(self.samples.len(), true);
-                if self.samples.pop_first().is_some() {
-                    return false;
-                }
-                cursor.resetting = false;
-            }
-            if !self.observed_ready {
-                return true;
-            }
+            // Raw startup coverage includes cumulative history; arithmetic stays branch-local.
+            cursor.readiness_done = true;
+            self.observed_ready = !cursor.readiness_bad;
         }
         if self.market.is_none() || cursor.plan == self.condition_plans.len() {
             if let Some(o) = objective
@@ -5076,7 +5050,6 @@ impl Evaluator {
             if let Some(objective) = objective
                 && self.objective_valid(objective)
                 && objective.safeguards.allowed
-                && (!self.wait_for_data_at_open || self.observed_ready)
                 && objective.confirmed_quantity < objective.requested_quantity
                 && !matches!(
                     objective.attempt_state,

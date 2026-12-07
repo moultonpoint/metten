@@ -236,6 +236,8 @@ struct Shared {
     /// Published with `paper_context`: retired scheduled markets, so admission can tell a late
     /// result from a source loss without locking the run.
     paper_retired: Vec<String>,
+    /// Published with `paper_context`: observation numbers a quote sent again may keep.
+    paper_observations: Vec<(u32, u64)>,
     #[cfg(test)]
     pause_recording_barrier: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     #[cfg(test)]
@@ -334,6 +336,7 @@ impl Engine {
             paper_summary: initial_paper,
             paper_context: None,
             paper_retired: Vec::new(),
+            paper_observations: Vec::new(),
             #[cfg(test)]
             pause_recording_barrier: None,
             #[cfg(test)]
@@ -434,6 +437,7 @@ impl Engine {
                                 {
                                     shared.paper_context = reply.context;
                                     shared.paper_retired = reply.retired.clone();
+                                    shared.paper_observations = reply.observations.clone();
                                 }
                                 shared.paper_summary = Some(summary);
                             }
@@ -828,6 +832,7 @@ impl Engine {
             }
             if let paper::Job::Input(input, _) = &job {
                 input.canonical()?;
+                input.resent(&state.paper_observations)?;
             }
             if let paper::Job::Start(start, _) = &job {
                 start.validate()?;
@@ -1188,6 +1193,91 @@ mod tests {
                         .all(|(_, pending)| *pending == Some(first + 3) || pending.is_none())
                 );
             }
+        }
+    }
+
+    /// Issue #99 step 4: only observed paper lets an initialized book keep the binding's
+    /// observation number. Live and synthetic runs still accept only 0, refused at admission.
+    #[test]
+    fn live_and_synthetic_runs_accept_only_zero_on_an_initialized_book() {
+        for live in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+            let mut start = learning_paper_start(&engine);
+            start.settings.limits = Some(DailyLimits {
+                maximum_loss: 100 * DOLLAR,
+                profit_target: None,
+                resume_next_day: false,
+            });
+            let reply = if live {
+                engine.fixture_live_start(start)
+            } else {
+                engine.paper_start(start)
+            }
+            .unwrap();
+            let mut driver = Driver {
+                engine: &engine,
+                context: reply.context.unwrap(),
+                ordinal: 0,
+                summary: reply.summary,
+            };
+            // The NO ask of the next market now holds observation 1.
+            driver.prepare();
+            let resent = |driver: &Driver, number: u64| {
+                let book = driver.book(100_000_000);
+                Input {
+                    context: driver.context,
+                    ordinal: driver.ordinal + 1,
+                    virtual_ms: 62000,
+                    payload: Payload::SourceBook {
+                        envelope: src::Envelope {
+                            clock: src::Clock {
+                                at_ms: 62000,
+                                receipt_ms: 62000,
+                                received_through_ms: 62000,
+                                completed_frontier_ms: 61000,
+                            },
+                            provider_identity: None,
+                            provider_time_utc: None,
+                            event: src::SourceEvent::Update {
+                                stream: src::Stream::Book,
+                                token: driver.context.tokens[src::Stream::Book as usize],
+                                updates: vec![src::BindingUpdate {
+                                    binding: rules::BindingDescriptor {
+                                        binding_id: book.binding_id,
+                                        input_id: "selected_side_ask".into(),
+                                        scope: rules::BindingScope::Contract {
+                                            market_id: book.source_market_id.clone(),
+                                            contract_id: book.source_contract_id.clone(),
+                                            side: book.side,
+                                        },
+                                    },
+                                    unit: rules::RuleUnit::ContractCents,
+                                    value: Some(src::ValueUpdate::Initialize(book.ask)),
+                                    valid_until_ms: Some(book.valid_until_ms),
+                                }],
+                                coverage: vec![],
+                            },
+                        },
+                        books: vec![Book {
+                            source_generation: 0,
+                            value_transaction: 0,
+                            observation_number: number,
+                            accepted_ms: 62000,
+                            ..book
+                        }],
+                    },
+                }
+            };
+            assert_eq!(
+                engine.paper_input(resent(&driver, 1)).unwrap_err().code,
+                "unavailable_evidence",
+                "live {live}"
+            );
+            assert!(
+                engine.paper_input(resent(&driver, 0)).is_ok(),
+                "live {live}"
+            );
         }
     }
 

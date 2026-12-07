@@ -760,6 +760,8 @@ struct Observed {
     blocked: Vec<(String, u64)>,
     sent: Vec<Sent>,
     number: u64,
+    /// Each binding's last observation number, kept across a feed loss as the engine keeps it.
+    observed: std::collections::HashMap<u32, u64>,
     settled: Vec<String>,
     /// The page of unsettled holdings whose results are wanted, and where the next page starts.
     wanted: Vec<Wanted>,
@@ -816,6 +818,7 @@ impl Observed {
             blocked: Vec::new(),
             sent: Vec::new(),
             number: 0,
+            observed: Default::default(),
             settled: Vec::new(),
             wanted: Vec::new(),
             cursor: None,
@@ -832,6 +835,7 @@ impl Observed {
             self.metadata_state.clear();
             self.verified.clear();
             self.sent.clear();
+            self.observed.clear();
             self.catalog = driver.catalog(stop)?;
             self.markets.retain(|(ticker, ..)| {
                 self.catalog
@@ -1491,18 +1495,34 @@ impl Observed {
                         old.identity == value.identity
                     }
                 });
-                if same && previous.is_some_and(|old| old.lease > at) {
+                // A quote the source delivered (not a seed or a cached value) keeps the binding's
+                // last observation number, so it stays buyable after a loss.
+                let observed = (!seed)
+                    .then(|| self.observed.get(&binding.binding_id).copied())
+                    .flatten()
+                    .unwrap_or(0);
+                let current = previous.is_some_and(|old| old.lease > at);
+                // The same price, still current, but held only as a seeded or cached book.
+                let resent = same
+                    && current
+                    && observed > 0
+                    && previous.is_some_and(|old| {
+                        old.book
+                            .as_ref()
+                            .is_some_and(|book| book.observation_number != observed)
+                    });
+                if same && current && !resent {
                     continue;
                 }
-                let initialize =
-                    seed || previous.is_none() || previous.is_some_and(|old| old.lease <= at);
+                let initialize = seed || resent || !current;
                 let (update, number) = if initialize {
-                    (source::ValueUpdate::Initialize(price), 0)
+                    (source::ValueUpdate::Initialize(price), observed)
                 } else {
                     self.number = self
                         .number
                         .checked_add(1)
                         .ok_or_else(|| Failure::new("resource_limit"))?;
+                    self.observed.insert(binding.binding_id, self.number);
                     (
                         source::ValueUpdate::Observation {
                             number: self.number,
@@ -1553,7 +1573,7 @@ impl Observed {
                     value: price,
                     quantity: value.quantity,
                     identity: value.identity.clone(),
-                    since: if initialize {
+                    since: if initialize && !resent {
                         at
                     } else {
                         previous.unwrap().since
@@ -3097,6 +3117,84 @@ mod tests {
         );
     }
 
+    /// Buys YES at most 50 only from one minute after the opening.
+    fn yes_at_most_50_after_a_minute() -> String {
+        yes_at_most_50().replace(
+            r#""when""#,
+            r#""during":{"start_seconds":60,"end_seconds":900},"when""#,
+        )
+    }
+    /// An entered market whose YES ask was observed at 45 (not yet buyable), then a full book
+    /// queue: a Kalshi feed loss at `open(0) + 2000`, before the rule's window opens.
+    fn observed_ask_then_feed_loss() -> Live {
+        let capacity = crate::providers::PAPER_BOOK_CHANGES as u64;
+        let mut h = Live::new(Some(&yes_at_most_50_after_a_minute()));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (60, "100"), (40, "100"), 0);
+        h.read(open(0) - 1000);
+        h.read(open(0) + 200);
+        assert!(h.participated(0));
+        h.sources.book(0, (45, "100"), (40, "100"), open(0) + 500);
+        h.read(open(0) + 1000);
+        for n in 0..=capacity {
+            h.sources
+                .book(0, (45 + (n % 2) as u32, "100"), (40, "100"), open(0) + 1500);
+        }
+        h.read(open(0) + 2000);
+        assert_eq!(h.disconnects(), 1);
+        h
+    }
+    /// After a feed loss the source sends the same quote again, unchanged, at once or seconds
+    /// later: it is current and buyable once the rule is met, without waiting for it to change.
+    #[test]
+    fn an_unchanged_quote_resent_after_a_feed_loss_is_bought() {
+        for first in [50, 3000] {
+            let mut h = observed_ask_then_feed_loss();
+            h.sources
+                .book(0, (45, "100"), (40, "100"), open(0) + 2000 + first);
+            h.read(open(0) + 2000 + first);
+            h.hold(open(0) + 2000 + first, open(0) + 62_000, 3000, |s, at| {
+                s.book(0, (45, "100"), (40, "100"), at)
+            });
+            assert_eq!(h.disconnects(), 1);
+            assert_eq!(h.bought(0), ("10".into(), "1".into()), "{first}");
+            // Bought when the rule's window opens, on the quote sent again.
+            assert_eq!(
+                h.receipt(0).unwrap().attempt_virtual_ms,
+                Some((open(0) + 60_000).to_string()),
+                "{first}"
+            );
+        }
+    }
+    /// After a feed loss only the NO side is sent again: the YES quote from before the loss was
+    /// not delivered again, so it is never bought.
+    #[test]
+    fn a_quote_not_resent_after_a_feed_loss_is_not_bought() {
+        let mut h = observed_ask_then_feed_loss();
+        let ticker = ticker(0);
+        h.hold(open(0) + 2000, open(0) + 62_000, 3000, |s, at| {
+            s.seq[0] += 1;
+            let message = format!(
+                r#"{{"type":"orderbook_delta","sid":1,"seq":{},"msg":{{"market_ticker":"{ticker}","side":"yes","price_dollars":"0.{:02}","delta_fp":"1"}}}}"#,
+                s.seq[0],
+                10 + at % 7,
+            );
+            s.kalshi(&message, at);
+        });
+        assert_eq!(h.disconnects(), 1);
+        // The rule is fully met on the YES ask; only its book is not current evidence.
+        let receipt = h.receipt(0).unwrap();
+        let witness = receipt.primary_witness.unwrap();
+        assert_eq!(
+            (
+                witness["observed"].as_str(),
+                witness["root_status"].as_str()
+            ),
+            (Some("45"), Some("true"))
+        );
+        assert_eq!(receipt.reason, "evidence_mismatch");
+        assert_eq!(h.bought(0), ("0".into(), "0".into()));
+    }
     /// An order-book overflow reported in the read that crosses an opening is a Kalshi loss at
     /// that opening: its schedule is no longer verified there, so the market is not entered.
     #[test]
@@ -3968,8 +4066,13 @@ mod tests {
             h.sources.list(&[0, 1], None, 0);
             h.read(1000);
             h.read(open(0) + 200);
+            h.sources.book(0, (60, "100"), (40, "100"), open(0) + 500);
+            h.read(open(0) + 1000);
+            h.sources.book(0, (61, "100"), (39, "100"), open(0) + 1100);
+            h.read(open(0) + 1200);
+            assert!(!h.observed.observed.is_empty());
             let previous_epoch = h.driver.context.epoch_ms;
-            h.hold(open(0) + 200, open(1) - 60_000, 300_000, |_, _| ());
+            h.hold(open(0) + 1200, open(1) - 60_000, 300_000, |_, _| ());
             h.read(open(1) + if missed { 5500 } else { 200 });
             if missed {
                 h.sources.list(&[1, 2], None, open(1) + 6000);
@@ -3979,6 +4082,10 @@ mod tests {
                 h.driver.context.epoch_ms > previous_epoch,
                 "missed {missed}"
             );
+            // The driver resets on its next read. A rotated catalog may reuse binding ids, so no
+            // number survives for a resent quote.
+            h.read(open(1) + 7000);
+            assert!(h.observed.observed.is_empty(), "missed {missed}");
             assert_ne!(h.state(), "stopped", "missed {missed}");
             assert_eq!(h.participated(1), !missed);
             let ready = open(1) + 8000;

@@ -2164,7 +2164,7 @@ fn settle(
                 {
                     reconnected = Some(Instant::now());
                     eprintln!(
-                        "paper run {run_id}: Kalshi is down; connecting it again to read the result"
+                        "paper run {run_id}: Kalshi not connected; asking it to connect to read the result"
                     );
                     if let Err(why) = connect(strategy::Source::Kalshi) {
                         eprintln!("paper run {run_id}: {why}");
@@ -5252,19 +5252,28 @@ mod tests {
         })
     }
     /// Kalshi's stream drops before the close. Its result, read over HTTP, still settles the
-    /// holding; without one, the command says it was waiting on Kalshi.
+    /// holding; without one, the command says it was waiting on Kalshi. Connect is asked at most
+    /// once per 30 s, and one that fails does not end the wait.
     #[test]
     fn paper_run_settles_with_kalshi_down_or_says_it_waited_on_kalshi() {
         let text = yes_at_most_50();
         for result in [18, u64::MAX] {
             let workspace = Workspace::new();
             let engine = Engine::open(workspace.0.join("session.sqlite")).map(Arc::new);
-            let (outcome, _, _) = headless(
+            let mut calls = 0;
+            let (outcome, connected, _) = headless(
                 &engine,
                 &workspace.0,
                 [&text, RUN_SETTINGS],
                 offline(16, moving(result)),
-                |_| Ok(()),
+                |_| {
+                    calls += 1;
+                    if calls == 1 {
+                        Ok(())
+                    } else {
+                        Err("Kalshi unavailable".into())
+                    }
+                },
                 None,
                 0,
             );
@@ -5280,6 +5289,8 @@ mod tests {
                 let error = outcome.unwrap_err();
                 assert!(error.ends_with(": Kalshi not connected"), "{error}");
                 assert!(run.pending_holdings);
+                // Go's connect, then one reconnect across the whole wait.
+                assert_eq!(connected, [strategy::Source::Kalshi; 2]);
             }
         }
     }

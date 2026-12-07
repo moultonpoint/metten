@@ -93,6 +93,8 @@ pub struct Paper {
     markets: BTreeMap<String, (u64, crate::paper::FrameMarket)>,
     values: Vec<(u64, usize, crate::paper::FrameValue)>,
     pending: BTreeMap<u64, Instant>,
+    /// The last published read's time (worker ms): a later read never steps back behind it.
+    through: u64,
     receipt_id: u64,
     epoch_utc_ms: Option<i64>,
     reader: std::sync::Weak<PaperReader>,
@@ -321,6 +323,11 @@ impl SourceWorker {
             lease: None,
             paper: Arc::default(),
         })
+    }
+    /// A frame accepted by transport now and still decoding, until the returned value drops.
+    #[cfg(test)]
+    pub fn receiving(&self) -> impl Sized + use<> {
+        PaperReceipt::begin(&self.paper).unwrap().0
     }
     #[cfg(test)]
     pub fn tokens(&self) -> [metten_engine::sources::StreamToken; 6] {
@@ -1714,6 +1721,10 @@ impl SourceView {
             };
             now = now.min(through);
         }
+        // A frame received in a millisecond the last read already covered stays held at that read:
+        // a step back would read as a clock rebase and restart every stream.
+        now = now.max(paper.through);
+        paper.through = now;
         let utc = |ms: u64| {
             self.epoch_utc_ms
                 .saturating_add(i64::try_from(ms).unwrap_or(i64::MAX))

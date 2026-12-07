@@ -1198,15 +1198,23 @@ impl Observed {
             if lost[p] {
                 if self.open[p] {
                     // A lost stream was already logged by the source owner, with its reason.
-                    if !(0..6).any(|s| provider_of(s) == p && frame.lost[s]) {
-                        eprintln!(
-                            "paper feed lost: {provider:?} {}",
-                            if frame.open[named as usize] {
-                                "stream restarted"
-                            } else {
-                                "disconnected"
-                            }
-                        );
+                    if (0..6).all(|s| provider_of(s) != p || !frame.lost[s]) {
+                        if frame.open[named as usize] {
+                            // Name the streams whose source-owner counter moved.
+                            let moved = (0..6)
+                                .filter(|&s| {
+                                    provider_of(s) == p
+                                        && self.epochs.is_some_and(|old| old[s] != epochs[s])
+                                })
+                                .map(|s| format!("{:?}", source::STREAMS[s]))
+                                .collect::<Vec<_>>();
+                            eprintln!(
+                                "paper feed lost: {provider:?} {} stream restarted",
+                                moved.join("+")
+                            );
+                        } else {
+                            eprintln!("paper feed lost: {provider:?} disconnected");
+                        }
                     }
                     driver.event(
                         last,
@@ -3716,6 +3724,28 @@ mod tests {
     /// as initializations and misses an opening it sees late. A clock that steps back submits
     /// nothing and counts as a loss on the next read. The rebase itself is the source owner's
     /// (its loss flags are set here); everything else comes through the worker.
+    /// A message received just after a read, in a millisecond that read already covered, holds
+    /// the next read there. The live run (issue #99) restarted Kalshi on nearly every read when
+    /// that held read stepped the clock back.
+    #[test]
+    fn a_message_received_just_after_a_read_does_not_restart_the_feed() {
+        let mut h = Live::new(None);
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (35, "100"), (70, "100"), 0);
+        h.read(open(0) - 1000);
+        h.read(open(0) + 200);
+        assert!(h.participated(0));
+        for at in [1200, 2200, 3200] {
+            // The fixture's clock runs ahead of wall time, so any receipt now is already covered.
+            let decoding = h.sources.worker.receiving();
+            h.sources
+                .book(0, (35, "100"), (70, "100"), open(0) + at - 100);
+            h.read(open(0) + at);
+            drop(decoding);
+            h.read(open(0) + at + 500);
+        }
+        assert_eq!(h.disconnects(), 0);
+    }
     #[test]
     fn a_sleep_wake_rebase_restarts_feeds_and_misses_a_late_opening() {
         let mut h = Live::new(None);

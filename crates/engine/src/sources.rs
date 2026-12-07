@@ -649,6 +649,12 @@ impl SourceState {
             i < self.markets.len() && self.preparation(i, at_ms, coverage) == Preparation::Ready
         })
     }
+    /// Each binding's last accepted observation number.
+    pub(crate) fn observation_numbers(&self) -> impl Iterator<Item = (u32, u64)> + '_ {
+        self.bindings
+            .iter()
+            .map(|b| (b.descriptor.binding_id, b.number))
+    }
     pub(crate) fn admission(&self, at_ms: u64) -> Admission {
         if self.stopped {
             Admission::Blocked("stopped")

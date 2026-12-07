@@ -2039,3 +2039,92 @@ fn a_gap_in_its_own_input_resets_holds_crossings_counts_and_rolling_windows() {
 fn a_rule_reading_the_missing_input_waits_for_fresh_values() {
     assert_eq!(bought_after_a_coinbase_gap("current"), Some(10_000));
 }
+
+/// A YES ask sent again by initializing it: its book may carry 0 or exactly the observation
+/// number this run's source state holds for the binding (issue #99 step 4).
+fn initialized_ask(driver: &Driver, at: u64, number: u64) -> Input {
+    let ask = binding(driver, 0, rules::Side::Yes);
+    Input {
+        context: driver.context,
+        ordinal: driver.ordinal + 1,
+        virtual_ms: at,
+        payload: Payload::SourceBook {
+            envelope: src::Envelope {
+                clock: src::Clock {
+                    at_ms: at,
+                    receipt_ms: at,
+                    received_through_ms: at,
+                    completed_frontier_ms: driver
+                        .summary
+                        .last_evaluated_through_ms
+                        .parse()
+                        .unwrap(),
+                },
+                provider_identity: None,
+                provider_time_utc: None,
+                event: src::SourceEvent::Update {
+                    stream: src::Stream::Book,
+                    token: driver.context.tokens[src::Stream::Book as usize],
+                    updates: vec![src::BindingUpdate {
+                        binding: ask.clone(),
+                        unit: rules::RuleUnit::ContractCents,
+                        value: Some(src::ValueUpdate::Initialize(price("40"))),
+                        valid_until_ms: Some(at + 10_000),
+                    }],
+                    coverage: vec![],
+                },
+            },
+            books: vec![Book {
+                source_market_id: market(0),
+                source_contract_id: "contract-0".into(),
+                side: rules::Side::Yes,
+                binding_id: ask.binding_id,
+                source_generation: 0,
+                value_transaction: 0,
+                observation_number: number,
+                ask: price("40"),
+                available_millionths: 10_000_000,
+                accepted_ms: at,
+                valid_until_ms: at + 10_000,
+            }],
+        },
+    }
+}
+
+#[test]
+fn a_resent_quote_keeps_only_the_observation_number_the_engine_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+    let mut start = observed(&engine);
+    start.strategy_version_id = save(&engine, &waiting_rules(false, false, 900));
+    let mut driver = Driver::from_start(&engine, start);
+    wait_for_open(&mut driver, "60", true);
+    opening_reference(&mut driver, open(0) + 500);
+    asks(&mut driver, open(0) + 1000, 0, "60", "60", Some(3));
+    for wrong in [2, 4] {
+        let refused = engine
+            .paper_input(initialized_ask(&driver, open(0) + 2000, wrong))
+            .unwrap_err();
+        assert_eq!(refused.code, "unavailable_evidence", "{wrong}");
+    }
+    // Refused at admission as before: the run carries on.
+    assert_ne!(
+        engine
+            .paper_summary(driver.context.run_id)
+            .unwrap()
+            .control_state,
+        "stopped"
+    );
+    let accepted = initialized_ask(&driver, open(0) + 2000, 3);
+    driver.input(open(0) + 2000, accepted.payload);
+    let receipt = engine
+        .paper_history(Some(driver.context.run_id), None)
+        .unwrap()
+        .markets
+        .remove(0);
+    assert_eq!(receipt.filled_quantity.as_deref(), Some("10"));
+    assert_eq!(
+        receipt.attempt_virtual_ms,
+        Some((open(0) + 2000).to_string())
+    );
+}

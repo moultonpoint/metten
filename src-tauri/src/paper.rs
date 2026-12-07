@@ -757,6 +757,8 @@ struct Observed {
     blocked: Vec<(String, u64)>,
     sent: Vec<Sent>,
     number: u64,
+    /// Each binding's last observation number, kept across a feed loss as the engine keeps it.
+    observed: std::collections::HashMap<u32, u64>,
     settled: Vec<String>,
     /// The page of unsettled holdings whose results are wanted, and where the next page starts.
     wanted: Vec<Wanted>,
@@ -813,6 +815,7 @@ impl Observed {
             blocked: Vec::new(),
             sent: Vec::new(),
             number: 0,
+            observed: Default::default(),
             settled: Vec::new(),
             wanted: Vec::new(),
             cursor: None,
@@ -829,6 +832,7 @@ impl Observed {
             self.metadata_state.clear();
             self.verified.clear();
             self.sent.clear();
+            self.observed.clear();
             self.catalog = driver.catalog(stop)?;
             self.markets.retain(|(ticker, ..)| {
                 self.catalog
@@ -1486,18 +1490,34 @@ impl Observed {
                         old.identity == value.identity
                     }
                 });
-                if same && previous.is_some_and(|old| old.lease > at) {
+                // A quote the source delivered (not a seed or a cached value) keeps the binding's
+                // last observation number, so it stays buyable after a loss.
+                let observed = (!seed)
+                    .then(|| self.observed.get(&binding.binding_id).copied())
+                    .flatten()
+                    .unwrap_or(0);
+                let current = previous.is_some_and(|old| old.lease > at);
+                // The same price, still current, but held only as a seeded or cached book.
+                let resent = same
+                    && current
+                    && observed > 0
+                    && previous.is_some_and(|old| {
+                        old.book
+                            .as_ref()
+                            .is_some_and(|book| book.observation_number != observed)
+                    });
+                if same && current && !resent {
                     continue;
                 }
-                let initialize =
-                    seed || previous.is_none() || previous.is_some_and(|old| old.lease <= at);
+                let initialize = seed || resent || !current;
                 let (update, number) = if initialize {
-                    (source::ValueUpdate::Initialize(price), 0)
+                    (source::ValueUpdate::Initialize(price), observed)
                 } else {
                     self.number = self
                         .number
                         .checked_add(1)
                         .ok_or_else(|| Failure::new("resource_limit"))?;
+                    self.observed.insert(binding.binding_id, self.number);
                     (
                         source::ValueUpdate::Observation {
                             number: self.number,
@@ -1548,7 +1568,7 @@ impl Observed {
                     value: price,
                     quantity: value.quantity,
                     identity: value.identity.clone(),
-                    since: if initialize {
+                    since: if initialize && !resent {
                         at
                     } else {
                         previous.unwrap().since
@@ -3101,17 +3121,27 @@ mod tests {
         assert_eq!(h.disconnects(), 1);
         h
     }
-    /// After a feed loss the source sends the same quote again, unchanged: it is current and
-    /// buyable once the rule is met, without waiting for the price to change.
+    /// After a feed loss the source sends the same quote again, unchanged, at once or seconds
+    /// later: it is current and buyable once the rule is met, without waiting for it to change.
     #[test]
-    #[ignore = "issue #99 step 4 defect B: fails today (evidence_mismatch); the fix needs an engine input-contract change"]
     fn an_unchanged_quote_resent_after_a_feed_loss_is_bought() {
-        let mut h = observed_ask_then_feed_loss();
-        h.hold(open(0) + 2000, open(0) + 62_000, 3000, |s, at| {
-            s.book(0, (45, "100"), (40, "100"), at)
-        });
-        assert_eq!(h.disconnects(), 1);
-        assert_eq!(h.bought(0), ("10".into(), "1".into()));
+        for first in [50, 3000] {
+            let mut h = observed_ask_then_feed_loss();
+            h.sources
+                .book(0, (45, "100"), (40, "100"), open(0) + 2000 + first);
+            h.read(open(0) + 2000 + first);
+            h.hold(open(0) + 2000 + first, open(0) + 62_000, 3000, |s, at| {
+                s.book(0, (45, "100"), (40, "100"), at)
+            });
+            assert_eq!(h.disconnects(), 1);
+            assert_eq!(h.bought(0), ("10".into(), "1".into()), "{first}");
+            // Bought when the rule's window opens, on the quote sent again.
+            assert_eq!(
+                h.receipt(0).unwrap().attempt_virtual_ms,
+                Some((open(0) + 60_000).to_string()),
+                "{first}"
+            );
+        }
     }
     /// After a feed loss only the NO side is sent again: the YES quote from before the loss was
     /// not delivered again, so it is never bought.

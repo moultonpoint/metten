@@ -524,6 +524,8 @@ pub struct Reply {
     pub bindings: Vec<strategy::BindingDescriptor>,
     /// Scheduled markets the run's source state has retired, for classifying late results.
     pub(crate) retired: Vec<String>,
+    /// `Run::observations`, so admission refuses a wrong one without locking the run.
+    pub(crate) observations: Vec<(u32, u64)>,
 }
 
 #[derive(Default)]
@@ -701,6 +703,7 @@ impl Owner {
                                 completion_revision: recorder.paper_completion_revision(id)?,
                                 bindings: Vec::new(),
                                 retired: Vec::new(),
+                                observations: Vec::new(),
                             });
                         }
                         let run = prepared.ok_or_else(|| Failure::new("stopped_context"))?;
@@ -820,6 +823,7 @@ impl Owner {
                 effective_generation: f.generation,
                 completion_revision,
                 retired: self.run.as_ref().map_or_else(Vec::new, Run::retired),
+                observations: self.run.as_ref().map_or_else(Vec::new, Run::observations),
                 bindings: if include_bindings {
                     self.run
                         .as_ref()
@@ -988,6 +992,16 @@ impl Run {
             .map(|m| m.market_id.clone())
             .collect()
     }
+    /// Observed paper only: each binding's observation number a quote sent again may keep.
+    pub(crate) fn observations(&self) -> Vec<(u32, u64)> {
+        if self.live || self.start.scenario_revision != OBSERVED_REVISION {
+            return Vec::new();
+        }
+        self.sources
+            .observation_numbers()
+            .filter(|(_, number)| *number > 0)
+            .collect()
+    }
     fn input(
         &mut self,
         input: &Input,
@@ -1068,6 +1082,7 @@ impl Run {
             }
         }
         let canonical = input.canonical()?;
+        input.resent(&self.observations())?;
         let at = i64::try_from(input.virtual_ms).map_err(|_| Failure::new("range"))?;
         if let Payload::SourceBook { envelope, books } = &input.payload
             && let sources::SourceEvent::Update { updates, .. } = &envelope.event
@@ -1874,6 +1889,24 @@ impl Input {
             _ => false,
         }
     }
+    /// A book initialized with a non-zero observation number must name the number the run holds
+    /// for its binding (`Run::observations`): a quote sent again after a loss keeps it.
+    pub(crate) fn resent(&self, observations: &[(u32, u64)]) -> Result<(), Failure> {
+        if let Payload::SourceBook { envelope, books } = &self.payload
+            && let sources::SourceEvent::Update { updates, .. } = &envelope.event
+            && books.iter().any(|book| {
+                book.observation_number != 0
+                    && updates.iter().any(|update| {
+                        update.binding.binding_id == book.binding_id
+                            && matches!(update.value, Some(sources::ValueUpdate::Initialize(_)))
+                    })
+                    && !observations.contains(&(book.binding_id, book.observation_number))
+            })
+        {
+            return Err(Failure::new("unavailable_evidence"));
+        }
+        Ok(())
+    }
     pub(crate) fn canonical(&self) -> Result<String, Failure> {
         use serde_json::json;
         let invalid = || Failure::new("range");
@@ -1928,7 +1961,8 @@ impl Input {
                                 && update.unit == strategy::RuleUnit::ContractCents
                                 && update.valid_until_ms == Some(book.valid_until_ms)
                                 && match update.value {
-                                    Some(sources::ValueUpdate::Initialize(value)) => book.source_generation == 0 && book.value_transaction == 0 && book.accepted_ms == self.virtual_ms && book.observation_number == 0 && book.ask == value,
+                                    // A non-zero observation is checked against the run's own source state.
+                                    Some(sources::ValueUpdate::Initialize(value)) => book.source_generation == 0 && book.value_transaction == 0 && book.accepted_ms == self.virtual_ms && book.ask == value,
                                     Some(sources::ValueUpdate::Observation { number, value }) => book.source_generation == 0 && book.value_transaction == 0 && book.accepted_ms == self.virtual_ms && book.observation_number == number && book.ask == value,
                                     None => book.source_generation == self.context.generation && book.accepted_ms <= self.virtual_ms,
                                 }

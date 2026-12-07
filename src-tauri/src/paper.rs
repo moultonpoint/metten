@@ -2019,9 +2019,16 @@ pub fn paper_run(
                     eprintln!("paper run waiting: {}", e.code);
                     waiting = (e.code, Instant::now());
                 } else if waiting.1.elapsed() >= LATE_LIMIT {
+                    // Connected but quiet looks the same to Go: no usable data either way.
+                    let source = match e.code {
+                        "kalshi_disconnected" => "Kalshi",
+                        "brti_disconnected" => "BRTI",
+                        "coinbase_disconnected" => "Coinbase",
+                        "kraken_disconnected" => "Kraken",
+                        code => code,
+                    };
                     return Err(format!(
-                        "paper run not started: {} for {} s",
-                        e.code,
+                        "paper run not started: no usable data from {source} for {} s",
                         LATE_LIMIT.as_secs()
                     ));
                 }
@@ -3300,20 +3307,21 @@ mod tests {
     }
     /// A purchase window one second long, with no change and no lease renewal inside it, is
     /// evaluated at its start: the rule's deadline is an input of its own.
-    /// Kalshi delivered bursts of more than 64 trades within one read interval every few minutes
-    /// of the live run (issue #99), overflowing the trades queue. A run whose rules read no trade
-    /// keeps its quote and buys on it; one whose rule reads Kalshi trades counts the loss.
+    /// Kalshi delivers bursts of trades between two reads; the largest measured was 213 (issue
+    /// #99, fourth live run). A run whose rules read no trade keeps its quote through any burst; one
+    /// that reads Kalshi trades keeps it through the measured peak and loses the feed only when a
+    /// burst overflows the trades queue.
     #[test]
     fn a_trade_burst_costs_only_a_run_that_reads_trades() {
         let traded = r#"{"id":"traded","source":"kalshi","instrument":"current_contract","field":"last_trade","unit":"contract_cents","side":"yes"}"#;
-        for reads_trades in [false, true] {
+        for (reads_trades, burst) in [(false, 600), (true, 213), (true, 600)] {
             let inputs = if reads_trades {
                 format!("{},{traded}", ask_input("yes_ask", "yes"))
             } else {
                 ask_input("yes_ask", "yes")
             };
             let text = format!(
-                r#"{{"format":2,"name":"Window","inputs":[{inputs}],"purchase_options":[{{"id":"buy","during":{{"start_seconds":60,"end_seconds":61}},"side":{{"type":"fixed","side":"yes"}},"when":{}}}]}}"#,
+                r#"{{"format":2,"name":"Window","inputs":[{inputs}],"purchase_options":[{{"id":"buy","during":{{"start_seconds":31,"end_seconds":32}},"side":{{"type":"fixed","side":"yes"}},"when":{}}}]}}"#,
                 compare("yes_ask", "at_most", "50", "contract_cents"),
             );
             let mut h = Live::new(Some(&text));
@@ -3328,7 +3336,7 @@ mod tests {
             assert!(h.participated(0));
             let refresh = |s: &mut Sources, at| s.book(0, (40, "100"), (60, "100"), at);
             h.hold(open(0) + 200, open(0) + 30_000, 4000, refresh);
-            for n in 1..=70 {
+            for n in 1..=burst {
                 h.sources.kalshi(
                     &format!(
                         r#"{{"type":"trade","sid":2,"seq":{n},"msg":{{"market_ticker":"{}","trade_id":"t{n}","ts_ms":1,"yes_price_dollars":"0.40","no_price_dollars":"0.60"}}}}"#,
@@ -3338,10 +3346,15 @@ mod tests {
                 );
             }
             h.read(open(0) + 30_500);
-            h.hold(open(0) + 30_500, open(0) + 66_000, 4000, refresh);
-            assert_eq!(h.disconnects(), usize::from(reads_trades), "{reads_trades}");
-            if !reads_trades {
-                assert_eq!(h.bought(0), ("10".into(), "1".into()));
+            h.hold(open(0) + 30_500, open(0) + 36_000, 4000, refresh);
+            let lost = reads_trades && burst > 512;
+            assert_eq!(h.disconnects(), usize::from(lost), "{reads_trades} {burst}");
+            if !lost {
+                assert_eq!(
+                    h.bought(0),
+                    ("10".into(), "1".into()),
+                    "{reads_trades} {burst}"
+                );
             }
         }
     }
@@ -5162,7 +5175,7 @@ mod tests {
         assert_eq!(
             result.unwrap_err(),
             format!(
-                "paper run not started: kalshi_disconnected for {} s",
+                "paper run not started: no usable data from Kalshi for {} s",
                 LATE_LIMIT.as_secs()
             )
         );

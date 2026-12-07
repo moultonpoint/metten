@@ -1636,6 +1636,9 @@ fn a_continuous_run_rolls_over_at_midnight_and_rotates_after_twelve_hours() {
             .as_deref(),
         Some("daily_profit")
     );
+    // A daily stop blocks entry only: the run keeps going with no error.
+    assert_eq!(driver.summary.control_state, "active");
+    assert_eq!(driver.summary.error_code, None);
     prepared(&mut driver, 3);
     assert!(
         !participated(&engine, run, 3),

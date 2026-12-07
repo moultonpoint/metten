@@ -77,7 +77,9 @@ def run(app, timeout=30, grace=5):
     try:
         environment = {key: value for key, value in os.environ.items() if key not in {"METTEN_TEST_WORKSPACE", "METTEN_VERIFY_FD", "METTEN_SOURCES_CHECK"}}
         environment["RUST_BACKTRACE"] = "0"
-        process = subprocess.Popen([str(binary), "--paper-check", str(workspace)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment)
+        # Unbuffered: a STOP the child can no longer read fails at once instead of staying
+        # buffered for close() to resend (BrokenPipeError at cleanup).
+        process = subprocess.Popen([str(binary), "--paper-check", str(workspace)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment, bufsize=0)
         os.set_blocking(process.stdout.fileno(), False)
         selector.register(process.stdout, selectors.EVENT_READ)
         deadline = time.monotonic() + timeout

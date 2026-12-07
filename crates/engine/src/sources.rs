@@ -166,9 +166,6 @@ pub enum SourceEvent {
         token: StreamToken,
         state: Connection,
     },
-    BookGap {
-        token: StreamToken,
-    },
     Subscription {
         stream: Stream,
         token: StreamToken,
@@ -964,13 +961,6 @@ impl SourceState {
                     self.accepted(&mut effect, c.at_ms, &[], previous_ready)?;
                     Ok(effect)
                 }
-            }
-            SourceEvent::BookGap { token } => {
-                self.check_token(Stream::Book, token)?;
-                if self.connections[Provider::Kalshi as usize] != Connection::Open {
-                    return Err(failure("invalid_request"));
-                }
-                self.invalidate(Scope::Stream(Stream::Book), Unavailable::Gap, c.at_ms, None)
             }
             SourceEvent::Subscription {
                 stream,

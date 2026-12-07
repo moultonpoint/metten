@@ -1030,7 +1030,6 @@ impl Run {
                     },
                     *token,
                 )),
-                sources::SourceEvent::BookGap { token } => Some((sources::Stream::Book, *token)),
                 sources::SourceEvent::Subscription { stream, token, .. }
                 | sources::SourceEvent::Update { stream, token, .. } => Some((*stream, *token)),
                 sources::SourceEvent::Metadata { token, .. } => {
@@ -1504,10 +1503,10 @@ impl Run {
                 {
                     // Rewriting every evidence row on every quote dominated time and disk
                     // writes: unchanged statuses are refreshed once a second, and any change,
-                    // latch or purchasable option is recorded at once.
+                    // latch or purchase candidate is recorded at once.
                     let shape = shape(market, &decision);
                     let qualified = decision.leaves.iter().any(|l| l.qualified_side.is_some());
-                    let fresh = !qualified
+                    let fresh = decision.candidate.is_none()
                         && self.recorded.is_some_and(|(old, at)| {
                             old == shape && input.virtual_ms < at + EVIDENCE_REFRESH_MS
                         });
@@ -1861,10 +1860,6 @@ impl Input {
                 ..
             }) => *token == current.tokens[BOOK] && *state != sources::Connection::Open,
             Payload::Source(sources::Envelope {
-                event: sources::SourceEvent::BookGap { token },
-                ..
-            }) => *token == current.tokens[BOOK],
-            Payload::Source(sources::Envelope {
                 event:
                     sources::SourceEvent::Metadata {
                         token,
@@ -2012,7 +2007,6 @@ impl Input {
                     sources::SourceEvent::Connection {
                         provider, state, ..
                     } => json!(["connection", format!("{provider:?}"), format!("{state:?}")]),
-                    sources::SourceEvent::BookGap { .. } => json!(["book_gap"]),
                     sources::SourceEvent::Subscription { stream, state, .. } => {
                         json!(["subscription", format!("{stream:?}"), format!("{state:?}")])
                     }

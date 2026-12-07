@@ -14,6 +14,10 @@ Speak to the owner in plain English. Own routine engineering details; ask only a
 
 Preserve the root README as the GitHub project page. Do not create `.github/README.md`: GitHub displays it in preference to the root README. Document GitHub workflows in an existing guide or a differently named file.
 
+## Paper first
+
+Until [issue #99](https://github.com/moultonpoint/metten/issues/99) is closed, only work that serves #99 is in scope. Issues #12–#19 and #26 and dependency updates are parked. The window (UI) and real-money parts are frozen: not extended, not deleted. For this phase the pull request description is the only record: no verification records, drift reports or review-round logs.
+
 ## Agent skills
 
 For features, bug fixes, refactors, tests, tooling and code reviews, follow [the maintainability standard](docs/agents/maintainability.md). Keep the route from a requested change to its owner, contract and meaningful check short; justify added structure through a current requirement.

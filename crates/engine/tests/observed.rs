@@ -1677,12 +1677,26 @@ fn a_continuous_run_rolls_over_at_midnight_and_rotates_after_twelve_hours() {
     assert_eq!(first.winning_side.as_deref(), Some("no"));
 }
 
-/// Evidence whose statuses did not change is rewritten once a second, not on every quote.
+/// Evidence whose statuses did not change is rewritten once a second, not on every quote. A rule
+/// that holds but cannot buy (here the price setting blocks it) is not a purchase candidate.
 #[test]
 fn unchanged_evidence_is_refreshed_once_a_second() {
+    for blocked in [false, true] {
+        unchanged_evidence_refresh(blocked);
+    }
+}
+fn unchanged_evidence_refresh(blocked: bool) {
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
-    let mut driver = Driver::from_start(&engine, observed(&engine));
+    let mut start = observed(&engine);
+    if blocked {
+        start.strategy_version_id = save(
+            &engine,
+            r#"{"format":2,"name":"Blocked","inputs":[{"id":"ask","source":"kalshi","instrument":"current_contract","field":"buyable_ask","unit":"contract_cents","side":"selected_side"}],"purchase_options":[{"id":"buy","side":{"type":"fixed","side":"yes"},"when":{"type":"compare","left":{"reference":"ask"},"comparison":"at_most","right":{"value":"50","unit":"contract_cents"}}}]}"#,
+        );
+        start.settings.maximum_price = price("20");
+    }
+    let mut driver = Driver::from_start(&engine, start);
     driver.source(
         0,
         src::SourceEvent::Connection {
@@ -1723,4 +1737,6 @@ fn unchanged_evidence_is_refreshed_once_a_second() {
     assert_eq!(written(&engine), first);
     asks(&mut driver, open(1) + 2000, 1, "35", "70", Some(3));
     assert!(written(&engine) > first);
+    let history = engine.paper_history(Some(run), None).unwrap();
+    assert!(history.markets.iter().all(|m| m.filled_quantity.is_none()));
 }

@@ -214,9 +214,16 @@ impl Paper {
         {
             self.listening = None;
             self.clear_changes();
-            self.lost = [true; 6];
+            self.lose_all("reader silent for 10 s");
         }
         self.listening.is_some()
+    }
+    /// Every stream is lost for the run's next read; logged once per loss like `overflow`.
+    fn lose_all(&mut self, reason: &str) {
+        if self.lost != [true; 6] {
+            eprintln!("paper feed lost: all streams, {reason}");
+        }
+        self.lost = [true; 6];
     }
     /// Called after each publication, so the woken reader's horizon includes what was queued.
     fn wake_reader(&self) {
@@ -1667,7 +1674,7 @@ impl SourceView {
                         .ok()
                         .map(|charge| (Arc::new(charge), Instant::now()));
                     if paper.listening.is_none() {
-                        paper.lost = [true; 6];
+                        paper.lose_all("no memory for the read queue");
                     }
                 }
                 frame.reader = Some(self.paper_reader(paper)?);
@@ -1823,7 +1830,7 @@ impl SourceView {
         frame.charge = std::mem::replace(&mut paper.listening, next).map(|(charge, _)| charge);
         frame.lost = std::mem::take(&mut paper.lost);
         if paper.listening.is_none() {
-            paper.lost = [true; 6];
+            paper.lose_all("no memory for the read queue");
         }
         let mut retained = Vec::new();
         for (receipt, stream, values) in std::mem::take(&mut paper.changes) {
@@ -3944,11 +3951,21 @@ mod tests {
         );
         drop(listening);
     }
-    /// The reader's own read registers its thread; a queued change wakes it before the heartbeat.
-    #[test]
-    fn a_queued_change_wakes_the_thread_that_reads_paper() {
+    /// The reader's own read registers its thread; the running source owner's next publication
+    /// after a change is queued wakes it before the heartbeat.
+    #[tokio::test]
+    async fn a_queued_change_wakes_the_thread_that_reads_paper() {
         let worker = paper_worker();
-        let view = worker.snapshot(0).unwrap();
+        let paper = worker.paper.clone();
+        let mut owner = Coordinator::new();
+        let handle = owner.start_sources(worker).unwrap();
+        let mut latest = handle.latest.clone();
+        let view = latest
+            .wait_for(Option::is_some)
+            .await
+            .unwrap()
+            .clone()
+            .unwrap();
         let (registered, ready) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || {
             let frame = view.paper_frame(Some(&[])).unwrap();
@@ -3958,12 +3975,12 @@ mod tests {
             started.elapsed()
         });
         ready.recv().unwrap();
-        let mut paper = worker.paper.lock().unwrap();
-        paper.wake_reader();
-        paper.changes.push((0, 0, vec![]));
-        paper.wake_reader();
-        drop(paper);
-        assert!(reader.join().unwrap() < Duration::from_secs(5));
+        paper.lock().unwrap().changes.push((0, 0, vec![]));
+        let waited = tokio::task::spawn_blocking(move || reader.join().unwrap())
+            .await
+            .unwrap();
+        owner.shutdown(Instant::now() + SHUTDOWN).await.unwrap();
+        assert!(waited < Duration::from_secs(5));
     }
     #[test]
     fn quiet_book_receipts_confirm_only_through_the_processed_horizon() {

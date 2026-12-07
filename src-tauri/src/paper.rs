@@ -1167,19 +1167,24 @@ impl Observed {
         self.reset_if_rotated(driver, stop)?;
         let run = driver.context.run_id;
         let last = driver.virtual_ms;
-        // Kalshi revokes its market views just after each opening. Heard in the read that crosses
-        // an opening, that revocation is reported one read later, so the opening is still entered.
-        let epochs = match self.epochs {
-            Some(old)
-                if self
-                    .markets
-                    .iter()
-                    .any(|(_, open, _)| last < *open && *open <= at) =>
-            {
-                old
+        // Kalshi revokes its market views (book, trades, metadata) just after each opening. Heard
+        // in the read that crosses an opening, that revocation is reported one read later, so the
+        // opening is still entered. Every other stream's loss is reported at once.
+        let mut epochs = frame.epochs;
+        if let Some(old) = self.epochs
+            && self
+                .markets
+                .iter()
+                .any(|(_, open, _)| last < *open && *open <= at)
+        {
+            for stream in [
+                source::Stream::Book,
+                source::Stream::Trades,
+                source::Stream::Metadata,
+            ] {
+                epochs[stream as usize] = old[stream as usize];
             }
-            _ => frame.epochs,
-        };
+        }
         let mut lost = [false; 3];
         for (p, (provider, connection, named)) in PROVIDERS.into_iter().enumerate() {
             lost[p] = (self.open[p] && !frame.open[named as usize])
@@ -3427,6 +3432,40 @@ mod tests {
         h.sources.tick("91001", open(0) + 19_000);
         h.read(open(0) + 19_000);
         assert_eq!(h.bought(0), ("3".into(), "1".into()));
+    }
+    /// Only Kalshi's own rollover is deferred across an opening: BRTI withdrawn just before it is
+    /// a loss in the crossing read, and nothing is bought on the withdrawn value.
+    #[test]
+    fn brti_withdrawn_before_an_opening_is_lost_in_the_crossing_read() {
+        let text = rules(
+            &[
+                ask_input("yes_ask", "yes"),
+                underlying_input("brti", "brti", "index_value"),
+            ]
+            .join(","),
+            "",
+            "yes",
+            &[
+                compare("brti", "at_least", "90000", "usd_per_btc"),
+                compare("yes_ask", "at_most", "50", "contract_cents"),
+            ]
+            .join(","),
+        );
+        let mut h = Live::new(Some(&text));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (45, "3"), (55, "100"), 0);
+        h.sources.brti(0);
+        h.sources.tick("91000", 0);
+        h.read(open(0) - 1000);
+        h.sources.seq[1] += 1;
+        let withdrawn = format!(
+            r#"{{"type":"cfbenchmarks_value_indexlist","sid":2,"seq":{},"msg":{{"index_ids":[]}}}}"#,
+            h.sources.seq[1]
+        );
+        h.sources.kalshi(&withdrawn, open(0) - 300);
+        h.read(open(0) + 200);
+        assert_eq!(h.bought(0), ("0".into(), "0".into()));
+        assert_eq!(h.disconnects(), 1);
     }
     /// A strategy reading both `yes_ask` and `no_ask` receives both from one book change.
     #[test]

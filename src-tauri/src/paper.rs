@@ -1985,6 +1985,19 @@ pub fn paper_run(
     for source in sources {
         connect(source)?;
     }
+    // A holding the last run's wait left pending blocks every new start: settle it first.
+    let not_started = |e: Failure| format!("paper run not started: {}", e.code);
+    let mut latest = json!(engine.paper_latest().map_err(not_started)?);
+    if latest["control_state"] == "stopped" && latest["pending_holdings"] == true {
+        let id = positive_id(latest["run_id"].as_str().unwrap_or_default()).map_err(not_started)?;
+        if let Some(why) = settle(id, &mut latest, paper).map_err(not_started)? {
+            return Err(format!(
+                "paper run not started: run {id}'s holding is still pending after {} minutes: {why}",
+                SETTLE_LIMIT.as_secs() / 60
+            ));
+        }
+        eprintln!("paper run {id}'s holding settled");
+    }
     let mut waiting = ("", Instant::now());
     let run_id = loop {
         if let Some(reason) = refused() {
@@ -2008,7 +2021,10 @@ pub fn paper_run(
                 }
                 thread::sleep(RUN_POLL);
             }
-            Err(e) => return Err(format!("paper run not started: {}", e.code)),
+            Err(e) if e.code == "run_active" => {
+                return Err("paper run not started: an earlier run is unresolved, has a purchase still being checked or holds an unsettled result; review it in Metten's window".into());
+            }
+            Err(e) => return Err(not_started(e)),
         }
     };
     println!(
@@ -2038,26 +2054,13 @@ pub fn paper_run(
             && s["run"]["error_code"].is_null()
             && s["playback_error"].is_null()
     };
-    // The last market's result is published after its close: ask for it as the window's Check
-    // remaining outcomes does, so the printed summary is final.
-    let settle_by = Instant::now() + SETTLE_LIMIT;
-    let mut refused = None;
-    while clean(&summary)
-        && summary["run"]["pending_holdings"] == true
-        && Instant::now() < settle_by
-    {
-        match paper(Request::CheckSettlement { run_id }) {
-            Ok(reply) => {
-                summary["run"] = reply["run"].clone();
-                refused = None;
-            }
-            Err(e) if matches!(e.code, "run_active" | "kalshi_disconnected") => {
-                refused = Some(e.code)
-            }
-            Err(e) => return Err(failed(e)),
-        }
-        thread::sleep(RUN_POLL);
-    }
+    // The last market's result is published after its close: wait for it so the printed summary
+    // is final.
+    let waited = if clean(&summary) {
+        settle(run_id, &mut summary["run"], paper).map_err(failed)?
+    } else {
+        None
+    };
     let mut history = Vec::new();
     let mut before = None;
     loop {
@@ -2079,21 +2082,48 @@ pub fn paper_run(
         return Ok(report);
     }
     println!("{report}");
-    if clean(&summary) {
+    if let Some(why) = waited {
         return Err(format!(
-            "paper run {run_id} stopped, but its last market's result was not out after {} minutes: {}",
-            SETTLE_LIMIT.as_secs() / 60,
-            match refused {
-                Some("kalshi_disconnected") => "Kalshi not connected",
-                Some(_) => "the run had not ended",
-                None => "Kalshi had not published it",
-            }
+            "paper run {run_id} stopped, but its last market's result was not out after {} minutes: {why}",
+            SETTLE_LIMIT.as_secs() / 60
         ));
     }
     Err(format!(
         "paper run {run_id} ended {}: {} {}",
         summary["run"]["control_state"], summary["run"]["error_code"], summary["playback_error"]
     ))
+}
+
+/// Asks for stopped run `run_id`'s pending results as the window's Check remaining outcomes does,
+/// until `run` (its summary) holds none or `SETTLE_LIMIT` passes; then, what it was waiting on.
+fn settle(
+    run_id: i64,
+    run: &mut Value,
+    paper: &mut dyn FnMut(Request) -> Result<Value, Failure>,
+) -> Result<Option<&'static str>, Failure> {
+    let settle_by = Instant::now() + SETTLE_LIMIT;
+    let mut refused = None;
+    while run["pending_holdings"] == true {
+        if Instant::now() >= settle_by {
+            return Ok(Some(match refused {
+                Some("kalshi_disconnected") => "Kalshi not connected",
+                Some(_) => "the run had not ended",
+                None => "Kalshi had not published it",
+            }));
+        }
+        match paper(Request::CheckSettlement { run_id }) {
+            Ok(reply) => {
+                *run = reply["run"].clone();
+                refused = None;
+            }
+            Err(e) if matches!(e.code, "run_active" | "kalshi_disconnected") => {
+                refused = Some(e.code)
+            }
+            Err(e) => return Err(e),
+        }
+        thread::sleep(RUN_POLL);
+    }
+    Ok(None)
 }
 
 struct StopInput {
@@ -4978,6 +5008,45 @@ mod tests {
         let run = engine.as_ref().unwrap().paper_latest().unwrap().unwrap();
         assert_eq!(run.control_state, "stopped");
         assert!(run.pending_holdings);
+    }
+    /// A holding the last run's wait left pending blocks every new start, so the next command
+    /// asks for it first: settled, the new run starts; still pending, nothing starts.
+    #[test]
+    fn paper_run_settles_the_last_runs_pending_holding_before_go() {
+        let text = yes_at_most_50();
+        for result in [1, u64::MAX] {
+            let workspace = Workspace::new();
+            let engine = Engine::open(workspace.0.join("session.sqlite")).map(Arc::new);
+            let run = |observe| {
+                headless(
+                    &engine,
+                    &workspace.0,
+                    [&text, RUN_SETTINGS],
+                    observe,
+                    |_| Ok(()),
+                    None,
+                    0,
+                )
+            };
+            assert!(run(moving(u64::MAX)).0.is_err());
+            let (outcome, _, requests) = run(moving(result));
+            let engine = engine.as_ref().unwrap();
+            let first = engine.paper_summary(1).unwrap();
+            if result == 1 {
+                outcome.unwrap();
+                assert!(!first.pending_holdings);
+                assert_eq!(engine.paper_latest().unwrap().unwrap().run_id, "2");
+            } else {
+                let error = outcome.unwrap_err();
+                assert_eq!(
+                    error,
+                    "paper run not started: run 1's holding is still pending after 0 minutes: Kalshi had not published it"
+                );
+                assert!(first.pending_holdings);
+                assert_eq!(engine.paper_latest().unwrap().unwrap().run_id, "1");
+                assert!(!requests.iter().any(|r| r.starts_with("Start")));
+            }
+        }
     }
     /// `observe` with Kalshi's live stream down from read `from` on, as the live run's source
     /// reported it at the close (issue #99); results read over HTTP still arrive.

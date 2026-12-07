@@ -10,6 +10,7 @@ mod source;
 #[cfg(test)]
 mod tests;
 pub mod transport;
+pub(crate) use source::MARKET_STREAMS;
 #[cfg(test)]
 pub use source::PAPER_BOOK_CHANGES;
 use source::SourceCommand;

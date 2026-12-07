@@ -2,7 +2,7 @@
 use super::*;
 use std::collections::BTreeMap;
 
-const MARKET_STREAMS: [metten_engine::sources::Stream; 3] = [
+pub(crate) const MARKET_STREAMS: [metten_engine::sources::Stream; 3] = [
     metten_engine::sources::Stream::Book,
     metten_engine::sources::Stream::Trades,
     metten_engine::sources::Stream::Metadata,
@@ -1830,7 +1830,12 @@ impl SourceView {
         frame.charge = std::mem::replace(&mut paper.listening, next).map(|(charge, _)| charge);
         frame.lost = std::mem::take(&mut paper.lost);
         if paper.listening.is_none() {
-            paper.lose_all("no memory for the read queue");
+            // Logged once: a frame already all lost means the reservation failed last read too.
+            if frame.lost == [true; 6] {
+                paper.lost = [true; 6];
+            } else {
+                paper.lose_all("no memory for the read queue");
+            }
         }
         let mut retained = Vec::new();
         for (receipt, stream, values) in std::mem::take(&mut paper.changes) {

@@ -178,6 +178,7 @@ impl NativePaper {
                         let mut anchor =
                             (observed.go_utc + driver.virtual_ms as i64, Instant::now());
                         let mut wake: Option<Arc<crate::providers::IntakeWake>> = None;
+                        let mut silent = false;
                         while !stopped.load(Ordering::SeqCst)
                             && driver.summary.control_state != "stopped"
                         {
@@ -190,15 +191,22 @@ impl NativePaper {
                             let frame = match observe(Some(&observed.wanted)) {
                                 Some(frame) if !frame.deferred && frame.now_utc > anchor.0 => {
                                     anchor = (frame.now_utc, Instant::now());
-                                    frame
+                                    Some(frame)
                                 }
                                 Some(frame)
                                     if anchor.1.elapsed() < crate::providers::MAX_INTAKE_AGE =>
                                 {
-                                    frame
+                                    Some(frame)
                                 }
-                                _ => Frame::unavailable(anchor.0, anchor.1.elapsed()),
+                                _ => None,
                             };
+                            if frame.is_none() && !silent {
+                                eprintln!("paper feed lost: all streams, source owner silent");
+                            }
+                            silent = frame.is_none();
+                            let frame = frame.unwrap_or_else(|| {
+                                Frame::unavailable(anchor.0, anchor.1.elapsed())
+                            });
                             if frame.wake.is_some() {
                                 wake = frame.wake.clone();
                             }
@@ -1177,11 +1185,7 @@ impl Observed {
                 .iter()
                 .any(|(_, open, _)| last < *open && *open <= at)
         {
-            for stream in [
-                source::Stream::Book,
-                source::Stream::Trades,
-                source::Stream::Metadata,
-            ] {
+            for stream in crate::providers::MARKET_STREAMS {
                 epochs[stream as usize] = old[stream as usize];
             }
         }
@@ -1874,6 +1878,8 @@ pub fn check_entry() -> Option<i32> {
 /// Touching this file in the workspace stops a `--paper-run` after the current market.
 pub const STOP_FILE: &str = "stop-after-market";
 const RUN_POLL: Duration = Duration::from_millis(250);
+/// How long Go may keep naming the same disconnected source before `--paper-run` gives up.
+const LATE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 
 /// `metten --paper-run <strategy.json> <settings.json>`; `None` when started otherwise.
 pub fn run_args() -> Option<Result<[std::path::PathBuf; 2], &'static str>> {
@@ -1962,7 +1968,7 @@ pub fn paper_run(
     for source in sources {
         connect(source)?;
     }
-    let mut waiting = "";
+    let mut waiting = ("", Instant::now());
     let run_id = loop {
         if let Some(reason) = refused() {
             return Err(reason);
@@ -1973,9 +1979,15 @@ pub fn paper_run(
                     .map_err(|e| e.code)?;
             }
             Err(e) if e.code.ends_with("_disconnected") => {
-                if waiting != e.code {
+                if waiting.0 != e.code {
                     eprintln!("paper run waiting: {}", e.code);
-                    waiting = e.code;
+                    waiting = (e.code, Instant::now());
+                } else if waiting.1.elapsed() >= LATE_LIMIT {
+                    return Err(format!(
+                        "paper run not started: {} for {} s",
+                        e.code,
+                        LATE_LIMIT.as_secs()
+                    ));
                 }
                 thread::sleep(RUN_POLL);
             }
@@ -1990,9 +2002,9 @@ pub fn paper_run(
     let mut requested = false;
     let summary = loop {
         thread::sleep(RUN_POLL);
+        // The stop is fenced before the engine can answer busy; the next poll asks again.
         if !requested && stop.exists() {
-            paper(Request::StopAfterMarket { run_id }).map_err(failed)?;
-            requested = true;
+            requested = paper(Request::StopAfterMarket { run_id }).is_ok();
         }
         let snapshot = paper(Request::Snapshot { version_id: None }).map_err(failed)?;
         if !snapshot["playback_error"].is_null()
@@ -2021,13 +2033,16 @@ pub fn paper_run(
         }
     }
     let report = json!({"summary":summary,"history":history});
-    if summary["run"]["control_state"] == "stopped" && summary["playback_error"].is_null() {
+    if summary["run"]["control_state"] == "stopped"
+        && summary["run"]["error_code"].is_null()
+        && summary["playback_error"].is_null()
+    {
         return Ok(report);
     }
     println!("{report}");
     Err(format!(
-        "paper run {run_id} ended {}: {}",
-        summary["run"]["control_state"], summary["playback_error"]
+        "paper run {run_id} ended {}: {} {}",
+        summary["run"]["control_state"], summary["run"]["error_code"], summary["playback_error"]
     ))
 }
 
@@ -4600,8 +4615,10 @@ mod tests {
     const RUN_SETTINGS: &str = r#"{"quantity":"1","minimum_price":"0","maximum_price":"100","starting_balance":"100","maximum_loss":"10","profit_target":null,"resume_next_day":false}"#;
     /// `--paper-run` on these files, with every request going through the window's dispatch
     /// (Stop after market fenced first, as the command does). The sources deliver `frame` after
-    /// `late` empty reads; the operator touches the stop file once the run reports itself.
+    /// `late` empty reads; the operator touches the stop file once the run reports itself. The
+    /// first `busy` stop requests are fenced and then refused, as a busy engine does.
     /// Returns the outcome, the sources connected and each paper request in order.
+    #[allow(clippy::too_many_arguments)]
     fn headless(
         engine: &Result<Arc<Engine>, String>,
         workspace: &std::path::Path,
@@ -4610,6 +4627,7 @@ mod tests {
         late: usize,
         mut connect: impl FnMut(strategy::Source) -> Result<(), String>,
         refused: Option<&str>,
+        mut busy: usize,
     ) -> (Result<Value, String>, Vec<strategy::Source>, Vec<String>) {
         let files = [
             workspace.join("strategy.json"),
@@ -4647,6 +4665,10 @@ mod tests {
                 let engine = engine.as_ref().unwrap();
                 if let Request::StopAfterMarket { run_id } = &request {
                     engine.fence_paper_control(*run_id, Control::StopAfterMarket)?;
+                    if busy > 0 {
+                        busy -= 1;
+                        return Err(Failure::new("busy"));
+                    }
                 }
                 let reply = dispatch(engine.clone(), &mut state, request);
                 if name == "Snapshot" {
@@ -4718,6 +4740,7 @@ mod tests {
                 0,
                 |_| Ok(()),
                 None,
+                0,
             );
             let report = result.unwrap();
             assert_eq!(connected, wanted);
@@ -4733,6 +4756,7 @@ mod tests {
             );
             let run = &report["summary"]["run"];
             assert_eq!(run["control_state"], "stopped");
+            assert!(run["error_code"].is_null());
             assert_eq!(report["summary"]["origin"], "observed_kalshi");
             assert_eq!(report["history"][0]["kind"], "history");
             // The run uses the file exactly as written, through the engine's own Save.
@@ -4765,6 +4789,7 @@ mod tests {
             3,
             |_| Ok(()),
             None,
+            0,
         );
         assert_eq!(
             result.unwrap()["summary"]["run"]["control_state"],
@@ -4774,6 +4799,54 @@ mod tests {
             requests.iter().filter(|r| r.starts_with("Start")).count(),
             4
         );
+    }
+    /// A stop file noticed while the engine is busy with the run's own input is asked again on
+    /// the next poll; the run still stops cleanly.
+    #[test]
+    fn paper_run_retries_a_stop_the_busy_engine_refused() {
+        let workspace = Workspace::new();
+        let engine = Engine::open(workspace.0.join("session.sqlite")).map(Arc::new);
+        let text = yes_at_most_50();
+        let (result, _, requests) = headless(
+            &engine,
+            &workspace.0,
+            [&text, RUN_SETTINGS],
+            kalshi_frame(),
+            0,
+            |_| Ok(()),
+            None,
+            2,
+        );
+        let report = result.unwrap();
+        assert_eq!(report["summary"]["run"]["control_state"], "stopped");
+        assert!(requests.iter().filter(|r| *r == "StopAfterMarket").count() >= 2);
+    }
+    /// Go naming the same disconnected source past the limit ends the wait with one line.
+    #[test]
+    fn paper_run_gives_up_on_a_source_that_never_arrives() {
+        let workspace = Workspace::new();
+        let engine = Engine::open(workspace.0.join("session.sqlite")).map(Arc::new);
+        let text = yes_at_most_50();
+        let started = Instant::now();
+        let (result, _, requests) = headless(
+            &engine,
+            &workspace.0,
+            [&text, RUN_SETTINGS],
+            kalshi_frame(),
+            usize::MAX,
+            |_| Ok(()),
+            None,
+            0,
+        );
+        assert_eq!(
+            result.unwrap_err(),
+            format!(
+                "paper run not started: kalshi_disconnected for {} s",
+                LATE_LIMIT.as_secs()
+            )
+        );
+        assert!(started.elapsed() >= LATE_LIMIT);
+        assert!(requests.iter().all(|r| r.starts_with("Start")));
     }
     /// Each startup failure ends the command at once with one line saying why, before any run
     /// starts; a bad settings file is refused before the strategy is saved.
@@ -4841,6 +4914,7 @@ mod tests {
                 0,
                 connect,
                 refused,
+                0,
             );
             let error = result.unwrap_err();
             assert!(error.contains(reason), "{error} lacks {reason}");
@@ -4864,6 +4938,7 @@ mod tests {
             usize::MAX,
             |_| Ok(()),
             Some("kalshi access refused"),
+            0,
         );
         assert_eq!(result.unwrap_err(), "kalshi access refused");
         // A second copy cannot open the same workspace.
@@ -4876,6 +4951,7 @@ mod tests {
             0,
             |_| Ok(()),
             None,
+            0,
         );
         assert!(result.unwrap_err().starts_with("workspace unavailable"));
         assert!(connected.is_empty() && requests.is_empty());

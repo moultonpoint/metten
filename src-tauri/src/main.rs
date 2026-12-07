@@ -928,14 +928,13 @@ fn retain_quit_failure(app: &tauri::AppHandle, error: String) {
 }
 
 /// `--paper-run`: the run the window's Save, Connect and Go would make, with no window; prints
-/// the workspace first and the engine's summary and history last, then quits as Quit does.
+/// the engine's summary and history last, then quits as Quit does.
 #[cfg(target_os = "macos")]
 fn headless_paper_run(
     app: tauri::AppHandle,
     workspace: std::path::PathBuf,
     files: [std::path::PathBuf; 2],
 ) {
-    println!("workspace: {}", workspace.display());
     let result = paper::paper_run(
         &workspace,
         &app.state::<Workspace>().engine,

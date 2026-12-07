@@ -142,7 +142,7 @@ Received values show exact units/identity/age separately from usability and hist
 
 Issues 5 and 6 use ordinary product-behavior tests for source identity, observations/replay, snapshot/delta state, invalidation, read-only access, cancellation and joined shutdown. The capacity campaigns, collectors, diagnostics and their opt-in tests were deleted by owner direction. No sustained-load or frozen-qualification run is a prerequisite for these prototypes.
 
-Eight raw slots remain subordinate to the unchanged32MiB shared allowance; received values remain distinct from strategy-usable evidence. These bounds do not establish supported throughput or upstream freshness/history guarantees. Issue [16](https://github.com/moultonpoint/metten/issues/16) owns any later measurements justified by the integrated product, without a requirement to rebuild the deleted tooling.
+Eight raw slots remain subordinate to the 48 MiB shared allowance; received values remain distinct from strategy-usable evidence. These bounds do not establish supported throughput or upstream freshness/history guarantees. Issue [16](https://github.com/moultonpoint/metten/issues/16) owns any later measurements justified by the integrated product, without a requirement to rebuild the deleted tooling.
 
 Historical failures and the retired contract remain in the [issue-5 evidence record](../verification/issue-5.md#current-evidence-index). Old commands and candidate identities are obsolete. Applicable U1–U7 gaps remain explicit; ordinary fixtures establish no real-provider delivery, access, rights or historical-continuity guarantee.
 

@@ -686,7 +686,7 @@ mod tests {
         drop(receive);
         assert_eq!(memory.used(), 0);
         let held = memory
-            .reserve(32 * super::super::MAX_BYTES - 4 * super::super::MAX_BYTES + 1)
+            .reserve(super::super::memory::ADAPTER_BYTES - 4 * super::super::MAX_BYTES + 1)
             .unwrap();
         assert!(matches!(
             parse(

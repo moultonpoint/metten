@@ -1697,7 +1697,7 @@ impl SourceView {
                 }
                 if !view_only {
                     paper.clear_changes();
-                    paper.lost = [true; 6];
+                    paper.lose_all("source owner failed");
                 }
                 return Err(error);
             }
@@ -1984,7 +1984,7 @@ impl SourceWorker {
                 paper.clear_changes();
                 paper.markets.clear();
                 paper.values.clear();
-                paper.lost = [true; 6];
+                paper.lose_all("clock rebased after sleep or wake");
             }
         }
         if loss.terminal {

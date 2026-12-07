@@ -1193,6 +1193,17 @@ impl Observed {
                     .any(|s| frame.lost[s] || self.epochs.is_some_and(|old| old[s] != epochs[s]));
             if lost[p] {
                 if self.open[p] {
+                    // A lost stream was already logged by the source owner, with its reason.
+                    if !(0..6).any(|s| provider_of(s) == p && frame.lost[s]) {
+                        eprintln!(
+                            "paper feed lost: {provider:?} {}",
+                            if frame.open[named as usize] {
+                                "stream restarted"
+                            } else {
+                                "disconnected"
+                            }
+                        );
+                    }
                     driver.event(
                         last,
                         source::SourceEvent::Connection {
@@ -1858,6 +1869,166 @@ pub fn check_entry() -> Option<i32> {
             1
         }
     })
+}
+
+/// Touching this file in the workspace stops a `--paper-run` after the current market.
+pub const STOP_FILE: &str = "stop-after-market";
+const RUN_POLL: Duration = Duration::from_millis(250);
+
+/// `metten --paper-run <strategy.json> <settings.json>`; `None` when started otherwise.
+pub fn run_args() -> Option<Result<[std::path::PathBuf; 2], &'static str>> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(std::ffi::OsStr::new("--paper-run")) {
+        return None;
+    }
+    Some(match [args.next(), args.next(), args.next()] {
+        [Some(strategy), Some(settings), None] => Ok([strategy.into(), settings.into()]),
+        _ => Err("usage: metten --paper-run <strategy.json> <settings.json>"),
+    })
+}
+
+/// A headless observed paper run through what the window does: the engine's Save, Connect for
+/// each source the strategy reads, then Go, retried only while a feed is merely late. Touching
+/// the stop file requests Stop after this market; the engine's summary and history are returned
+/// once the run stops. Every other outcome is a one-line reason.
+pub fn paper_run(
+    workspace: &std::path::Path,
+    engine: &Result<Arc<Engine>, String>,
+    [strategy, settings]: &[std::path::PathBuf; 2],
+    connect: &mut dyn FnMut(strategy::Source) -> Result<(), String>,
+    refused: &dyn Fn() -> Option<String>,
+    paper: &mut dyn FnMut(Request) -> Result<Value, Failure>,
+) -> Result<Value, String> {
+    let engine = engine
+        .as_ref()
+        .map_err(|e| format!("workspace unavailable: {e}"))?;
+    let stop = workspace.join(STOP_FILE);
+    if let Err(e) = std::fs::remove_file(&stop)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(format!("cannot remove {}: {e}", stop.display()));
+    }
+    let text =
+        std::fs::read_to_string(strategy).map_err(|e| format!("strategy file unreadable: {e}"))?;
+    let settings: Value = std::fs::read(settings)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .ok_or("settings file is not readable JSON")?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "clock unavailable")?
+        .as_nanos();
+    let h = format!("{nanos:032x}");
+    let uuid = format!(
+        "{}-{}-{}-{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    );
+    // The window's Go request, so settings pass its validation unchanged.
+    let go = |version: i64| {
+        decode_request(&json!({"operation":"start","origin":"observed","start_uuid":uuid,"version_id":version.to_string(),"settings":settings}))
+            .map_err(|e| format!("settings file rejected: {}", e.code))
+    };
+    go(1)?;
+    let save = metten_engine::StrategyRequest::Save {
+        json: text.clone(),
+        reviewed_json: text,
+    };
+    let version = match engine.strategies(save) {
+        Ok(metten_engine::StrategyResponse::Saved { version }) => {
+            positive_id(&version.id).map_err(|e| e.code)?
+        }
+        Ok(metten_engine::StrategyResponse::RuleErrors { errors, .. }) => {
+            let first = errors.first().map_or("", |e| e.message);
+            let path = errors.first().map_or("", |e| e.path.as_str());
+            return Err(format!("strategy file rejected: {path}: {first}"));
+        }
+        Ok(_) => return Err("strategy file rejected".into()),
+        Err(e) => return Err(format!("strategy file rejected: {}", e.message)),
+    };
+    // Every observed run buys from Kalshi's book.
+    let mut sources = vec![strategy::Source::Kalshi];
+    for r in rules(engine, version)
+        .map_err(|e| e.code)?
+        .source_requirements()
+    {
+        if !sources.contains(&r.source) {
+            sources.push(r.source);
+        }
+    }
+    for source in sources {
+        connect(source)?;
+    }
+    let mut waiting = "";
+    let run_id = loop {
+        if let Some(reason) = refused() {
+            return Err(reason);
+        }
+        match paper(go(version)?) {
+            Ok(reply) => {
+                break positive_id(reply["run"]["run_id"].as_str().unwrap_or_default())
+                    .map_err(|e| e.code)?;
+            }
+            Err(e) if e.code.ends_with("_disconnected") => {
+                if waiting != e.code {
+                    eprintln!("paper run waiting: {}", e.code);
+                    waiting = e.code;
+                }
+                thread::sleep(RUN_POLL);
+            }
+            Err(e) => return Err(format!("paper run not started: {}", e.code)),
+        }
+    };
+    println!(
+        "paper run {run_id} started; touch {} to stop after the current market",
+        stop.display()
+    );
+    let failed = |e: Failure| format!("paper run {run_id}: {}", e.code);
+    let mut requested = false;
+    let summary = loop {
+        thread::sleep(RUN_POLL);
+        if !requested && stop.exists() {
+            paper(Request::StopAfterMarket { run_id }).map_err(failed)?;
+            requested = true;
+        }
+        let snapshot = paper(Request::Snapshot { version_id: None }).map_err(failed)?;
+        if !snapshot["playback_error"].is_null()
+            || matches!(
+                snapshot["run"]["control_state"].as_str(),
+                Some("stopped" | "unresolved")
+            )
+        {
+            break snapshot;
+        }
+    };
+    let mut history = Vec::new();
+    let mut before = None;
+    loop {
+        let page = paper(Request::History {
+            run_id: Some(run_id),
+            before_paper_market_id: before,
+        })
+        .map_err(failed)?;
+        before = page["page"]["next_cursor"]
+            .as_str()
+            .and_then(|c| c.parse().ok());
+        history.push(page);
+        if before.is_none() {
+            break;
+        }
+    }
+    let report = json!({"summary":summary,"history":history});
+    if summary["run"]["control_state"] == "stopped" && summary["playback_error"].is_null() {
+        return Ok(report);
+    }
+    println!("{report}");
+    Err(format!(
+        "paper run {run_id} ended {}: {}",
+        summary["run"]["control_state"], summary["playback_error"]
+    ))
 }
 
 struct StopInput {
@@ -4424,5 +4595,289 @@ mod tests {
         }
         assert!(decode(&tauri::ipc::InvokeBody::Raw(vec![])).is_err());
         assert!(decode(&tauri::ipc::InvokeBody::Json(json!({"operation":"evidence","run_id":"1","paper_market_id":"2","before_evidence_id":"3"}))).is_ok());
+    }
+
+    const RUN_SETTINGS: &str = r#"{"quantity":"1","minimum_price":"0","maximum_price":"100","starting_balance":"100","maximum_loss":"10","profit_target":null,"resume_next_day":false}"#;
+    /// `--paper-run` on these files, with every request going through the window's dispatch
+    /// (Stop after market fenced first, as the command does). The sources deliver `frame` after
+    /// `late` empty reads; the operator touches the stop file once the run reports itself.
+    /// Returns the outcome, the sources connected and each paper request in order.
+    fn headless(
+        engine: &Result<Arc<Engine>, String>,
+        workspace: &std::path::Path,
+        [strategy, settings]: [&str; 2],
+        frame: Frame,
+        late: usize,
+        mut connect: impl FnMut(strategy::Source) -> Result<(), String>,
+        refused: Option<&str>,
+    ) -> (Result<Value, String>, Vec<strategy::Source>, Vec<String>) {
+        let files = [
+            workspace.join("strategy.json"),
+            workspace.join("settings.json"),
+        ];
+        std::fs::write(&files[0], strategy).unwrap();
+        std::fs::write(&files[1], settings).unwrap();
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut state = NativePaper {
+            observe: Some(Arc::new(move |_: Option<&[Wanted]>| {
+                (reads.fetch_add(1, Ordering::SeqCst) >= late).then(|| frame.clone())
+            })),
+            ..NativePaper::default()
+        };
+        let stop = workspace.join(STOP_FILE);
+        let mut connected = Vec::new();
+        let mut requests = Vec::new();
+        let result = paper_run(
+            workspace,
+            engine,
+            &files,
+            &mut |source| {
+                connected.push(source);
+                connect(source)
+            },
+            &|| refused.map(str::to_owned),
+            &mut |request| {
+                let name = format!("{request:?}");
+                let name = name.split([' ', '{']).next().unwrap().to_owned();
+                requests.push(if name == "Start" {
+                    format!("Start stop_file={}", stop.exists())
+                } else {
+                    name.clone()
+                });
+                let engine = engine.as_ref().unwrap();
+                if let Request::StopAfterMarket { run_id } = &request {
+                    engine.fence_paper_control(*run_id, Control::StopAfterMarket)?;
+                }
+                let reply = dispatch(engine.clone(), &mut state, request);
+                if name == "Snapshot" {
+                    std::fs::write(&stop, "").unwrap();
+                }
+                reply
+            },
+        );
+        state.stop(Instant::now() + Duration::from_secs(5));
+        (result, connected, requests)
+    }
+    fn kalshi_frame() -> Frame {
+        let mut sources = Sources::new();
+        sources.list(&[0], None, 0);
+        sources.book(0, (35, "100"), (70, "100"), 0);
+        sources.frame(1000, None)
+    }
+    fn coinbase_average() -> String {
+        rules(
+            &[
+                ask_input("no_ask", "no"),
+                underlying_input("coinbase", "coinbase", "last_trade"),
+            ]
+            .join(","),
+            r#"{"id":"coinbase_average","operation":"rolling_average","of":{"reference":"coinbase"},"lookback_seconds":30}"#,
+            "no",
+            &[
+                r#"{"type":"compare","left":{"reference":"coinbase"},"comparison":"at_most","right":{"reference":"coinbase_average"}}"#.to_string(),
+                compare("no_ask", "at_most", "40", "contract_cents"),
+            ]
+            .join(","),
+        )
+    }
+
+    /// Two structurally different strategy files run through the same command: each is saved,
+    /// its own sources connected, an observed run started, and the stop file left by an earlier
+    /// run is removed first; touching it stops the run and returns the engine's summary and
+    /// history.
+    #[test]
+    fn paper_run_runs_any_valid_strategy_file_until_the_stop_file() {
+        let coinbase = {
+            let mut sources = Sources::new();
+            sources.list(&[0], None, 0);
+            sources.book(0, (35, "100"), (70, "100"), 0);
+            sources.coinbase("90000", 500);
+            sources.heartbeat(600);
+            sources.frame(1000, None)
+        };
+        for (text, frame, wanted) in [
+            (
+                include_str!("../../examples/learning.json").to_owned(),
+                kalshi_frame(),
+                vec![strategy::Source::Kalshi],
+            ),
+            (
+                coinbase_average(),
+                coinbase,
+                vec![strategy::Source::Kalshi, strategy::Source::Coinbase],
+            ),
+        ] {
+            let workspace = Workspace::new();
+            let engine = Engine::open(workspace.0.join("session.sqlite")).map(Arc::new);
+            std::fs::write(workspace.0.join(STOP_FILE), "").unwrap();
+            let (result, connected, requests) = headless(
+                &engine,
+                &workspace.0,
+                [&text, RUN_SETTINGS],
+                frame,
+                0,
+                |_| Ok(()),
+                None,
+            );
+            let report = result.unwrap();
+            assert_eq!(connected, wanted);
+            assert_eq!(
+                requests,
+                [
+                    "Start stop_file=false",
+                    "Snapshot",
+                    "StopAfterMarket",
+                    "Snapshot",
+                    "History"
+                ]
+            );
+            let run = &report["summary"]["run"];
+            assert_eq!(run["control_state"], "stopped");
+            assert_eq!(report["summary"]["origin"], "observed_kalshi");
+            assert_eq!(report["history"][0]["kind"], "history");
+            // The run uses the file exactly as written, through the engine's own Save.
+            let version_id = run["strategy_version_id"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let Ok(metten_engine::StrategyResponse::Detail { version }) = engine
+                .as_ref()
+                .unwrap()
+                .strategies(metten_engine::StrategyRequest::Detail { version_id })
+            else {
+                panic!("saved version")
+            };
+            assert_eq!(version.json.as_deref(), Some(text.as_str()));
+        }
+    }
+    /// A feed that is merely late is waited for: Go is retried until the data arrives.
+    #[test]
+    fn paper_run_waits_for_a_late_feed() {
+        let workspace = Workspace::new();
+        let engine = Engine::open(workspace.0.join("session.sqlite")).map(Arc::new);
+        let text = yes_at_most_50();
+        let (result, _, requests) = headless(
+            &engine,
+            &workspace.0,
+            [&text, RUN_SETTINGS],
+            kalshi_frame(),
+            3,
+            |_| Ok(()),
+            None,
+        );
+        assert_eq!(
+            result.unwrap()["summary"]["run"]["control_state"],
+            "stopped"
+        );
+        assert_eq!(
+            requests.iter().filter(|r| r.starts_with("Start")).count(),
+            4
+        );
+    }
+    /// Each startup failure ends the command at once with one line saying why, before any run
+    /// starts; a bad settings file is refused before the strategy is saved.
+    #[test]
+    fn paper_run_refuses_bad_files_missing_key_unavailable_sources_and_a_second_copy() {
+        let text = yes_at_most_50();
+        let coinbase = coinbase_average();
+        let bad_settings =
+            RUN_SETTINGS.replace(r#""maximum_price":"100""#, r#""maximum_price":"101""#);
+        let missing = |source| {
+            Err(if source == strategy::Source::Kalshi {
+                "Kalshi credentials are missing. Save the configured key before connecting.".into()
+            } else {
+                String::new()
+            })
+        };
+        let unavailable = |source| {
+            if source == strategy::Source::Coinbase {
+                Err("Coinbase unavailable".into())
+            } else {
+                Ok(())
+            }
+        };
+        type Connect = fn(strategy::Source) -> Result<(), String>;
+        let cases: [(&str, &str, Connect, Option<&str>, &str); 6] = [
+            ("{", RUN_SETTINGS, |_| Ok(()), None, "strategy file"),
+            (
+                r#"{"format":2}"#,
+                RUN_SETTINGS,
+                |_| Ok(()),
+                None,
+                "strategy file rejected",
+            ),
+            (
+                &text,
+                &bad_settings,
+                |_| Ok(()),
+                None,
+                "settings file rejected: range",
+            ),
+            (&text, "not json", |_| Ok(()), None, "settings file"),
+            (
+                &text,
+                RUN_SETTINGS,
+                missing,
+                None,
+                "Kalshi credentials are missing",
+            ),
+            (
+                &coinbase,
+                RUN_SETTINGS,
+                unavailable,
+                None,
+                "Coinbase unavailable",
+            ),
+        ];
+        for (strategy_text, settings, connect, refused, reason) in cases {
+            let workspace = Workspace::new();
+            let engine = Engine::open(workspace.0.join("session.sqlite")).map(Arc::new);
+            let (result, _, requests) = headless(
+                &engine,
+                &workspace.0,
+                [strategy_text, settings],
+                kalshi_frame(),
+                0,
+                connect,
+                refused,
+            );
+            let error = result.unwrap_err();
+            assert!(error.contains(reason), "{error} lacks {reason}");
+            assert!(!error.contains('\n'));
+            assert!(requests.is_empty(), "{reason}: {requests:?}");
+            if reason.starts_with("settings") {
+                assert!(matches!(
+                    engine.as_ref().unwrap().strategies(metten_engine::StrategyRequest::List { before_id: None }),
+                    Ok(metten_engine::StrategyResponse::Versions { versions, .. }) if versions.is_empty()
+                ));
+            }
+        }
+        // Access refused while waiting for data ends the wait.
+        let workspace = Workspace::new();
+        let engine = Engine::open(workspace.0.join("session.sqlite")).map(Arc::new);
+        let (result, _, _) = headless(
+            &engine,
+            &workspace.0,
+            [&text, RUN_SETTINGS],
+            kalshi_frame(),
+            usize::MAX,
+            |_| Ok(()),
+            Some("kalshi access refused"),
+        );
+        assert_eq!(result.unwrap_err(), "kalshi access refused");
+        // A second copy cannot open the same workspace.
+        let second = Engine::open(workspace.0.join("session.sqlite")).map(Arc::new);
+        let (result, connected, requests) = headless(
+            &second,
+            &workspace.0,
+            [&text, RUN_SETTINGS],
+            kalshi_frame(),
+            0,
+            |_| Ok(()),
+            None,
+        );
+        assert!(result.unwrap_err().starts_with("workspace unavailable"));
+        assert!(connected.is_empty() && requests.is_empty());
     }
 }

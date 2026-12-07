@@ -1822,12 +1822,14 @@ fn busy_price_updates_project_to_under_a_gigabyte_a_day() {
     let sparse_from = busy_from + 5000;
     let sparse = (open(1) + WINDOW - 1000 - sparse_from) / 1000;
     let per_checkpoint = stretch(&mut driver, sparse_from, 1000, sparse, &["38", "37"]) / sparse;
-    // At most twice the log: the database receives each logged page at most once more.
+    // Twice the log: the database receives each logged page at most once more. Decision
+    // changes and purchase candidates add to this; step 7's acceptance run measures them.
     let per_day = 2 * busy * RATE * DAY_S / 1000;
     println!(
         "write volume: {busy} log bytes per 1,000 updates over {seconds} s; {per_checkpoint} \
          log bytes per checkpoint ({sparse} checkpoints); a decision change {change} log bytes; \
-         projected at most {per_day} bytes a day at {RATE}/s, leaving room for {} decision \
+         projected {per_day} bytes a day at {RATE}/s while the decision is unchanged, \
+         leaving room for {} decision \
          changes a day",
         (BUDGET - per_day.min(BUDGET)) / (2 * change)
     );

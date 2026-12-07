@@ -23,16 +23,13 @@ struct Journal {
     run: i64,
     ordinal: i64,
     receipt: Option<String>,
-    /// The input in progress: ordinal, receipt and virtual time.
-    pending: Option<(i64, String, i64)>,
+    /// The input in progress: ordinal and receipt.
+    pending: Option<(i64, String)>,
     frontier: i64,
     evaluated: i64,
     /// The control state last written, and when the record was last written, in virtual ms.
     state: String,
     written_ms: i64,
-    /// An event wrote the input in progress as pending: its completion is written too, so a
-    /// finished input never reads as interrupted.
-    pending_written: bool,
 }
 /// How long a paper run's input record may stay in memory only, in virtual ms.
 const CHECKPOINT_MS: i64 = 1000;
@@ -1004,11 +1001,10 @@ impl Recorder {
                     evaluated,
                     state,
                     written_ms: frontier,
-                    pending_written: false,
                 });
             }
             if let Some(j) = self.journal.as_mut() {
-                j.pending = Some((ordinal, receipt.to_owned(), at));
+                j.pending = Some((ordinal, receipt.to_owned()));
             }
             return Ok(false);
         }
@@ -1056,18 +1052,28 @@ impl Recorder {
                     j.run == run
                         && j.pending
                             .as_ref()
-                            .is_some_and(|(o, r, _)| *o == ordinal && r == receipt)
+                            .is_some_and(|(o, r)| *o == ordinal && r == receipt)
                         && j.frontier <= frontier
                         && j.evaluated <= evaluated
                         && evaluated <= frontier
                 })
                 .ok_or_else(|| crate::paper::Failure::new("unconfirmed"))?;
-            (j.ordinal, j.receipt) = (ordinal, j.pending.take().map(|(_, r, _)| r));
+            (j.ordinal, j.receipt) = (ordinal, j.pending.take().map(|(_, r)| r));
             (j.frontier, j.evaluated) = (frontier, evaluated);
             if j.state == state
-                && !j.pending_written
                 && transition_market.is_none()
                 && frontier < j.written_ms.saturating_add(CHECKPOINT_MS)
+                // An event committed this input as pending: write its completion too, so a
+                // finished input never reads as interrupted. Read from disk, so a rolled-back
+                // write leaves nothing to complete.
+                && !self
+                    .connection
+                    .query_row_cached(
+                        "SELECT pending_ordinal IS ?2 FROM paper_runs WHERE run_id=?1",
+                        params![run, ordinal],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(paper_storage)?
             {
                 return Ok(());
             }
@@ -1091,7 +1097,6 @@ impl Recorder {
                 self.journal = None;
             } else if let Some(j) = self.journal.as_mut() {
                 (j.state, j.written_ms) = (state.to_owned(), frontier);
-                j.pending_written = false;
             }
         }
         Ok(())
@@ -1101,12 +1106,8 @@ impl Recorder {
     /// no event is on disk ahead of the input that caused it.
     pub(super) fn paper_tx(&mut self) -> Result<rusqlite::Transaction<'_>, crate::paper::Failure> {
         let tx = self.connection.transaction().map_err(paper_storage)?;
-        if let Some(j) = self.journal.as_mut() {
+        if let Some(j) = &self.journal {
             write_journal(&tx, j)?;
-            j.pending_written = j.pending.is_some();
-            if !j.pending_written {
-                j.written_ms = j.frontier;
-            }
         }
         Ok(tx)
     }
@@ -1295,7 +1296,7 @@ fn write_journal(db: &Connection, j: &Journal) -> Result<(), crate::paper::Failu
     let (pending, pending_receipt) = j
         .pending
         .as_ref()
-        .map(|(ordinal, receipt, _)| (*ordinal, receipt.as_str()))
+        .map(|(ordinal, receipt)| (*ordinal, receipt.as_str()))
         .unzip();
     db.execute_cached("UPDATE paper_runs SET completed_ordinal=?2,completed_receipt=?3,completed_result=CASE WHEN ?3 IS NULL THEN NULL WHEN completed_ordinal=?2 THEN completed_result ELSE 'complete' END,completed_revision=CASE WHEN ?3 IS NULL THEN NULL WHEN completed_ordinal=?2 THEN completed_revision ELSE revision+1 END,pending_ordinal=?4,pending_receipt=?5,virtual_frontier_ms=max(virtual_frontier_ms,?6),last_evaluated_through_ms=?7,revision=revision+1 WHERE run_id=?1 AND control_state NOT IN ('stopped','unresolved') AND completed_ordinal<=?2",params![j.run,j.ordinal,j.receipt,pending,pending_receipt,j.frontier,j.evaluated]).map_err(paper_storage)?;
     Ok(())

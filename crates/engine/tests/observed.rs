@@ -1680,6 +1680,9 @@ fn a_continuous_run_rolls_over_at_midnight_and_rotates_after_twelve_hours() {
     assert_eq!(first.winning_side.as_deref(), Some("no"));
 }
 
+/// Buys YES whenever its ask is at most 50.
+const YES_AT_MOST_50: &str = r#"{"format":2,"name":"Blocked","inputs":[{"id":"ask","source":"kalshi","instrument":"current_contract","field":"buyable_ask","unit":"contract_cents","side":"selected_side"}],"purchase_options":[{"id":"buy","side":{"type":"fixed","side":"yes"},"when":{"type":"compare","left":{"reference":"ask"},"comparison":"at_most","right":{"value":"50","unit":"contract_cents"}}}]}"#;
+
 /// A paper run writes evidence only when its decision changes, never for a quote that leaves
 /// the statuses as they were (issue #99 decision 2). A rule that holds but cannot buy (here the
 /// price setting blocks it) is not a purchase candidate.
@@ -1694,10 +1697,7 @@ fn evidence_written_on_change(blocked: bool) {
     let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
     let mut start = observed(&engine);
     if blocked {
-        start.strategy_version_id = save(
-            &engine,
-            r#"{"format":2,"name":"Blocked","inputs":[{"id":"ask","source":"kalshi","instrument":"current_contract","field":"buyable_ask","unit":"contract_cents","side":"selected_side"}],"purchase_options":[{"id":"buy","side":{"type":"fixed","side":"yes"},"when":{"type":"compare","left":{"reference":"ask"},"comparison":"at_most","right":{"value":"50","unit":"contract_cents"}}}]}"#,
-        );
+        start.strategy_version_id = save(&engine, YES_AT_MOST_50);
         start.settings.maximum_price = price("20");
     }
     let mut driver = Driver::from_start(&engine, start);
@@ -1720,20 +1720,7 @@ fn evidence_written_on_change(blocked: bool) {
         },
     );
     let run = driver.context.run_id;
-    let written = |engine: &Engine| -> u64 {
-        let history = engine.paper_history(Some(run), None).unwrap();
-        let entered = history
-            .markets
-            .iter()
-            .find(|m| m.source_market_id == market(1))
-            .unwrap();
-        let id = entered.paper_market_id.parse().unwrap();
-        let page = engine.paper_evidence(run, id, None).unwrap();
-        page.evidence
-            .iter()
-            .map(|e| e.repetitions.parse::<u64>().unwrap())
-            .sum()
-    };
+    let written = |engine: &Engine| written(engine, run);
     asks(&mut driver, open(1) + 1000, 1, "35", "70", Some(1));
     let first = written(&engine);
     assert!(first > 0);
@@ -1748,10 +1735,96 @@ fn evidence_written_on_change(blocked: bool) {
     assert!(history.markets.iter().all(|m| m.filled_quantity.is_none()));
 }
 
+/// The evidence written for market 1 of `run`: every row's repetitions.
+fn written(engine: &Engine, run: i64) -> u64 {
+    let history = engine.paper_history(Some(run), None).unwrap();
+    let entered = history
+        .markets
+        .iter()
+        .find(|m| m.source_market_id == market(1))
+        .unwrap();
+    let id = entered.paper_market_id.parse().unwrap();
+    let page = engine.paper_evidence(run, id, None).unwrap();
+    page.evidence
+        .iter()
+        .map(|e| e.repetitions.parse::<u64>().unwrap())
+        .sum()
+}
+/// A run of the YES-at-most-50 rule with $1, connected and inside market 1 from `open(1)`.
+fn short_of_funds(engine: &Engine, limits: bool) -> Driver<'_> {
+    let mut start = observed(engine);
+    start.strategy_version_id = save(engine, YES_AT_MOST_50);
+    start.settings.starting_balance = DOLLAR;
+    if !limits {
+        start.settings.limits = None;
+    }
+    let mut driver = Driver::from_start(engine, start);
+    driver.source(
+        0,
+        src::SourceEvent::Connection {
+            provider: src::Provider::Kalshi,
+            token: driver.context.tokens[src::Stream::Book as usize],
+            state: src::Connection::Open,
+        },
+    );
+    register(&mut driver, 0, 1);
+    asks(&mut driver, open(1) - 1000, 1, "60", "80", None);
+    driver.source(
+        open(1),
+        src::SourceEvent::Boundary {
+            market_id: market(1),
+        },
+    );
+    driver
+}
+
+/// A purchase refused while its rule holds writes nothing more until it can go through, and is
+/// bought on the first update that allows it, with that update's decision as its evidence.
+#[test]
+fn a_refused_purchase_is_bought_on_the_first_allowed_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+    // Without daily limits the reservation is the debit at the ask: 10 at 39 needs $3.90.
+    let mut driver = short_of_funds(&engine, false);
+    let run = driver.context.run_id;
+    let from = open(1) + 1000;
+    atomic_ask(&mut driver, from, 1, "39", 1, from + 10_000);
+    let first = written(&engine, run);
+    assert!(first > 0);
+    let market =
+        |engine: &Engine| engine.paper_history(Some(run), None).unwrap().markets[0].clone();
+    assert_eq!(market(&engine).reason, "insufficient_funds");
+    atomic_ask(&mut driver, from + 100, 1, "38", 2, from + 10_000);
+    atomic_ask(&mut driver, from + 200, 1, "37", 3, from + 10_000);
+    assert_eq!(written(&engine, run), first);
+    let at = from + 300;
+    atomic_ask(&mut driver, at, 1, "5", 4, at + 10_000);
+    let bought = market(&engine);
+    assert_eq!(bought.filled_quantity.as_deref(), Some("10"));
+    assert!(written(&engine, run) > first);
+    let check = bought.purchase_check.unwrap();
+    assert_eq!(check["evaluated_at_ms"], at.to_string());
+    assert_eq!(check["offered_price"], price("5").to_string());
+}
+
 /// Bytes SQLite appended to the write-ahead log since it was emptied: each page plus its
 /// header. Copying the log into the database later writes each logged page at most once more.
 fn logged(path: &std::path::Path) -> u64 {
     std::fs::metadata(path.with_extension("sqlite-wal")).map_or(0, |m| m.len())
+}
+/// The log bytes `updates` appends, with a reader holding the log so every write stays countable.
+fn logged_during(path: &std::path::Path, updates: impl FnOnce()) -> u64 {
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .unwrap();
+    db.execute_batch("BEGIN; SELECT count(*) FROM paper_runs;")
+        .unwrap();
+    updates();
+    let written = logged(path);
+    db.execute_batch("COMMIT").unwrap();
+    written
 }
 
 /// Issue #99 step 3: a paper run's price updates in the busiest stretch, a market's final three
@@ -1788,22 +1861,14 @@ fn busy_price_updates_project_to_under_a_gigabyte_a_day() {
     let mut number = 0;
     // Log bytes for `count` updates from `from`, `spacing` ms apart, every quote moving.
     let mut stretch = |driver: &mut Driver, from: u64, spacing: u64, count: u64, no: &[&str]| {
-        let db = rusqlite::Connection::open(&path).unwrap();
-        db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-            r.get::<_, i64>(0)
+        logged_during(&path, || {
+            for i in 0..count {
+                number += 1;
+                let no = no[i as usize % no.len()];
+                let yes = (100 - no.parse::<u64>().unwrap()).to_string();
+                asks(driver, from + i * spacing, 1, &yes, no, Some(number));
+            }
         })
-        .unwrap();
-        db.execute_batch("BEGIN; SELECT count(*) FROM paper_runs;")
-            .unwrap();
-        for i in 0..count {
-            number += 1;
-            let no = no[i as usize % no.len()];
-            let yes = (100 - no.parse::<u64>().unwrap()).to_string();
-            asks(driver, from + i * spacing, 1, &yes, no, Some(number));
-        }
-        let written = logged(&path);
-        db.execute_batch("COMMIT").unwrap();
-        written
     };
     let busy_from = open(1) + 12 * MINUTE;
     // A decision change: the remembered side's ask drops under the checkpoint's 40.
@@ -1839,4 +1904,32 @@ fn busy_price_updates_project_to_under_a_gigabyte_a_day() {
         "{per_checkpoint} bytes per checkpoint"
     );
     assert_eq!(driver.summary.control_state, "active");
+
+    // A rule that holds while every purchase is refused, here for funds, as quotes move.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("paper.sqlite");
+    let engine = Engine::open(&path).unwrap();
+    let mut driver = short_of_funds(&engine, true);
+    let from = open(1) + 1000;
+    atomic_ask(&mut driver, from, 1, "39", 1, from + 10_000);
+    let started = std::time::Instant::now();
+    let refused = logged_during(&path, || {
+        for i in 0..1000 {
+            let at = from + 1 + i * spacing;
+            let ask = ["38", "37", "36"][i as usize % 3];
+            atomic_ask(&mut driver, at, 1, ask, i + 2, at + 10_000);
+        }
+    });
+    let per_day = 2 * refused * RATE * DAY_S / 1000;
+    println!(
+        "refused purchases: {refused} log bytes per 1,000 updates in {:?}; projected {per_day} \
+         bytes a day at {RATE}/s",
+        started.elapsed()
+    );
+    assert!(per_day < BUDGET, "{per_day} bytes a day while refused");
+    let history = engine
+        .paper_history(Some(driver.context.run_id), None)
+        .unwrap();
+    assert_eq!(history.markets[0].reason, "insufficient_funds");
+    assert_eq!(history.markets[0].attempt_count, "0");
 }

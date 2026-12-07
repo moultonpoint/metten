@@ -225,7 +225,7 @@ impl Paper {
     /// Every stream is lost for the run's next read; logged once per loss like `overflow`.
     fn lose_all(&mut self, reason: &str) {
         if self.lost != [true; 6] {
-            eprintln!("paper feed lost: all streams, {reason}");
+            print_loss(format_args!("all streams, {reason}"));
         }
         self.lost = [true; 6];
     }
@@ -240,10 +240,15 @@ impl Paper {
     /// A full queue is a feed loss, never a silent skip: the run's reader sees `lost`.
     fn overflow(&mut self, stream: usize) {
         if !self.lost[stream] {
-            eprintln!(
-                "paper feed lost: {:?} queue full",
-                metten_engine::sources::STREAMS[stream]
-            );
+            // Each held record is one change or one confirmation, since the last read emptied it.
+            print_loss(format_args!(
+                "{:?} queue full: {} records in {} ms since the last read",
+                metten_engine::sources::STREAMS[stream],
+                self.counts[stream] + 1,
+                self.listening
+                    .as_ref()
+                    .map_or(0, |(_, read)| read.elapsed().as_millis())
+            ));
         }
         self.lost[stream] = true;
     }
@@ -3665,6 +3670,31 @@ fn clock_discontinuity(monotonic_ms: i64, utc_delta_ms: i64, idle_wait: bool) ->
         || (idle_wait && monotonic_ms as u64 > limit)
 }
 
+/// `ms` as UTC text to the millisecond, e.g. `2026-12-07T05:15:00.000Z`.
+fn utc_text(ms: i64) -> String {
+    let (days, ms) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
+        ms / 3_600_000,
+        ms / 60_000 % 60,
+        ms / 1000 % 60,
+        ms % 1000
+    )
+}
+/// Prints one feed loss, stamped with the UTC time it was found.
+pub fn print_loss(what: std::fmt::Arguments) {
+    let at = utc_now_ms().map_or_else(|_| "an unknown time".into(), utc_text);
+    eprintln!("paper feed lost at {at}: {what}");
+}
 fn utc_now_ms() -> Result<i64, Failure> {
     i64::try_from(
         std::time::SystemTime::now()
@@ -4650,24 +4680,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn loss_lines_carry_utc_to_the_millisecond() {
+        // Run 2's Go (issue #99) and the leap day before it.
+        assert_eq!(utc_text(1_796_619_002_033), "2026-12-07T04:50:02.033Z");
+        assert_eq!(utc_text(1_709_164_800_000), "2024-02-29T00:00:00.000Z");
+    }
     /// Kalshi's whole-second UTC text for `ms`.
     fn iso(ms: i64) -> String {
-        let (days, secs) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000) / 1000);
-        let z = days + 719_468;
-        let era = z.div_euclid(146_097);
-        let doe = z - era * 146_097;
-        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let d = doy - (153 * mp + 2) / 5 + 1;
-        let m = if mp < 10 { mp + 3 } else { mp - 9 };
-        let y = yoe + era * 400 + i64::from(m <= 2);
-        format!(
-            "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
-            secs / 3600,
-            secs / 60 % 60,
-            secs % 60
-        )
+        format!("{}Z", &utc_text(ms)[..19])
     }
     #[tokio::test]
     async fn reconnect_publishes_its_clock_before_capturing_the_open_notice() {

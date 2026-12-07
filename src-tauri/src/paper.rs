@@ -201,7 +201,9 @@ impl NativePaper {
                                 _ => None,
                             };
                             if frame.is_none() && !silent {
-                                eprintln!("paper feed lost: all streams, source owner silent");
+                                crate::providers::print_loss(format_args!(
+                                    "all streams, source owner silent"
+                                ));
                             }
                             silent = frame.is_none();
                             let frame = frame.unwrap_or_else(|| {
@@ -1213,12 +1215,12 @@ impl Observed {
                                 })
                                 .map(|s| format!("{:?}", source::STREAMS[s]))
                                 .collect::<Vec<_>>();
-                            eprintln!(
-                                "paper feed lost: {provider:?} {} stream restarted",
+                            crate::providers::print_loss(format_args!(
+                                "{provider:?} {} stream restarted",
                                 moved.join("+")
-                            );
+                            ));
                         } else {
-                            eprintln!("paper feed lost: {provider:?} disconnected");
+                            crate::providers::print_loss(format_args!("{provider:?} disconnected"));
                         }
                     }
                     driver.event(

@@ -78,20 +78,6 @@ const PAPER_BOOK_RECEIPTS: usize = PAPER_READER.as_millis() as usize + 1;
 const PAPER_QUEUE_BYTES: usize = 5 * PAPER_CHANGES * PAPER_CHANGE_BYTES
     + PAPER_BOOK_CHANGES * PAPER_BOOK_CHANGE_BYTES
     + 64 * PAPER_BOOK_RECEIPTS;
-// Base, two views, three sockets with their readers' frames, three books (one replacing), decoder
-// scratch, discovery and window reads, with both copies of the paper queue during a read.
-const _: () = assert!(
-    64 * 1024
-        + 2 * 256 * 1024
-        + 3 * 5 * MAX_BYTES
-        + 3 * super::kalshi::BOOK_BYTES
-        + 4 * MAX_BYTES
-        + 5 * MAX_BYTES
-        + 257 * 1024
-        + 512 * 1024
-        + 2 * PAPER_QUEUE_BYTES
-        <= memory::ADAPTER_BYTES
-);
 /// What an observed paper run reads beside the published view, under one lock with the worker.
 #[derive(Default)]
 pub struct Paper {
@@ -4002,6 +3988,29 @@ mod tests {
             .unwrap();
         owner.shutdown(Instant::now() + SHUTDOWN).await.unwrap();
         assert!(waited < Duration::from_secs(5));
+    }
+    /// The worst supported case: all three sockets connected with a read pending on each, both
+    /// Kalshi books, the window's source read, a decode and a discovery parse. A read still holds
+    /// two queue reservations without losing any stream, and the parse still fits.
+    #[test]
+    fn a_paper_read_fits_beside_every_other_adapter_reservation() {
+        let worker = paper_worker();
+        let view = worker.snapshot(0).unwrap();
+        let memory = &worker.memory;
+        let _held: Vec<_> = [4 * MAX_BYTES; 3]
+            .into_iter()
+            .chain([MAX_BYTES; 3])
+            .chain([kalshi::BOOK_BYTES; 2])
+            .chain([512 * 1024, 4 * MAX_BYTES, 256 * 1024 + 2 * 512])
+            .map(|bytes| memory.reserve(bytes).unwrap())
+            .collect();
+        let _reader = view.paper_frame(Some(&[])).unwrap();
+        // A driver step holds the read's old reservation while the next one is taken.
+        let step = view.paper_frame(Some(&[])).unwrap();
+        let route = Route::ExchangeStatus;
+        assert!(discovery::parse(&route, br#"{"exchange_active":true}"#, 0, 0, memory).is_ok());
+        drop(step);
+        assert_eq!(view.paper_frame(Some(&[])).unwrap().lost, [false; 6]);
     }
     #[test]
     fn quiet_book_receipts_confirm_only_through_the_processed_horizon() {

@@ -174,6 +174,7 @@ impl Paper {
         self.listening = None;
         self.clear_changes();
         self.lost = [false; 6];
+        self.read_epochs = None;
     }
     fn clear_changes(&mut self) {
         self.changes.clear();
@@ -4074,7 +4075,39 @@ mod tests {
                 .collect::<Vec<_>>(),
             [coinbase]
         );
-        drop(listening);
+        // A rollover moves the gate and its view revocation together: continuity, so a change
+        // held across it is still delivered.
+        let (receipt, accepted) = PaperReceipt::begin(&worker.paper).unwrap();
+        let later = accepted.duration_since(worker.epoch).as_millis() as u64 + 200;
+        worker
+            .paper
+            .lock()
+            .unwrap()
+            .changes
+            .push((later, book, vec![]));
+        assert!(restarted.paper_frame(Some(&[])).unwrap().changes.is_empty());
+        {
+            let mut paper = worker.paper.lock().unwrap();
+            revoke_gates(&worker.gates, &MARKET_STREAMS).unwrap();
+            for stream in MARKET_STREAMS {
+                paper.view_revocations[stream as usize] += 1;
+            }
+        }
+        let rolled = worker.snapshot(later + 100).unwrap();
+        assert!(rolled.paper_frame(Some(&[])).unwrap().changes.is_empty());
+        drop(receipt);
+        let delivered = rolled.paper_frame(Some(&[])).unwrap();
+        assert_eq!(
+            delivered
+                .changes
+                .iter()
+                .map(|(_, stream, _)| *stream)
+                .collect::<Vec<_>>(),
+            [book]
+        );
+        // A finished reader's counters do not carry into the next run's first read.
+        drop((listening, held, moved, resumed, delivered));
+        assert!(worker.paper.lock().unwrap().read_epochs.is_none());
     }
     /// The reader's own read registers its thread; the running source owner's next publication
     /// after a change is queued wakes it before the heartbeat.

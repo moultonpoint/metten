@@ -1230,7 +1230,9 @@ impl Observed {
                                 moved.join("+")
                             ));
                         } else {
-                            crate::providers::print_loss(format_args!("{provider:?} disconnected"));
+                            crate::providers::print_loss(format_args!(
+                                "{provider:?} disconnected: no reason recorded"
+                            ));
                         }
                     }
                     driver.event(
@@ -1923,6 +1925,8 @@ const RUN_POLL: Duration = Duration::from_millis(250);
 const LATE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 /// How long a stopped `--paper-run` asks for its last holdings' final results before printing.
 const SETTLE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 300 });
+/// How often that wait connects Kalshi again while it is down: at most 10 times in 5 minutes.
+const RECONNECT_EVERY: Duration = Duration::from_secs(30);
 
 /// `metten --paper-run <strategy.json> <settings.json>`; `None` when started otherwise.
 pub fn run_args() -> Option<Result<[std::path::PathBuf; 2], &'static str>> {
@@ -2016,7 +2020,7 @@ pub fn paper_run(
     let mut latest = json!(engine.paper_latest().map_err(not_started)?);
     if latest["control_state"] == "stopped" && latest["pending_holdings"] == true {
         let id = positive_id(latest["run_id"].as_str().unwrap_or_default()).map_err(not_started)?;
-        if let Some(why) = settle(id, &mut latest, paper).map_err(not_started)? {
+        if let Some(why) = settle(id, &mut latest, connect, paper).map_err(not_started)? {
             return Err(format!(
                 "paper run not started: run {id}'s holding is still pending after {} minutes: {why}",
                 SETTLE_LIMIT.as_secs() / 60
@@ -2090,7 +2094,7 @@ pub fn paper_run(
     // The last market's result is published after its close: wait for it so the printed summary
     // is final.
     let waited = if clean(&summary) {
-        settle(run_id, &mut summary["run"], paper).map_err(failed)?
+        settle(run_id, &mut summary["run"], connect, paper).map_err(failed)?
     } else {
         None
     };
@@ -2129,13 +2133,18 @@ pub fn paper_run(
 
 /// Asks for stopped run `run_id`'s pending results as the window's Check remaining outcomes does,
 /// until `run` (its summary) holds none or `SETTLE_LIMIT` passes; then, what it was waiting on.
+/// Results are read by Kalshi's source task, which ends for good on a failure other than a
+/// dropped connection; while Kalshi is down the wait connects it again, as the window's Connect
+/// does (that restarts only a task that has ended).
 fn settle(
     run_id: i64,
     run: &mut Value,
+    connect: &mut dyn FnMut(strategy::Source) -> Result<(), String>,
     paper: &mut dyn FnMut(Request) -> Result<Value, Failure>,
 ) -> Result<Option<&'static str>, Failure> {
     let settle_by = Instant::now() + SETTLE_LIMIT;
     let mut refused = None;
+    let mut reconnected: Option<Instant> = None;
     while run["pending_holdings"] == true {
         if Instant::now() >= settle_by {
             return Ok(Some(match refused {
@@ -2150,6 +2159,17 @@ fn settle(
                 refused = None;
             }
             Err(e) if matches!(e.code, "run_active" | "kalshi_disconnected") => {
+                if e.code == "kalshi_disconnected"
+                    && reconnected.is_none_or(|at| at.elapsed() >= RECONNECT_EVERY)
+                {
+                    reconnected = Some(Instant::now());
+                    eprintln!(
+                        "paper run {run_id}: Kalshi is down; connecting it again to read the result"
+                    );
+                    if let Err(why) = connect(strategy::Source::Kalshi) {
+                        eprintln!("paper run {run_id}: {why}");
+                    }
+                }
                 refused = Some(e.code)
             }
             Err(e) => return Err(e),
@@ -5262,6 +5282,57 @@ mod tests {
                 assert!(run.pending_holdings);
             }
         }
+    }
+    /// `observe` with Kalshi's provider gone from read `from` on, as in the fifth live run (issue
+    /// #99): its result reader goes with it, so nothing is read until `connect` starts Kalshi again.
+    fn failed(
+        from: u64,
+        observe: Observe,
+    ) -> (Observe, impl FnMut(strategy::Source) -> Result<(), String>) {
+        let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let restarted = Arc::new(AtomicBool::new(false));
+        let (counted, back) = (reads.clone(), restarted.clone());
+        let observe: Observe = Arc::new(move |wanted: Option<&[Wanted]>| {
+            let read = counted.fetch_add(1, Ordering::SeqCst) + 1;
+            observe(wanted).map(|mut frame| {
+                if read >= from && !back.load(Ordering::SeqCst) {
+                    frame.open[strategy::Source::Kalshi as usize] = false;
+                    frame.results.clear();
+                }
+                frame
+            })
+        });
+        let connect = move |source| {
+            if source == strategy::Source::Kalshi && reads.load(Ordering::SeqCst) >= from {
+                restarted.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        };
+        (observe, connect)
+    }
+    /// Kalshi's provider fails before the close and does not come back by itself, so its result
+    /// is never read. The wait connects Kalshi again, as the window's Connect does, and the result
+    /// published after the close settles the holding.
+    #[test]
+    fn paper_run_connects_kalshi_again_to_settle_after_it_failed_before_the_close() {
+        let workspace = Workspace::new();
+        let engine = Engine::open(workspace.0.join("session.sqlite")).map(Arc::new);
+        let (observe, connect) = failed(16, moving(18));
+        let (outcome, connected, _) = headless(
+            &engine,
+            &workspace.0,
+            [&yes_at_most_50(), RUN_SETTINGS],
+            observe,
+            connect,
+            None,
+            0,
+        );
+        let report = outcome.unwrap();
+        assert_eq!(report["summary"]["run"]["pending_holdings"], false);
+        let market = &report["history"][0]["page"]["markets"][0];
+        assert_eq!(market["filled_quantity"], "1");
+        assert!(!market["settled_net"].is_null());
+        assert_eq!(connected, [strategy::Source::Kalshi; 2]);
     }
     /// Go naming the same disconnected source past the limit ends the wait with one line.
     #[test]

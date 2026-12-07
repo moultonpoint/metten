@@ -861,7 +861,10 @@ fn waiting_rules(rolling: bool, checkpoint: bool, deadline: u64) -> String {
         conditions.push(serde_json::json!({"type":"compare","left":{"reference":"average"},"comparison":"less_than","right":{"value":"50","unit":"contract_cents"}}));
     }
     if checkpoint {
-        document["checkpoints"] = serde_json::json!([{"id":"seen","remember_side":{"type":"fixed","side":"yes"},"during":{"start_seconds":0,"end_seconds":1},"when":{"type":"compare","left":{"reference":"ask"},"comparison":"less_than","right":{"value":"30","unit":"contract_cents"}}}]);
+        // The checkpoint also reads the opening reference: it waits for that, not only the ask.
+        document["checkpoints"] = serde_json::json!([{"id":"seen","remember_side":{"type":"fixed","side":"yes"},"during":{"start_seconds":0,"end_seconds":1},"when":{"type":"all","conditions":[
+            {"type":"compare","left":{"reference":"ask"},"comparison":"less_than","right":{"value":"30","unit":"contract_cents"}},
+            conditions[0].clone()]}}]);
         conditions.push(serde_json::json!({"type":"checkpoint_reached","checkpoint":"seen"}));
     }
     document["purchase_options"] = serde_json::json!([{"id":"buy","side":{"type":"fixed","side":"yes"},"during":{"start_seconds":0,"end_seconds":deadline},"when":{"type":"all","conditions":conditions}}]);
@@ -1839,4 +1842,200 @@ fn busy_price_updates_project_to_under_a_gigabyte_a_day() {
         "{per_checkpoint} bytes per checkpoint"
     );
     assert_eq!(driver.summary.control_state, "active");
+}
+
+/// Issue #99 step 4: a rule waits only for the inputs it reads. Coinbase is disconnected from
+/// `open + 5500` until it reconnects at `open + 8000`; the YES ask stays current throughout and
+/// is buyable from `ask_from`. Each case returns when its rule first bought (ms after open).
+fn bought_after_a_coinbase_gap(case: &str) -> Option<u64> {
+    let o = open(0);
+    let (gap_from, gap_to) = (o + 5500, o + 8000);
+    let compare = |reference: &str, value: &str| serde_json::json!({"type":"compare","left":{"reference":reference},"comparison":"at_least","right":{"value":value,"unit":"usd_per_btc"}});
+    let ask = serde_json::json!({"type":"compare","left":{"reference":"ask"},"comparison":"less_than","right":{"value":"50","unit":"contract_cents"}});
+    let all = |condition: serde_json::Value| serde_json::json!({"type":"all","conditions":[condition, ask]});
+    let mut measurements = serde_json::json!([]);
+    let options = match case {
+        "hold" => vec![all(
+            serde_json::json!({"type":"held_for","condition":compare("coinbase","90000"),"duration_seconds":10}),
+        )],
+        "rolling" => {
+            measurements = serde_json::json!([{"id":"average","operation":"rolling_average","of":{"reference":"coinbase"},"lookback_seconds":3}]);
+            vec![all(compare("average", "90000"))]
+        }
+        "crossing" => vec![all(
+            serde_json::json!({"type":"crossed_above","left":{"reference":"coinbase"},"right":{"value":"90000","unit":"usd_per_btc"}}),
+        )],
+        "confirmation" => vec![all(
+            serde_json::json!({"type":"confirmed_updates","condition":compare("coinbase","90000"),"count":4,"count_input":"coinbase"}),
+        )],
+        "current" => vec![all(compare("coinbase", "90000"))],
+        // The preferred option reads Coinbase; the fallback reads only the ask.
+        _ => vec![all(compare("coinbase", "1000000")), ask.clone()],
+    };
+    let document = serde_json::json!({"format":2,"name":"Waits only for what it reads","inputs":[
+        {"id":"ask","source":"kalshi","instrument":"current_contract","field":"buyable_ask","unit":"contract_cents","side":"yes"},
+        {"id":"coinbase","source":"coinbase","instrument":"btc_usd","field":"last_trade","unit":"usd_per_btc"}
+    ],"measurements":measurements,"purchase_options":options.into_iter().enumerate().map(|(i, when)| serde_json::json!({"id":format!("option{i}"),"side":{"type":"fixed","side":"yes"},"when":when})).collect::<Vec<_>>()});
+    let coinbase_at = |t: u64| -> Option<&str> {
+        if case == "never" || (gap_from..gap_to).contains(&t) {
+            return None;
+        }
+        Some(match case {
+            "crossing" if t <= o + 5000 || t == o + 12_000 => "89000",
+            "crossing" => "91000",
+            "confirmation" if t <= o + 3000 => "89000",
+            "current" if t == gap_to || t == gap_to + 1000 => "89000",
+            "current" => "91000",
+            _ => "90000",
+        })
+    };
+    let ask_from = match case {
+        "rolling" => o + 9000,
+        "current" | "unrelated" => o + 6000,
+        _ => o + 1000,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+    let mut start = observed(&engine);
+    start.strategy_version_id = save(&engine, &document.to_string());
+    let mut driver = Driver::from_start(&engine, start);
+    let connection = |driver: &mut Driver, at: u64, provider, state| {
+        let token = driver.context.tokens[if provider == src::Provider::Kalshi {
+            src::Stream::Book
+        } else {
+            src::Stream::Coinbase
+        } as usize];
+        driver.source(
+            at,
+            src::SourceEvent::Connection {
+                provider,
+                token,
+                state,
+            },
+        );
+    };
+    let mut number = 0;
+    let mut coinbase = |driver: &mut Driver, at: u64, v: &str, from: Option<u64>| {
+        let binding = find(
+            &engine.paper_catalog(driver.context.run_id).unwrap(),
+            "coinbase",
+            None,
+        );
+        number += 1;
+        driver.source(
+            at,
+            src::SourceEvent::Update {
+                stream: src::Stream::Coinbase,
+                token: driver.context.tokens[src::Stream::Coinbase as usize],
+                coverage: from
+                    .map(|from| rules::CoverageFact {
+                        binding_id: binding.binding_id,
+                        start_ms: from,
+                        end_ms: at,
+                    })
+                    .into_iter()
+                    .collect(),
+                updates: vec![value(
+                    binding,
+                    rules::RuleUnit::UsdPerBtc,
+                    v,
+                    from.map(|_| number),
+                    at + 10_000,
+                )],
+            },
+        );
+    };
+    connection(&mut driver, 0, src::Provider::Kalshi, src::Connection::Open);
+    connection(
+        &mut driver,
+        0,
+        src::Provider::Coinbase,
+        src::Connection::Open,
+    );
+    register(&mut driver, 0, 0);
+    if let Some(v) = coinbase_at(0) {
+        coinbase(&mut driver, 0, v, None);
+    }
+    asks(&mut driver, o - 1, 0, "60", "60", None);
+    driver.source(
+        o,
+        src::SourceEvent::Boundary {
+            market_id: market(0),
+        },
+    );
+    let mut previous = 0;
+    for second in 1..=25 {
+        let t = o + second * 1000;
+        if t == gap_from + 500 {
+            connection(
+                &mut driver,
+                gap_from,
+                src::Provider::Coinbase,
+                src::Connection::Disconnected,
+            );
+        }
+        if t == gap_to {
+            connection(
+                &mut driver,
+                t,
+                src::Provider::Coinbase,
+                src::Connection::Open,
+            );
+        }
+        if let Some(v) = coinbase_at(t) {
+            coinbase(&mut driver, t, v, (t != gap_to).then_some(previous));
+            previous = t;
+        }
+        let yes = if t >= ask_from { "40" } else { "60" };
+        asks(&mut driver, t, 0, yes, "60", Some(second));
+        let book = Book {
+            side: rules::Side::Yes,
+            binding_id: binding(&driver, 0, rules::Side::Yes).binding_id,
+            ask: price(yes),
+            ..no_book(&driver, t, 0, second)
+        };
+        driver.input(t, Payload::Book(book));
+        let receipt = engine
+            .paper_history(Some(driver.context.run_id), None)
+            .unwrap()
+            .markets
+            .remove(0);
+        assert!(receipt.participated, "{case}");
+        if let Some(at) = receipt.attempt_virtual_ms {
+            assert_eq!(receipt.filled_quantity.as_deref(), Some("10"), "{case}");
+            return Some(at.parse::<u64>().unwrap() - o);
+        }
+    }
+    None
+}
+
+/// A rule that does not read the missing input fires through the gap, and when that input never
+/// arrives at all.
+#[test]
+fn a_rule_fires_while_an_input_it_does_not_read_is_missing() {
+    assert_eq!(bought_after_a_coinbase_gap("unrelated"), Some(6000));
+    assert_eq!(bought_after_a_coinbase_gap("never"), Some(1000));
+}
+
+/// A gap in a condition's own input resets it: each would have bought earlier had it kept its
+/// state across the gap (hold at 10 s, rolling average at 9 s, crossing at 9 s, confirmation at
+/// 10 s).
+#[test]
+fn a_gap_in_its_own_input_resets_holds_crossings_counts_and_rolling_windows() {
+    // Ten seconds of fresh evidence after the reconnect at 8 s.
+    assert_eq!(bought_after_a_coinbase_gap("hold"), Some(18_000));
+    // Unusable until the gap's cells leave the three-second window.
+    assert_eq!(bought_after_a_coinbase_gap("rolling"), Some(11_000));
+    // 89000 before the gap and 91000 after it is no crossing; 89000 then 91000 at 13 s is.
+    assert_eq!(bought_after_a_coinbase_gap("crossing"), Some(13_000));
+    // Two confirmations before the gap are lost: four more after it, from 9 s.
+    assert_eq!(bought_after_a_coinbase_gap("confirmation"), Some(12_000));
+}
+
+/// A rule reading the missing input does not fire during the gap (its last value qualified and
+/// the ask did from 6 s), nor on that earlier value once reconnected: only on 91000 at 10 s.
+#[test]
+fn a_rule_reading_the_missing_input_waits_for_fresh_values() {
+    assert_eq!(bought_after_a_coinbase_gap("current"), Some(10_000));
 }

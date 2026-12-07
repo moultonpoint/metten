@@ -1480,6 +1480,10 @@ impl Run {
                                 && !self.live
                                 && safe_to_resume
                                 && decision.phase == "Active"
+                                && self
+                                    .evaluator
+                                    .as_ref()
+                                    .is_some_and(|e| e.all_inputs_ready())
                             {
                                 transition_market = Some(market.clone());
                             }

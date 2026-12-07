@@ -3566,8 +3566,7 @@ async fn run_metadata(
                         Ok(discovered) => {
                             *metadata_validated = true;
                             let (reply, receive) = tokio::sync::oneshot::channel();
-                            let install_started = Instant::now();
-                            let deadline = install_started + SHUTDOWN;
+                            let deadline = Instant::now() + SHUTDOWN;
                             let installed = bounded(&mut stop, deadline, async {
                                 command
                                     .send(SourceCommand::Markets {
@@ -3785,8 +3784,10 @@ fn utc_text(ms: i64) -> String {
 }
 /// Prints one feed loss, stamped with the UTC time it was found.
 pub fn print_loss(what: std::fmt::Arguments) {
+    use std::io::Write;
     let at = utc_now_ms().map_or_else(|_| "an unknown time".into(), utc_text);
-    eprintln!("paper feed lost at {at}: {what}");
+    // Runs under the lock every feed read shares: a closed stderr must not panic it.
+    let _ = writeln!(std::io::stderr(), "paper feed lost at {at}: {what}");
 }
 fn utc_now_ms() -> Result<i64, Failure> {
     i64::try_from(

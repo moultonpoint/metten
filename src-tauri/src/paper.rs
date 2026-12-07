@@ -474,6 +474,9 @@ pub fn dispatch(
                 })
                 .transpose()?;
             let (paused, stop_after, generation) = engine.paper_effective();
+            if let Some(playback) = state.playback.as_mut() {
+                playback.join_if_finished();
+            }
             let error = state
                 .playback
                 .as_ref()
@@ -2064,7 +2067,7 @@ pub fn paper_run(
             Err(e) => return Err(not_started(e)),
         }
     };
-    println!(
+    eprintln!(
         "paper run {run_id} started; touch {} to stop after the current market",
         stop.display()
     );
@@ -4865,6 +4868,38 @@ mod tests {
             &owner,
             Instant::now() + Duration::from_secs(1)
         ));
+    }
+    #[test]
+    fn a_driver_that_panicked_shows_in_the_next_snapshot() {
+        let workspace = Workspace::new();
+        let engine = Arc::new(Engine::open(workspace.0.join("session.sqlite")).unwrap());
+        let text = include_str!("../../examples/learning.json");
+        let metten_engine::StrategyResponse::Saved { version } = engine
+            .strategies(metten_engine::StrategyRequest::Save {
+                json: text.into(),
+                reviewed_json: text.into(),
+            })
+            .unwrap()
+        else {
+            panic!("save failed")
+        };
+        let mut state = NativePaper::manual();
+        let first = dispatch(engine.clone(), &mut state, decode_request(&json!({"operation":"start","start_uuid":"00000000-0000-4000-8000-000000000001","version_id":version.id,"settings":{"quantity":"10","minimum_price":"0","maximum_price":"100","starting_balance":"100","maximum_loss":"100","profit_target":null,"resume_next_day":false}})).unwrap()).unwrap();
+        let id = positive_id(first["run"]["run_id"].as_str().unwrap()).unwrap();
+        let thread = thread::spawn(|| std::panic::resume_unwind(Box::new(())));
+        while !thread.is_finished() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        state.playback = Some(Playback {
+            run_id: id,
+            stop: state.stop_signal(),
+            error: Arc::new(Mutex::new(None)),
+            thread: Some(thread),
+        });
+        let snapshot =
+            dispatch(engine, &mut state, Request::Snapshot { version_id: None }).unwrap();
+        // The command's poll loop ends on this, then exits non-zero.
+        assert_eq!(snapshot["playback_error"], "unconfirmed");
     }
     #[test]
     fn playback_timeout_keeps_the_handle_until_actual_exit() {

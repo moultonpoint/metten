@@ -2,7 +2,7 @@
 use super::Failure;
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-pub const ADAPTER_BYTES: usize = 48 * 1024 * 1024;
+pub const ADAPTER_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Clone)]
 pub struct Memory(Arc<Semaphore>);
 impl Default for Memory {

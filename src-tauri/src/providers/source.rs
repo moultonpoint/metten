@@ -76,9 +76,9 @@ const PAPER_READER: Duration = Duration::from_secs(10);
 const PAPER_BOOK_RECEIPTS: usize = PAPER_READER.as_millis() as usize + 1;
 /// Quiet receipts allow growth of both their timestamps and the confirmations built from them.
 /// About 7.4 MiB in all (the 512-trade queue adds 0.75 MiB); a read briefly holds two, 14.9 MiB of
-/// the adapters' 48 MiB. With three sockets and their readers, both books, decoder scratch,
-/// discovery and views, every bounded charge at once is 46.4 MiB; eight full raw slots on top are
-/// refused.
+/// the adapters' 64 MiB. With three sockets and their readers, both books, decoder scratch,
+/// discovery and views, every bounded charge at once is 46.4 MiB; eight full raw slots on top (54.4
+/// MiB) now fit.
 const PAPER_QUEUE_BYTES: usize = (4 * PAPER_CHANGES + PAPER_TRADE_CHANGES) * PAPER_CHANGE_BYTES
     + PAPER_BOOK_CHANGES * PAPER_BOOK_CHANGE_BYTES
     + 64 * PAPER_BOOK_RECEIPTS;

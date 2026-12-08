@@ -1936,7 +1936,7 @@ const SETTLE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30
 /// have a whole window to run when that run ended, then its result is published. A restart's Go
 /// also waits this long for a feed that is down.
 const GO_SETTLE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 4 } else { 1200 });
-/// How often that wait connects Kalshi again while it is down: at most 10 times in 5 minutes.
+/// How often that wait connects Kalshi again while it is down: at most 40 times in 20 minutes.
 const RECONNECT_EVERY: Duration = Duration::from_secs(30);
 /// Decision 4 (issue #99): a run the engine stopped on an error starts again, at most this many
 /// times within `RESTART_WINDOW`; the next error ends the command.
@@ -2289,7 +2289,10 @@ pub fn paper_run(
                 let Some(why) = why else {
                     return Ok(document(reports));
                 };
-                if !error || stop.exists() {
+                if error && stop.exists() {
+                    eprintln!("{why}; not restarted: {} was touched", stop.display());
+                    return Ok(document(reports));
+                } else if !error {
                     why
                 } else if restart_allowed(&mut restarts, Instant::now()) {
                     eprintln!(

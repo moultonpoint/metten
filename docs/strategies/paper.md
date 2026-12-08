@@ -30,20 +30,28 @@ Each holding settles only from its market's final Kalshi result, read after clos
 
 If the engine stops a run the command did not ask to stop (an engine error, or a feed loss that arrived while the engine was still recording an earlier input), the command prints one `paper run <id> stopped by the engine: <reason>; starting a new run` line, waits for that run's holding the same way, for up to 20 minutes, and presses Go again. Touching the stop file during that wait ends the command normally with that run's report and no new run. The new run's Go waits up to 20 minutes for a source whose data has not come back, connecting it again at most every 30 seconds. The new run starts with the money the stopped run ended with, and continues its daily account: on the same UTC day it keeps that day's paper results and daily stop. Every other run, including the first run of each new command, has its own daily account, so an earlier command's daily stop never blocks the next one. It never buys a market an earlier run bought: a new run cannot start until every earlier holding has settled, by which time that market has closed. A run that ends unresolved, that you stopped or quit, or whose day a daily limit has ended (with `resume_next_day` false, even when an error stopped it first) is never restarted. After three restarts within an hour the next such stop ends the command non-zero, saying so. Standard output stays one JSON document for the whole command: the last run's `summary` and `history`, with each run before it, in the same shape, in `earlier_runs` (empty when nothing restarted).
 
-While the command runs, and while any paper run is active in the window, Metten keeps the Mac from sleeping when idle and out of App Nap. Closing a MacBook's lid still puts it to sleep: leave the lid open, or keep it on power with an external display. A crash of the command itself is not restarted from inside; run it in a loop that starts it again only after a crash, never after the command's own exit (0 once stopped as asked, 1 with a reason):
+While the command runs, and while any paper run is active in the window, Metten keeps the Mac from sleeping when idle and out of App Nap. Closing a MacBook's lid still puts it to sleep: leave the lid open, or keep it on power with an external display. A crash of the command itself is not restarted from inside; run it in a loop that starts it again only after a crash, at most three times an hour, never after the command's own exit (0 once stopped as asked, 1 with a reason):
 
 ```sh
+crashes=0; since=0
 while true; do
   Metten.app/Contents/MacOS/metten --paper-run strategy.json settings.json >> paper-runs.jsonl
-  status=$?
+  code=$?
   # 0: stopped as asked; 1: gave up and said why; 126, 127: could not run it
-  case $status in 0|1|126|127) break ;; esac
-  echo "metten crashed (exit $status); starting it again in 10 s" >&2
+  case $code in 0|1|126|127) break ;; esac
+  now=$(date +%s)
+  [ $((now - since)) -ge 3600 ] && { crashes=0; since=$now; }
+  crashes=$((crashes + 1))
+  if [ $crashes -gt 3 ]; then
+    echo "metten crashed 4 times within an hour (exit $code); not starting it again" >&2
+    break
+  fi
+  echo "metten crashed (exit $code); starting it again in 10 s" >&2
   sleep 10
 done
 ```
 
-Each start that runs appends one JSON line to `paper-runs.jsonl`; a start that ends before any run started appends nothing. A run interrupted by a crash is closed when the next start opens the workspace; the new command's run starts its own daily account, from the settings file's balance.
+Each start that runs appends one JSON line to `paper-runs.jsonl`; a start that ends before any run started appends nothing. A run interrupted by a crash is closed when the next start opens the workspace; the new command's run starts its own daily account, from the settings file's balance, so a crash resets that day's paper stop.
 
 Reading the stored Kalshi key needs a signed build. Put your signing in the untracked `src-tauri/tauri.macos.conf.json`, which `npm run tauri build` merges automatically: `{"bundle":{"macOS":{"signingIdentity":"<your Apple Development identity>","entitlements":"<path to entitlements>","files":{"embedded.provisionprofile":"<path to provisioning profile>"}}}}`. The entitlements carry the application identifier, team identifier and keychain access group that the profile allows. Keep the identity, entitlements and profile out of the repository.
 

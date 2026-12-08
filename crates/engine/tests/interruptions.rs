@@ -730,6 +730,10 @@ fn a_continued_run_must_be_this_workspaces_latest_stopped_paper_run() {
         refused(again(start.clone(), 3, Some(first.context.run_id))),
         "continued_run_not_latest"
     );
+    // A continued run never moves to live: its live check would read the paper chain's account.
+    let mut transition = again(start.clone(), 3, Some(second.context.run_id));
+    transition.auto_transition = true;
+    assert_eq!(refused(transition), "range");
     // Without daily limits there is no account to continue.
     let mut unlimited = again(start, 3, Some(second.context.run_id));
     unlimited.settings.limits = None;

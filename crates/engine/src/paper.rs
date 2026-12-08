@@ -299,7 +299,7 @@ impl Start {
             || self.go_utc_ms < 899000
             || self
                 .continues
-                .is_some_and(|run| run <= 0 || self.settings.limits.is_none())
+                .is_some_and(|run| run <= 0 || self.settings.limits.is_none() || self.auto_transition)
             // Observed runs take on markets as discovered and settle only from supplied results.
             || (self.markets.is_empty() != (self.scenario_revision == OBSERVED_REVISION))
             || (self.scenario_revision == OBSERVED_REVISION && !self.settlement_manifest.is_empty())

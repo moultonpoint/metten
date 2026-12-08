@@ -157,6 +157,7 @@ impl NativePaper {
         let thread = thread::Builder::new()
             .name("metten-paper-playback".into())
             .spawn(move || {
+                let _awake = keep_awake();
                 let result = (|| {
                     let mut driver = driver;
                     if let Some((observe, mut observed, go, first)) = observed {
@@ -1928,8 +1929,33 @@ const RUN_POLL: Duration = Duration::from_millis(250);
 const LATE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 /// How long a stopped `--paper-run` asks for its last holdings' final results before printing.
 const SETTLE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 300 });
+/// How long a holding left by the run before may take to settle before Go: its market may still
+/// have a whole window to run when that run ended, then its result is published.
+const GO_SETTLE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 1200 });
 /// How often that wait connects Kalshi again while it is down: at most 10 times in 5 minutes.
 const RECONNECT_EVERY: Duration = Duration::from_secs(30);
+/// Decision 4 (issue #99): a run the engine stopped on an error starts again, at most this many
+/// times within `RESTART_WINDOW`; the next error ends the command.
+const RESTARTS: usize = 3;
+const RESTART_WINDOW: Duration = Duration::from_secs(3600);
+
+/// Keeps the Mac from idle sleep and this app out of App Nap, which runs a background app's
+/// engine several times slower, until the returned value is dropped.
+fn keep_awake() -> impl Drop {
+    struct End<F: FnMut()>(F);
+    impl<F: FnMut()> Drop for End<F> {
+        fn drop(&mut self) {
+            (self.0)()
+        }
+    }
+    let info = objc2_foundation::NSProcessInfo::processInfo();
+    let activity = info.beginActivityWithOptions_reason(
+        objc2_foundation::NSActivityOptions::UserInitiated,
+        objc2_foundation::ns_string!("paper run"),
+    );
+    // SAFETY: `activity` is the token `beginActivity` returned, and it is ended only here, once.
+    End(move || unsafe { info.endActivity(&activity) })
+}
 
 /// `metten --paper-run <strategy.json> <settings.json>`; `None` when started otherwise.
 pub fn run_args() -> Option<Result<[std::path::PathBuf; 2], &'static str>> {
@@ -1966,29 +1992,29 @@ pub fn paper_run(
     }
     let text =
         std::fs::read_to_string(strategy).map_err(|e| format!("strategy file unreadable: {e}"))?;
-    let settings: Value = std::fs::read(settings)
+    let mut settings: Value = std::fs::read(settings)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .ok_or("settings file is not readable JSON")?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| "clock unavailable")?
-        .as_nanos();
-    let h = format!("{nanos:032x}");
-    let uuid = format!(
-        "{}-{}-{}-{}-{}",
-        &h[..8],
-        &h[8..12],
-        &h[12..16],
-        &h[16..20],
-        &h[20..]
-    );
-    // The window's Go request, so settings pass its validation unchanged.
-    let go = |version: i64| {
+    // The window's Go request, so settings pass its validation unchanged; each run has its own id.
+    let go = |settings: &Value, version: i64| {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "clock unavailable")?
+            .as_nanos();
+        let h = format!("{nanos:032x}");
+        let uuid = format!(
+            "{}-{}-{}-{}-{}",
+            &h[..8],
+            &h[8..12],
+            &h[12..16],
+            &h[16..20],
+            &h[20..]
+        );
         decode_request(&json!({"operation":"start","origin":"observed","start_uuid":uuid,"version_id":version.to_string(),"settings":settings}))
             .map_err(|e| format!("settings file rejected: {}", e.code))
     };
-    go(1)?;
+    go(&settings, 1)?;
     let save = metten_engine::StrategyRequest::Save {
         json: text.clone(),
         reviewed_json: text,
@@ -2018,134 +2044,217 @@ pub fn paper_run(
     for source in sources {
         connect(source)?;
     }
-    // A holding the last run's wait left pending blocks every new start: settle it first.
+    // Issue #99 decision 4: the Mac stays awake and the engine keeps full speed while this runs.
+    let _awake = keep_awake();
     let not_started = |e: Failure| format!("paper run not started: {}", e.code);
-    let mut latest = json!(engine.paper_latest().map_err(not_started)?);
-    if latest["control_state"] == "stopped" && latest["pending_holdings"] == true {
-        let id = positive_id(latest["run_id"].as_str().unwrap_or_default()).map_err(not_started)?;
-        if let Some(why) = settle(id, &mut latest, connect, paper).map_err(not_started)? {
-            return Err(format!(
-                "paper run not started: run {id}'s holding is still pending after {} minutes: {why}",
-                SETTLE_LIMIT.as_secs() / 60
-            ));
-        }
-        eprintln!("paper run {id}'s holding settled");
-    }
-    let mut waiting = ("", Instant::now());
-    let run_id = loop {
-        if let Some(reason) = refused() {
-            return Err(reason);
-        }
-        match paper(go(version)?) {
-            Ok(reply) => {
-                break positive_id(reply["run"]["run_id"].as_str().unwrap_or_default())
-                    .map_err(|e| e.code)?;
-            }
-            Err(e) if e.code.ends_with("_disconnected") => {
-                if waiting.0 != e.code {
-                    eprintln!("paper run waiting: {}", e.code);
-                    waiting = (e.code, Instant::now());
-                } else if waiting.1.elapsed() >= LATE_LIMIT {
-                    // Connected but quiet looks the same to Go: no usable data either way.
-                    let source = match e.code {
-                        "kalshi_disconnected" => "Kalshi",
-                        "brti_disconnected" => "BRTI",
-                        "coinbase_disconnected" => "Coinbase",
-                        "kraken_disconnected" => "Kraken",
-                        code => code,
-                    };
+    // Every run this command started, oldest first; the last one is the summary.
+    let mut reports: Vec<Value> = Vec::new();
+    let mut restarts: Vec<Instant> = Vec::new();
+    loop {
+        // The run's report, why it is not a clean finish, and whether the engine stopped it.
+        let mut run = || -> Result<(Value, Option<String>, bool), String> {
+            // A holding the last run's wait left pending blocks every new start: settle it first.
+            let mut latest = json!(engine.paper_latest().map_err(not_started)?);
+            if latest["control_state"] == "stopped" && latest["pending_holdings"] == true {
+                let id = positive_id(latest["run_id"].as_str().unwrap_or_default())
+                    .map_err(not_started)?;
+                if let Some(why) =
+                    settle(id, &mut latest, GO_SETTLE_LIMIT, connect, paper).map_err(not_started)?
+                {
                     return Err(format!(
-                        "paper run not started: no usable data from {source} for {} s",
-                        LATE_LIMIT.as_secs()
+                        "paper run not started: run {id}'s holding is still pending after {} minutes: {why}",
+                        GO_SETTLE_LIMIT.as_secs() / 60
                     ));
                 }
+                eprintln!("paper run {id}'s holding settled");
+            }
+            // A restarted run carries on with the money the run before it ended with.
+            if !reports.is_empty() {
+                let cash: i64 = latest["cash"]
+                    .as_str()
+                    .and_then(|c| c.parse().ok())
+                    .ok_or("paper run not started: the last run's balance is unreadable")?;
+                settings["starting_balance"] =
+                    format!("{}.{:08}", cash / DOLLAR, cash % DOLLAR).into();
+            }
+            let go = go(&settings, version)?;
+            let mut waiting = ("", Instant::now());
+            let run_id = loop {
+                if let Some(reason) = refused() {
+                    return Err(reason);
+                }
+                match paper(go.clone()) {
+                    Ok(reply) => {
+                        break positive_id(reply["run"]["run_id"].as_str().unwrap_or_default())
+                            .map_err(|e| e.code)?;
+                    }
+                    // `busy`: the run before is still finishing its last input.
+                    Err(e) if e.code.ends_with("_disconnected") || e.code == "busy" => {
+                        if waiting.0 != e.code {
+                            eprintln!("paper run waiting: {}", e.code);
+                            waiting = (e.code, Instant::now());
+                        } else if waiting.1.elapsed() >= LATE_LIMIT {
+                            // Connected but quiet looks the same to Go: no usable data either way.
+                            let source = match e.code {
+                                "kalshi_disconnected" => "Kalshi",
+                                "brti_disconnected" => "BRTI",
+                                "coinbase_disconnected" => "Coinbase",
+                                "kraken_disconnected" => "Kraken",
+                                code => code,
+                            };
+                            return Err(format!(
+                                "paper run not started: no usable data from {source} for {} s",
+                                LATE_LIMIT.as_secs()
+                            ));
+                        }
+                        thread::sleep(RUN_POLL);
+                    }
+                    Err(e) if e.code == "run_active" => {
+                        return Err("paper run not started: an earlier run is unresolved, has a purchase still being checked or holds an unsettled result; review it in Metten's window".into());
+                    }
+                    Err(e) => return Err(not_started(e)),
+                }
+            };
+            eprintln!(
+                "paper run {run_id} started; touch {} to stop after the current market",
+                stop.display()
+            );
+            let failed = |e: Failure| format!("paper run {run_id}: {}", e.code);
+            let mut requested = false;
+            let mut summary = loop {
                 thread::sleep(RUN_POLL);
+                // The stop is fenced before the engine can answer busy; the next poll asks again.
+                if !requested && stop.exists() {
+                    requested = paper(Request::StopAfterMarket { run_id }).is_ok();
+                }
+                let snapshot = paper(Request::Snapshot { version_id: None }).map_err(failed)?;
+                if !snapshot["playback_error"].is_null()
+                    || matches!(
+                        snapshot["run"]["control_state"].as_str(),
+                        Some("stopped" | "unresolved")
+                    )
+                {
+                    break snapshot;
+                }
+            };
+            // A run stops cleanly on this command's Stop after market, or at an opening its daily
+            // limit blocks when it may not resume the next day. Any other stop is the engine's,
+            // after an error or a feed loss that came while it was busy.
+            let run = &summary["run"];
+            // A stop the engine refused as busy is still fenced, so the file is what counts.
+            let asked = requested || stop.exists();
+            let stopped = run["control_state"] == "stopped";
+            let limit = run["daily_risk"]["stop_reason"].is_string()
+                && run["daily_risk"]["resume_next_day"] == false;
+            let engine_stop = stopped && !asked && (!run["error_code"].is_null() || !limit);
+            let clean = stopped
+                && !engine_stop
+                && run["error_code"].is_null()
+                && summary["playback_error"].is_null();
+            // The last market's result is published after its close: wait for it so the printed
+            // summary is final. A run the engine stopped may hold a market that has not closed.
+            let wait = if clean {
+                SETTLE_LIMIT
+            } else if engine_stop {
+                GO_SETTLE_LIMIT
+            } else {
+                Duration::ZERO
+            };
+            let waited = if wait.is_zero() {
+                None
+            } else {
+                settle(run_id, &mut summary["run"], wait, connect, paper).map_err(failed)?
+            };
+            let mut history = Vec::new();
+            let mut before = None;
+            loop {
+                let page = paper(Request::History {
+                    run_id: Some(run_id),
+                    before_paper_market_id: before,
+                })
+                .map_err(failed)?;
+                before = page["page"]["next_cursor"]
+                    .as_str()
+                    .and_then(|c| c.parse().ok());
+                history.push(page);
+                if before.is_none() {
+                    break;
+                }
             }
-            Err(e) if e.code == "run_active" => {
-                return Err("paper run not started: an earlier run is unresolved, has a purchase still being checked or holds an unsettled result; review it in Metten's window".into());
+            let why = if let Some(why) = waited {
+                Some(format!(
+                    "paper run {run_id} stopped, but its last market's result was not out after {} minutes: {why}",
+                    wait.as_secs() / 60
+                ))
+            } else if clean && summary["run"]["pending_holdings"] == false {
+                None
+            } else if engine_stop {
+                let code = summary["run"]["error_code"]
+                    .as_str()
+                    .unwrap_or("a feed loss while it was busy");
+                Some(format!("paper run {run_id} stopped by the engine: {code}"))
+            } else {
+                Some(format!(
+                    "paper run {run_id} ended {}: {} {}",
+                    summary["run"]["control_state"],
+                    summary["run"]["error_code"],
+                    summary["playback_error"]
+                ))
+            };
+            let report = json!({"summary":summary,"history":history});
+            Ok((report, why, engine_stop && waited.is_none()))
+        };
+        let outcome = run();
+        // One JSON document for the whole command: the last run's summary and history, with the
+        // runs before it in `earlier_runs`.
+        let document = |mut reports: Vec<Value>| {
+            let mut last = reports.pop().unwrap_or_default();
+            last["earlier_runs"] = reports.into();
+            last
+        };
+        let why = match outcome {
+            // Only a run the engine stopped restarts: never an unresolved one or one asked to stop.
+            Ok((report, why, error)) => {
+                reports.push(report);
+                let Some(why) = why else {
+                    return Ok(document(reports));
+                };
+                restarts.retain(|at| at.elapsed() < RESTART_WINDOW);
+                if error && !stop.exists() && restarts.len() < RESTARTS {
+                    restarts.push(Instant::now());
+                    eprintln!(
+                        "{why}; starting a new run ({} of {RESTARTS} restarts this hour)",
+                        restarts.len()
+                    );
+                    continue;
+                }
+                if error && !stop.exists() {
+                    format!("{why}; not restarted: {RESTARTS} restarts already in the last hour")
+                } else {
+                    why
+                }
             }
-            Err(e) => return Err(not_started(e)),
-        }
-    };
-    eprintln!(
-        "paper run {run_id} started; touch {} to stop after the current market",
-        stop.display()
-    );
-    let failed = |e: Failure| format!("paper run {run_id}: {}", e.code);
-    let mut requested = false;
-    let mut summary = loop {
-        thread::sleep(RUN_POLL);
-        // The stop is fenced before the engine can answer busy; the next poll asks again.
-        if !requested && stop.exists() {
-            requested = paper(Request::StopAfterMarket { run_id }).is_ok();
-        }
-        let snapshot = paper(Request::Snapshot { version_id: None }).map_err(failed)?;
-        if !snapshot["playback_error"].is_null()
-            || matches!(
-                snapshot["run"]["control_state"].as_str(),
-                Some("stopped" | "unresolved")
-            )
-        {
-            break snapshot;
-        }
-    };
-    let clean = |s: &Value| {
-        s["run"]["control_state"] == "stopped"
-            && s["run"]["error_code"].is_null()
-            && s["playback_error"].is_null()
-    };
-    // The last market's result is published after its close: wait for it so the printed summary
-    // is final.
-    let waited = if clean(&summary) {
-        settle(run_id, &mut summary["run"], connect, paper).map_err(failed)?
-    } else {
-        None
-    };
-    let mut history = Vec::new();
-    let mut before = None;
-    loop {
-        let page = paper(Request::History {
-            run_id: Some(run_id),
-            before_paper_market_id: before,
-        })
-        .map_err(failed)?;
-        before = page["page"]["next_cursor"]
-            .as_str()
-            .and_then(|c| c.parse().ok());
-        history.push(page);
-        if before.is_none() {
-            break;
-        }
+            Err(why) if reports.is_empty() => return Err(why),
+            Err(why) => why,
+        };
+        println!("{}", document(reports));
+        return Err(why);
     }
-    let report = json!({"summary":summary,"history":history});
-    if clean(&summary) && summary["run"]["pending_holdings"] == false {
-        return Ok(report);
-    }
-    println!("{report}");
-    if let Some(why) = waited {
-        return Err(format!(
-            "paper run {run_id} stopped, but its last market's result was not out after {} minutes: {why}",
-            SETTLE_LIMIT.as_secs() / 60
-        ));
-    }
-    Err(format!(
-        "paper run {run_id} ended {}: {} {}",
-        summary["run"]["control_state"], summary["run"]["error_code"], summary["playback_error"]
-    ))
 }
 
 /// Asks for stopped run `run_id`'s pending results as the window's Check remaining outcomes does,
-/// until `run` (its summary) holds none or `SETTLE_LIMIT` passes; then, what it was waiting on.
+/// until `run` (its summary) holds none or `limit` passes; then, what it was waiting on.
 /// Results are read by Kalshi's source task, which ends for good on a failure other than a
 /// dropped connection; while Kalshi is down the wait connects it again, as the window's Connect
 /// does (that restarts only a task that has ended).
 fn settle(
     run_id: i64,
     run: &mut Value,
+    limit: Duration,
     connect: &mut dyn FnMut(strategy::Source) -> Result<(), String>,
     paper: &mut dyn FnMut(Request) -> Result<Value, Failure>,
 ) -> Result<Option<&'static str>, Failure> {
-    let settle_by = Instant::now() + SETTLE_LIMIT;
+    let settle_by = Instant::now() + limit;
     let mut refused = None;
     let mut reconnected: Option<Instant> = None;
     while run["pending_holdings"] == true {
@@ -2452,8 +2561,9 @@ fn check(
                 || !r.auto_transition
                 || r.transition_market.is_some()
                 || r.daily_risk.is_none_or(|risk| {
+                    // Paper runs share the day's account: both runs' settled results.
                     risk.mode != "paper"
-                        || risk.settled_net != "7368750000"
+                        || risk.settled_net != "8105620000"
                         || risk.pending_holdings != "0"
                 })
         })
@@ -4947,9 +5057,9 @@ mod tests {
     const RUN_SETTINGS: &str = r#"{"quantity":"1","minimum_price":"0","maximum_price":"100","starting_balance":"100","maximum_loss":"10","profit_target":null,"resume_next_day":false}"#;
     /// `--paper-run` on these files, with every request going through the window's dispatch
     /// (Stop after market fenced first, as the command does) and `observe` as the sources. The
-    /// operator touches the stop file once the run reports itself. The
-    /// first `busy` stop requests are fenced and then refused, as a busy engine does.
-    /// Returns the outcome, the sources connected and each paper request in order.
+    /// operator touches the stop file once a run reports itself as `stop_when` wants (any run,
+    /// for `any`). The first `busy` stop requests are fenced and then refused, as a busy engine
+    /// does. Returns the outcome, the sources connected and each paper request in order.
     #[allow(clippy::too_many_arguments)]
     fn headless(
         engine: &Result<Arc<Engine>, String>,
@@ -4959,6 +5069,7 @@ mod tests {
         mut connect: impl FnMut(strategy::Source) -> Result<(), String>,
         refused: Option<&str>,
         mut busy: usize,
+        stop_when: fn(&Value) -> bool,
     ) -> (Result<Value, String>, Vec<strategy::Source>, Vec<String>) {
         let files = [
             workspace.join("strategy.json"),
@@ -4999,7 +5110,7 @@ mod tests {
                     }
                 }
                 let reply = dispatch(engine.clone(), &mut state, request);
-                if name == "Snapshot" {
+                if name == "Snapshot" && reply.as_ref().is_ok_and(stop_when) {
                     std::fs::write(&stop, "").unwrap();
                 }
                 reply
@@ -5047,6 +5158,135 @@ mod tests {
             }
             Some(frame)
         })
+    }
+    fn any(_: &Value) -> bool {
+        true
+    }
+    /// Sources `BEHIND` the real clock like `moving`, with Kalshi listing the current and next
+    /// market as time moves and YES at 35 in each; every wanted result is out, won by `winner`.
+    fn rolling(winner: strategy::Side) -> Observe {
+        let mut sources = Sources::new();
+        sources.list(&[0, 1], None, 0);
+        let state = Mutex::new((sources, 0_u64, 0));
+        Arc::new(move |wanted: Option<&[Wanted]>| {
+            let (sources, reads, listed) = &mut *state.lock().unwrap();
+            *reads += 1;
+            // Each opening is read just after it, as `moving` reads market 0's.
+            let at = match *reads {
+                1 => open(0) - 1000,
+                n => open(0) + 200 + (n - 2) * 60_000,
+            };
+            let n = (at.saturating_sub(open(0)) / WINDOW as u64) as i64;
+            if n != *listed {
+                // The closed market retires before its successor's successor is listed.
+                sources.frame(at, None);
+                sources.list(&[n, n + 1], None, at);
+                *listed = n;
+            }
+            for n in [n, n + 1] {
+                sources.book(n, (35, "100"), (70, "100"), at);
+            }
+            let fixture: Option<Vec<Wanted>> =
+                wanted.map(|w| w.iter().map(|(t, c)| (t.clone(), c + BEHIND)).collect());
+            let mut frame = sources.frame(at, fixture.as_deref());
+            behind(&mut frame);
+            frame.read_utc -= BEHIND;
+            for (ticker, close) in wanted.unwrap_or_default() {
+                let receipt = frame.now_utc;
+                frame
+                    .results
+                    .push((ticker.clone(), winner, *close, receipt));
+            }
+            Some(frame)
+        })
+    }
+    /// The engine and its run's context, as last read before an input.
+    type LastRead = Arc<Mutex<Option<(std::sync::Weak<Engine>, InputContext)>>>;
+    /// The forced feed failure of decision 4 (issue #99): a Kalshi loss for the run arrives while
+    /// the engine is still recording a purchase, as a feed drop during a busy moment does. Each of
+    /// the first `losses` purchases meets one; `answer` false also loses their venue replies.
+    struct LossDuringPurchase {
+        venue: Box<dyn Venue>,
+        run: LastRead,
+        losses: usize,
+        answer: bool,
+    }
+    impl Venue for LossDuringPurchase {
+        fn submit(&mut self, order: &Order) -> Option<Fill> {
+            let fill = self.venue.submit(order);
+            if self.losses > 0 {
+                self.losses -= 1;
+                let (engine, context) = self.run.lock().unwrap().clone().unwrap();
+                let token = context.tokens[source::Stream::Book as usize];
+                let loss = Input {
+                    context,
+                    ordinal: 0,
+                    virtual_ms: 0,
+                    payload: Payload::Source(source::Envelope {
+                        clock: source::Clock {
+                            at_ms: 0,
+                            receipt_ms: 0,
+                            received_through_ms: 0,
+                            completed_frontier_ms: 0,
+                        },
+                        provider_identity: None,
+                        provider_time_utc: None,
+                        event: source::SourceEvent::Connection {
+                            provider: source::Provider::Kalshi,
+                            token,
+                            state: source::Connection::Disconnected,
+                        },
+                    }),
+                };
+                let refused = engine.upgrade().unwrap().paper_input(loss).unwrap_err();
+                assert_eq!(refused.code, "busy");
+            }
+            fill.filter(|_| self.answer)
+        }
+        fn lookup(&mut self, id: &str) -> Option<(Order, Fill)> {
+            self.venue.lookup(id).filter(|_| self.answer)
+        }
+    }
+    /// An engine whose purchases meet `LossDuringPurchase`, and `observe` read for it.
+    fn losing(
+        workspace: &std::path::Path,
+        losses: usize,
+        answer: bool,
+        observe: Observe,
+    ) -> (Result<Arc<Engine>, String>, Observe) {
+        let run = Arc::new(Mutex::new(None));
+        let venue_run = run.clone();
+        let engine = Engine::open_with_venue(workspace.join("session.sqlite"), move |venue| {
+            Box::new(LossDuringPurchase {
+                venue,
+                run: venue_run,
+                losses,
+                answer,
+            })
+        })
+        .map(Arc::new);
+        let reader = engine.clone().unwrap();
+        let observe: Observe = Arc::new(move |wanted: Option<&[Wanted]>| {
+            if let Some(id) = reader.paper_latest().ok().flatten()
+                && let Ok(context) = reader.paper_context(id.run_id.parse().unwrap())
+            {
+                *run.lock().unwrap() = Some((Arc::downgrade(&reader), context));
+            }
+            observe(wanted)
+        });
+        (engine, observe)
+    }
+    /// Each run's history rows, by run id.
+    fn markets(report: &Value) -> Vec<(String, Value)> {
+        report["earlier_runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain([report])
+            .flat_map(|run| run["history"].as_array().unwrap())
+            .flat_map(|page| page["page"]["markets"].as_array().unwrap().clone())
+            .map(|m| (m["run_id"].as_str().unwrap().to_owned(), m))
+            .collect()
     }
     fn kalshi_frame() -> Frame {
         let mut sources = Sources::new();
@@ -5108,6 +5348,7 @@ mod tests {
                 |_| Ok(()),
                 None,
                 0,
+                any,
             );
             let report = result.unwrap();
             assert_eq!(connected, wanted);
@@ -5156,6 +5397,7 @@ mod tests {
             |_| Ok(()),
             None,
             0,
+            any,
         );
         assert_eq!(
             result.unwrap()["summary"]["run"]["control_state"],
@@ -5181,6 +5423,7 @@ mod tests {
             |_| Ok(()),
             None,
             2,
+            any,
         );
         let report = result.unwrap();
         assert_eq!(report["summary"]["run"]["control_state"], "stopped");
@@ -5201,6 +5444,7 @@ mod tests {
             |_| Ok(()),
             None,
             0,
+            any,
         );
         let report = result.unwrap();
         assert_eq!(report["summary"]["run"]["pending_holdings"], false);
@@ -5225,6 +5469,7 @@ mod tests {
             |_| Ok(()),
             None,
             0,
+            any,
         );
         let error = result.unwrap_err();
         assert!(
@@ -5252,6 +5497,7 @@ mod tests {
                     |_| Ok(()),
                     None,
                     0,
+                    any,
                 )
             };
             assert!(run(moving(u64::MAX)).0.is_err());
@@ -5311,6 +5557,7 @@ mod tests {
                 },
                 None,
                 0,
+                any,
             );
             let run = engine.as_ref().unwrap().paper_latest().unwrap().unwrap();
             assert_eq!(run.control_state, "stopped");
@@ -5372,6 +5619,7 @@ mod tests {
             connect,
             None,
             0,
+            any,
         );
         let report = outcome.unwrap();
         assert_eq!(report["summary"]["run"]["pending_holdings"], false);
@@ -5395,6 +5643,7 @@ mod tests {
             |_| Ok(()),
             None,
             0,
+            any,
         );
         assert_eq!(
             result.unwrap_err(),
@@ -5472,6 +5721,7 @@ mod tests {
                 connect,
                 refused,
                 0,
+                any,
             );
             let error = result.unwrap_err();
             assert!(error.contains(reason), "{error} lacks {reason}");
@@ -5495,6 +5745,7 @@ mod tests {
             |_| Ok(()),
             Some("kalshi access refused"),
             0,
+            any,
         );
         assert_eq!(result.unwrap_err(), "kalshi access refused");
         // A second copy cannot open the same workspace.
@@ -5507,8 +5758,158 @@ mod tests {
             |_| Ok(()),
             None,
             0,
+            any,
         );
         assert!(result.unwrap_err().starts_with("workspace unavailable"));
         assert!(connected.is_empty() && requests.is_empty());
+    }
+
+    /// A feed failure ends the first run with an engine error: without anyone touching it, the
+    /// command starts a new run, which never buys the market the first one bought. Both runs are
+    /// in the one printed document, the first under `earlier_runs`.
+    #[test]
+    fn paper_run_restarts_after_a_feed_failure_and_never_rebuys_a_market() {
+        let workspace = Workspace::new();
+        let (engine, observe) = losing(&workspace.0, 1, true, rolling(strategy::Side::Yes));
+        let (outcome, _, requests) = headless(
+            &engine,
+            &workspace.0,
+            [&yes_at_most_50(), RUN_SETTINGS],
+            observe,
+            |_| Ok(()),
+            None,
+            0,
+            |s| s["run"]["run_id"] == "2" && s["run"]["pending_holdings"] == true,
+        );
+        let report = outcome.unwrap();
+        let first = &report["earlier_runs"][0]["summary"]["run"];
+        assert_eq!(first["run_id"], "1");
+        assert_eq!(first["control_state"], "stopped");
+        assert_eq!(report["earlier_runs"].as_array().unwrap().len(), 1);
+        // Nobody asked the first run to stop.
+        let second_go = requests
+            .iter()
+            .rposition(|r| r.starts_with("Start"))
+            .unwrap();
+        assert!(!requests[..second_go].contains(&"StopAfterMarket".to_owned()));
+        let second = &report["summary"]["run"];
+        assert_eq!(second["run_id"], "2");
+        assert!(second["error_code"].is_null());
+        assert_eq!(second["pending_holdings"], false);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| *r == "Start stop_file=false")
+                .count(),
+            2
+        );
+        let bought = |run: &str| -> Vec<String> {
+            markets(&report)
+                .into_iter()
+                .filter(|(id, m)| id == run && m["filled_quantity"] != "0")
+                .map(|(_, m)| m["source_market_id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(bought("1"), [ticker(0)]);
+        assert!(!bought("2").is_empty());
+        assert!(!bought("2").contains(&ticker(0)), "{:?}", bought("2"));
+    }
+    /// A run that hits its daily profit target and then ends on a feed failure restarts the same
+    /// UTC day still stopped for that day, with the money the first run ended with.
+    #[test]
+    fn paper_run_restarted_the_same_day_keeps_the_daily_stop_and_balance() {
+        let workspace = Workspace::new();
+        let (engine, observe) = losing(&workspace.0, 1, true, rolling(strategy::Side::Yes));
+        let settings = RUN_SETTINGS.replace(r#""profit_target":null"#, r#""profit_target":"0.5""#);
+        let (outcome, _, _) = headless(
+            &engine,
+            &workspace.0,
+            [&yes_at_most_50(), &settings],
+            observe,
+            |_| Ok(()),
+            None,
+            0,
+            |_| false,
+        );
+        let report = outcome.unwrap();
+        let first = engine.as_ref().unwrap().paper_summary(1).unwrap();
+        // The first run's market settled with a profit past the target on its close day.
+        let (_, won) = markets(&report)
+            .into_iter()
+            .find(|(id, _)| id == "1")
+            .unwrap();
+        assert_eq!(won["settled_net"], "63400000");
+        let second = &report["summary"]["run"];
+        assert_eq!(second["run_id"], "2");
+        assert_eq!(second["starting_balance"], first.cash);
+        assert_eq!(first.cash, "10063400000");
+        assert_eq!(second["daily_risk"]["utc_day"], won["close_day"]);
+        assert_eq!(second["daily_risk"]["settled_net"], "63400000");
+        assert_eq!(second["daily_risk"]["stop_reason"], "daily_profit");
+        // Blocked at its first opening, the second run stops there for good, as a run that may
+        // not resume the next day does: a clean stop, which is never restarted.
+        let blocked: Vec<_> = markets(&report)
+            .into_iter()
+            .filter(|(id, _)| id == "2")
+            .map(|(_, m)| (m["participated"].clone(), m["risk_block"].clone()))
+            .collect();
+        assert_eq!(blocked, [(json!(false), json!("daily_entry_block"))]);
+        assert_eq!(second["control_state"], "stopped");
+        assert_eq!(report["earlier_runs"].as_array().unwrap().len(), 1);
+    }
+    /// A fourth engine error within the hour ends the command non-zero with the reason.
+    #[test]
+    fn paper_run_stops_restarting_after_three_restarts_in_an_hour() {
+        let workspace = Workspace::new();
+        let (engine, observe) =
+            losing(&workspace.0, usize::MAX, true, rolling(strategy::Side::Yes));
+        let (outcome, _, _) = headless(
+            &engine,
+            &workspace.0,
+            [&yes_at_most_50(), RUN_SETTINGS],
+            observe,
+            |_| Ok(()),
+            None,
+            0,
+            |_| false,
+        );
+        assert_eq!(
+            outcome.unwrap_err(),
+            "paper run 4 stopped by the engine: a feed loss while it was busy; not restarted: 3 restarts already in the last hour"
+        );
+        let engine = engine.as_ref().unwrap();
+        assert_eq!(engine.paper_latest().unwrap().unwrap().run_id, "4");
+        for run in 1..=4 {
+            assert_eq!(engine.paper_summary(run).unwrap().control_state, "stopped");
+        }
+    }
+    /// The same feed failure while a purchase's outcome is unknown leaves the run unresolved: it
+    /// stays stopped and the command exits non-zero.
+    #[test]
+    fn paper_run_never_restarts_an_unresolved_run() {
+        let workspace = Workspace::new();
+        let (engine, observe) = losing(&workspace.0, 1, false, rolling(strategy::Side::Yes));
+        let (outcome, _, requests) = headless(
+            &engine,
+            &workspace.0,
+            [&yes_at_most_50(), RUN_SETTINGS],
+            observe,
+            |_| Ok(()),
+            None,
+            0,
+            |_| false,
+        );
+        let error = outcome.unwrap_err();
+        assert!(
+            error.starts_with("paper run 1 ended \"unresolved\""),
+            "{error}"
+        );
+        let engine = engine.as_ref().unwrap();
+        assert_eq!(engine.paper_latest().unwrap().unwrap().run_id, "1");
+        assert_eq!(engine.paper_summary(1).unwrap().control_state, "unresolved");
+        assert_eq!(
+            requests.iter().filter(|r| r.starts_with("Start")).count(),
+            1
+        );
     }
 }

@@ -25,6 +25,9 @@ CREATE TABLE IF NOT EXISTS daily_stops (
 CREATE INDEX IF NOT EXISTS settlements_by_day ON paper_settlements(close_day,run_id);
 PRAGMA user_version=7;";
 
+/// `scope` is 0 for live runs and the run id for paper runs. Each mode keeps one daily account
+/// per workspace: paper runs share theirs, so a paper run restarted after an error keeps the
+/// day's results and stop (issue #99 decision 4).
 #[derive(Clone, Copy)]
 struct Policy {
     scope: i64,
@@ -60,7 +63,7 @@ impl Policy {
                     coalesce(sum(a.reserved) FILTER (WHERE a.state IN ('intent','dispatched','unknown')),0)
              FROM run_risk r JOIN paper_attempts a USING(run_id)
              LEFT JOIN paper_settlements s USING(run_id,paper_market_id)
-             WHERE r.scope=?1 AND s.settlement_id IS NULL",
+             WHERE (r.scope=0)=(?1=0) AND s.settlement_id IS NULL",
             [self.scope],
             |row| Ok((row.get(0)?, row.get(1)?)),
         ).map_err(paper_storage)
@@ -69,7 +72,7 @@ impl Policy {
     fn settled(self, db: &Connection, day: i64) -> Result<i64, Failure> {
         db.query_row_cached(
             "SELECT coalesce(sum(s.net),0) FROM paper_settlements s
-             JOIN run_risk r USING(run_id) WHERE r.scope=?1 AND s.close_day=?2",
+             JOIN run_risk r USING(run_id) WHERE (r.scope=0)=(?1=0) AND s.close_day=?2",
             params![self.scope, day],
             |row| row.get(0),
         )
@@ -78,7 +81,7 @@ impl Policy {
 
     fn stop(self, db: &Connection, day: i64) -> Result<Option<String>, Failure> {
         db.query_row(
-            "SELECT reason FROM daily_stops WHERE scope=?1 AND utc_day=?2",
+            "SELECT reason FROM daily_stops WHERE (scope=0)=(?1=0) AND utc_day=?2 LIMIT 1",
             params![self.scope, day],
             |row| row.get(0),
         )

@@ -15,7 +15,7 @@ records their bounded checks. Session Start/Pause remains non-trading.
 
 | Symbol | In-scope contract |
 | --- | --- |
-| `main.rs:main` | On macOS, begins a user-initiated activity before Tauri starts and holds it for the app's life, so App Nap does not move the engine to background priority while the window is hidden. Idle system sleep stays allowed. |
+| `paper.rs:keep_awake` | On macOS, a user-initiated activity held while a paper run's driver runs, and for the whole of a `--paper-run` command: App Nap does not move the engine to background priority and the Mac does not sleep when idle (issue #99 decision 4). Closing a MacBook's lid still sleeps it. |
 | `main.rs:Workspace` | Holds `Result<Engine, String>`, Mac `Credentials`, shared `StrategyAdmission`, `quitting`, `exit_ready`, and a mutex-protected `quit_error`. A workspace-open failure is retained for command errors rather than inventing engine state. |
 | `main.rs:snapshot` | Returns engine `Snapshot` with effective `running`, `pending`, `recording_error`, committed `history`, and `writer_settings`; overlays a saved quit error when present. Propagates workspace-open errors. |
 | `main.rs:control` | Accepts the engine `Action` values `start`, `pause`, or `advance`; refuses while quitting and otherwise calls `Engine::request`. Acceptance means queued, not saved; callers must observe the returned snapshot. |

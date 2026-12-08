@@ -1011,16 +1011,6 @@ fn main() {
         Ok(setup) => setup,
         Err(_) => std::process::exit(1),
     };
-    // App Nap moves a Mac app that is not in front to background priority, where the
-    // engine handles each price update several times slower.
-    // shortcut: held for the app's whole life; hold it only during a run if idle battery use matters.
-    #[cfg(target_os = "macos")]
-    std::mem::forget(
-        objc2_foundation::NSProcessInfo::processInfo().beginActivityWithOptions_reason(
-            objc2_foundation::NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
-            objc2_foundation::ns_string!("trading engine"),
-        ),
-    );
     tauri::Builder::default()
         .menu(|app| {
             let menu = tauri::menu::Menu::default(app)?;

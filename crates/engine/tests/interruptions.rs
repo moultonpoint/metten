@@ -600,6 +600,50 @@ fn settled_qualification_survives_an_error_in_a_later_market() {
     assert_eq!(engine.paper_qualification(version).unwrap(), Some(proof));
 }
 
+/// Issue #99 decision 4: a paper run started after another one ended on an error, on the same
+/// UTC day, keeps that day's results and stop instead of a fresh daily limit.
+#[test]
+fn a_paper_run_restarted_the_same_utc_day_keeps_the_daily_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+    let mut start = two_windows(&engine);
+    start.settings.limits = Some(DailyLimits {
+        maximum_loss: 100 * DOLLAR,
+        profit_target: Some(DOLLAR),
+        resume_next_day: false,
+    });
+    let settlement = a_settlement(No, 901000);
+    start.settlement_manifest.push(settlement.clone());
+    let mut driver = Driver::from_start(&engine, start.clone());
+    enter_a(&mut driver);
+    buy_a(&mut driver, 4_000_000);
+    driver.input(901000, Payload::Settlement(settlement));
+    let first = driver.summary.daily_risk.clone().unwrap();
+    assert_eq!(first.stop_reason.as_deref(), Some("daily_profit"));
+    // The engine ends the run on an error.
+    let invalid_book = Book {
+        binding_id: 999,
+        ..book_a(&driver, 2, 901001)
+    };
+    let input = next(&driver, 901001, Payload::Book(invalid_book));
+    assert!(engine.paper_input(input).is_err());
+    assert_eq!(
+        engine
+            .paper_summary(driver.context.run_id)
+            .unwrap()
+            .control_state,
+        "stopped"
+    );
+    start.start_uuid = "00000000-0000-4000-8000-000000000002".into();
+    start.settlement_manifest.clear();
+    let second = Driver::from_start(&engine, start).summary;
+    assert_ne!(second.run_id, driver.summary.run_id);
+    let risk = second.daily_risk.unwrap();
+    assert_eq!(risk.utc_day, first.utc_day);
+    assert_eq!(risk.settled_net, first.settled_net);
+    assert_eq!(risk.stop_reason.as_deref(), Some("daily_profit"));
+}
+
 #[test]
 fn daily_stop_resumes_only_at_a_full_opening_next_utc_day() {
     const MIDNIGHT: i64 = 20_779 * 86_400_000;

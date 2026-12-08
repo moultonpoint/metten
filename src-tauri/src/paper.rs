@@ -15,6 +15,16 @@ pub fn decode(body: &tauri::ipc::InvokeBody) -> Result<Request, Failure> {
         return Err(Failure::new("invalid_request"));
     };
     let request = decode_request(value)?;
+    // Only `--paper-run` restarts continue a daily account; the window never does.
+    if matches!(
+        request,
+        Request::Start {
+            continues: Some(_),
+            ..
+        }
+    ) {
+        return Err(Failure::new("invalid_request"));
+    }
     bounded_response(value, 16384)?;
     Ok(request)
 }
@@ -5122,6 +5132,8 @@ mod tests {
             json!({"operation":"history","before_paper_market_id":"01"}),
             json!({"operation":"pause","run_id":1}),
             json!({"operation":"check_settlement","run_id":"1","result":"no"}),
+            // Only `--paper-run` restarts continue a daily account.
+            json!({"operation":"start","origin":"observed","start_uuid":"00000000-0000-4000-8000-00000000000b","version_id":"1","continues_run_id":"1","settings":{"quantity":"1","minimum_price":"0","maximum_price":"100","starting_balance":"100","maximum_loss":"10","profit_target":null,"resume_next_day":false}}),
         ] {
             assert!(decode(&tauri::ipc::InvokeBody::Json(body)).is_err());
         }

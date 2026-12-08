@@ -2087,9 +2087,26 @@ pub fn paper_run(
             if latest["control_state"] == "stopped" && latest["pending_holdings"] == true {
                 let id = positive_id(latest["run_id"].as_str().unwrap_or_default())
                     .map_err(not_started)?;
-                if let Some(why) = settle(id, &mut latest, GO_SETTLE_LIMIT, None, connect, paper)
-                    .map_err(not_started)?
-                {
+                let waited = settle(
+                    id,
+                    &mut latest,
+                    GO_SETTLE_LIMIT,
+                    Some(&stop),
+                    connect,
+                    paper,
+                )
+                .map_err(not_started)?;
+                if waited.is_some() && stop.exists() {
+                    // Asked to stop before this command's first run: nothing started.
+                    if reports.is_empty() {
+                        return Err(format!(
+                            "paper run not started: {} was touched",
+                            stop.display()
+                        ));
+                    }
+                    return Ok(None);
+                }
+                if let Some(why) = waited {
                     return Err(format!(
                         "paper run not started: run {id}'s holding is still pending after {} minutes: {why}",
                         GO_SETTLE_LIMIT.as_secs() / 60
@@ -5586,7 +5603,8 @@ mod tests {
                     |_| Ok(()),
                     None,
                     0,
-                    any,
+                    // Only a run's snapshot: the stop file would end the wait for run 1's holding.
+                    |s| s.get("playback_error").is_some(),
                 )
             };
             assert!(run(moving(u64::MAX)).0.is_err());
@@ -5608,6 +5626,32 @@ mod tests {
                 assert!(!requests.iter().any(|r| r.starts_with("Start")));
             }
         }
+    }
+    /// The stop file ends the wait for the last run's holding before Go, and nothing starts.
+    #[test]
+    fn paper_run_stop_file_ends_the_wait_for_the_last_runs_holding() {
+        let text = yes_at_most_50();
+        let workspace = Workspace::new();
+        let engine = Engine::open(workspace.0.join("session.sqlite")).map(Arc::new);
+        let run = |stop_when| {
+            headless(
+                &engine,
+                &workspace.0,
+                [&text, RUN_SETTINGS],
+                moving(u64::MAX),
+                |_| Ok(()),
+                None,
+                0,
+                stop_when,
+            )
+        };
+        assert!(run(any).0.is_err());
+        // A settlement check's reply has no playback error field.
+        let (outcome, _, requests) =
+            run(|s| s.get("playback_error").is_none() && s["run"]["pending_holdings"] == true);
+        let error = outcome.unwrap_err();
+        assert!(error.starts_with("paper run not started: ") && error.ends_with(" was touched"));
+        assert!(!requests.iter().any(|r| r.starts_with("Start")));
     }
     /// `observe` with Kalshi's live stream down from read `from` on, as the live run's source
     /// reported it at the close (issue #99); results read over HTTP still arrive.

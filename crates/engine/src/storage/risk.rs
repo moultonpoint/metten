@@ -82,7 +82,7 @@ impl Policy {
     /// The condition on a scope for this account, after `scope`: `=?1` alone, as for every run
     /// that continues none; for a chain, the run ids from `since`, bound as parameter `next`.
     /// A chain's runs are consecutive paper runs, so the range holds exactly them.
-    fn account(self, next: usize) -> String {
+    fn scopes(self, next: usize) -> String {
         match self.since {
             None => "=?1".into(),
             Some(_) => format!(" BETWEEN ?{next} AND ?1"),
@@ -95,7 +95,7 @@ impl Policy {
                     coalesce(sum(a.reserved) FILTER (WHERE a.state IN ('intent','dispatched','unknown')),0)
              FROM run_risk r JOIN paper_attempts a USING(run_id)
              LEFT JOIN paper_settlements s USING(run_id,paper_market_id)
-             WHERE r.scope{} AND s.settlement_id IS NULL", self.account(2)),
+             WHERE r.scope{} AND s.settlement_id IS NULL", self.scopes(2)),
             rusqlite::params_from_iter([self.scope].into_iter().chain(self.since)),
             |row| Ok((row.get(0)?, row.get(1)?)),
         ).map_err(paper_storage)
@@ -106,7 +106,7 @@ impl Policy {
             &format!(
                 "SELECT coalesce(sum(s.net),0) FROM paper_settlements s
              JOIN run_risk r USING(run_id) WHERE r.scope{} AND s.close_day=?2",
-                self.account(3)
+                self.scopes(3)
             ),
             rusqlite::params_from_iter([self.scope, day].into_iter().chain(self.since)),
             |row| row.get(0),
@@ -118,7 +118,7 @@ impl Policy {
         db.query_row(
             &format!(
                 "SELECT reason FROM daily_stops WHERE scope{} AND utc_day=?2",
-                self.account(3)
+                self.scopes(3)
             ),
             rusqlite::params_from_iter([self.scope, day].into_iter().chain(self.since)),
             |row| row.get(0),

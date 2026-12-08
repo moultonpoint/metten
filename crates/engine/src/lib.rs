@@ -1117,6 +1117,42 @@ mod tests {
 
     /// Issue #99 decision 2: a live run still commits its input record twice per input (the
     /// pending receipt, then its completion); a paper run's quiet inputs write nothing until an
+    /// Only paper runs continue a daily account: a live start never names a run to continue, and
+    /// a paper start never continues a live run.
+    #[test]
+    fn a_daily_account_is_continued_only_from_paper_to_paper() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+        let mut start = learning_paper_start(&engine);
+        start.settings.limits = Some(DailyLimits {
+            maximum_loss: 100 * DOLLAR,
+            profit_target: None,
+            resume_next_day: false,
+        });
+        let stopped = |reply: paper::Reply| {
+            let run: i64 = reply.summary.run_id.parse().unwrap();
+            engine.paper_control(run, Control::StopAfterMarket).unwrap();
+            assert_eq!(engine.paper_summary(run).unwrap().control_state, "stopped");
+            run
+        };
+        let paper = stopped(engine.paper_start(start.clone()).unwrap());
+        let mut live = start.clone();
+        live.start_uuid.replace_range(35.., "2");
+        live.continues = Some(paper);
+        assert_eq!(
+            engine.fixture_live_start(live.clone()).unwrap_err().code,
+            "continued_run_live"
+        );
+        live.continues = None;
+        let live = stopped(engine.fixture_live_start(live).unwrap());
+        let mut next = start;
+        next.start_uuid.replace_range(35.., "3");
+        next.continues = Some(live);
+        assert_eq!(
+            engine.paper_start(next).unwrap_err().code,
+            "continued_run_live"
+        );
+    }
     /// event or the one-second checkpoint.
     #[test]
     fn live_inputs_commit_each_input_while_paper_inputs_wait_for_an_event_or_checkpoint() {

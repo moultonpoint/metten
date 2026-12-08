@@ -273,6 +273,7 @@ pub fn dispatch(
             settings,
             auto_transition,
             observed,
+            continues,
         } => {
             let mut utc = utc_now()?;
             let mut go = None;
@@ -348,6 +349,7 @@ pub fn dispatch(
                     markets: Vec::new(),
                     settlement_manifest: Vec::new(),
                     go_utc_ms: utc,
+                    continues: None,
                 };
                 (start, None)
             } else {
@@ -358,6 +360,7 @@ pub fn dispatch(
                 )
             };
             start.auto_transition = auto_transition;
+            start.continues = continues;
             if state
                 .playback
                 .as_mut()
@@ -2008,7 +2011,8 @@ pub fn paper_run(
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .ok_or("settings file is not readable JSON")?;
     // The window's Go request, so settings pass its validation unchanged; each run has its own id.
-    let go = |settings: &Value, version: i64| {
+    // A restart names the run it continues, whose daily account the new run keeps.
+    let go = |settings: &Value, continues: &Value, version: i64| {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "clock unavailable")?
@@ -2022,10 +2026,13 @@ pub fn paper_run(
             &h[16..20],
             &h[20..]
         );
-        decode_request(&json!({"operation":"start","origin":"observed","start_uuid":uuid,"version_id":version.to_string(),"settings":settings}))
-            .map_err(|e| format!("settings file rejected: {}", e.code))
+        let mut request = json!({"operation":"start","origin":"observed","start_uuid":uuid,"version_id":version.to_string(),"settings":settings});
+        if !continues.is_null() {
+            request["continues_run_id"] = continues.clone();
+        }
+        decode_request(&request).map_err(|e| format!("settings file rejected: {}", e.code))
     };
-    go(&settings, 1)?;
+    go(&settings, &Value::Null, 1)?;
     let save = metten_engine::StrategyRequest::Save {
         json: text.clone(),
         reviewed_json: text,
@@ -2062,8 +2069,9 @@ pub fn paper_run(
     let mut reports: Vec<Value> = Vec::new();
     let mut restarts: Vec<Instant> = Vec::new();
     loop {
-        // The run's report, why it is not a clean finish, and whether the engine stopped it.
-        let mut run = || -> Result<(Value, Option<String>, bool), String> {
+        // The run's report, why it is not a clean finish, and whether the engine stopped it; none
+        // when the stop file ends a restart before its run starts.
+        let mut run = || -> Result<Option<(Value, Option<String>, bool)>, String> {
             // A holding the last run's wait left pending blocks every new start: settle it first.
             let mut latest = json!(engine.paper_latest().map_err(not_started)?);
             if latest["control_state"] == "stopped" && latest["pending_holdings"] == true {
@@ -2091,7 +2099,12 @@ pub fn paper_run(
                 settings["starting_balance"] =
                     format!("{}.{:08}", cash / DOLLAR, cash % DOLLAR).into();
             }
-            let go = go(&settings, version)?;
+            let continues = if restarted {
+                latest["run_id"].clone()
+            } else {
+                Value::Null
+            };
+            let go = go(&settings, &continues, version)?;
             // The feed loss that stopped a run may outlast a first Go's wait: a restart waits as
             // long as a settle and connects the source again, as the window's Connect does.
             let late = if restarted {
@@ -2104,6 +2117,9 @@ pub fn paper_run(
             let run_id = loop {
                 if let Some(reason) = refused() {
                     return Err(reason);
+                }
+                if restarted && stop.exists() {
+                    return Ok(None);
                 }
                 match paper(go.clone()) {
                     Ok(reply) => {
@@ -2252,7 +2268,7 @@ pub fn paper_run(
                 ))
             };
             let report = json!({"summary":summary,"history":history});
-            Ok((report, why, engine_stop && waited.is_none()))
+            Ok(Some((report, why, engine_stop && waited.is_none())))
         };
         let outcome = run();
         // One JSON document for the whole command: the last run's summary and history, with the
@@ -2264,7 +2280,11 @@ pub fn paper_run(
         };
         let why = match outcome {
             // Only a run the engine stopped restarts: never an unresolved one or one asked to stop.
-            Ok((report, why, error)) => {
+            Ok(None) => {
+                eprintln!("paper run not restarted: {} was touched", stop.display());
+                return Ok(document(reports));
+            }
+            Ok(Some((report, why, error))) => {
                 reports.push(report);
                 let Some(why) = why else {
                     return Ok(document(reports));
@@ -2613,9 +2633,8 @@ fn check(
                 || !r.auto_transition
                 || r.transition_market.is_some()
                 || r.daily_risk.is_none_or(|risk| {
-                    // Paper runs share the day's account: both runs' settled results.
                     risk.mode != "paper"
-                        || risk.settled_net != "8105620000"
+                        || risk.settled_net != "7368750000"
                         || risk.pending_holdings != "0"
                 })
         })
@@ -2757,6 +2776,7 @@ mod tests {
             markets: Vec::new(),
             settlement_manifest: Vec::new(),
             go_utc_ms: go,
+            continues: None,
         }
     }
     use crate::providers::{Fence, Intake, Provider, SourceWorker, memory::Memory};
@@ -5969,6 +5989,14 @@ mod tests {
             requests.iter().filter(|r| r.starts_with("Start")).count(),
             1
         );
+        // Nor does the engine let a run continue it.
+        let go = engine.paper_summary(1).unwrap().go_utc_ms.parse().unwrap();
+        let mut start = observed_start(1, go);
+        start.continues = Some(1);
+        assert_eq!(
+            engine.paper_start(start).unwrap_err().code,
+            "continued_run_not_stopped"
+        );
     }
 
     /// The same run settling past its profit target with `resume_next_day` false has ended its
@@ -6139,5 +6167,100 @@ mod tests {
         state.stop(Instant::now() + Duration::from_secs(5));
         assert_eq!(result.unwrap_err(), "paper run 1: quitting");
         assert_eq!(starts, 1);
+    }
+
+    /// A new command the same UTC day starts its own daily account: the earlier command's run
+    /// ended its day on the profit target, and the new run still buys (issue #99 step 7).
+    #[test]
+    fn paper_run_a_new_command_the_same_day_is_not_blocked_by_an_earlier_daily_stop() {
+        let workspace = Workspace::new();
+        let engine = Engine::open(workspace.0.join("session.sqlite")).map(Arc::new);
+        let settings = RUN_SETTINGS.replace(r#""profit_target":null"#, r#""profit_target":"0.5""#);
+        let command = || {
+            let (outcome, _, _) = headless(
+                &engine,
+                &workspace.0,
+                [&yes_at_most_50(), &settings],
+                rolling(strategy::Side::Yes),
+                |_| Ok(()),
+                None,
+                0,
+                |_| false,
+            );
+            outcome.unwrap()
+        };
+        let first = command();
+        let first_risk = &first["summary"]["run"]["daily_risk"];
+        assert_eq!(first_risk["stop_reason"], "daily_profit");
+        let second = command();
+        let run = &second["summary"]["run"];
+        assert_eq!(run["run_id"], "2");
+        assert_eq!(run["daily_risk"]["utc_day"], first_risk["utc_day"]);
+        assert_eq!(second["earlier_runs"], json!([]));
+        assert!(
+            markets(&second)
+                .iter()
+                .any(|(id, m)| id == "2" && m["filled_quantity"] != "0")
+        );
+    }
+    /// Touching the stop file while a restart waits for a feed that is down ends the command
+    /// cleanly with the stopped run's report and no new run.
+    #[test]
+    fn paper_run_stop_file_ends_a_restarts_wait_for_the_feed() {
+        let workspace = Workspace::new();
+        let (engine, observe) = losing(&workspace.0, 1, true, rolling(strategy::Side::Yes));
+        let reader = engine.clone().unwrap();
+        let down = Arc::new(AtomicBool::new(false));
+        let gate = down.clone();
+        let observe: Observe = Arc::new(move |wanted: Option<&[Wanted]>| {
+            let settled = reader.paper_latest().ok().flatten().is_some_and(|r| {
+                r.run_id == "1" && r.control_state == "stopped" && !r.pending_holdings
+            });
+            if gate.load(Ordering::SeqCst) || settled {
+                gate.store(true, Ordering::SeqCst);
+                return None;
+            }
+            observe(wanted)
+        });
+        let stop = workspace.0.join(STOP_FILE);
+        let started = Instant::now();
+        let (outcome, connected, requests) = headless(
+            &engine,
+            &workspace.0,
+            [&yes_at_most_50(), RUN_SETTINGS],
+            observe,
+            // The operator stops it while the restart connects Kalshi again.
+            move |_| {
+                if down.load(Ordering::SeqCst) {
+                    std::fs::write(&stop, "").unwrap();
+                }
+                Ok(())
+            },
+            None,
+            0,
+            |_| false,
+        );
+        let report = outcome.unwrap();
+        assert_eq!(report["summary"]["run"]["run_id"], "1");
+        assert_eq!(report["earlier_runs"], json!([]));
+        assert_eq!(connected, [strategy::Source::Kalshi; 2]);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| *r == "Start stop_file=false")
+                .count(),
+            2
+        );
+        assert_eq!(
+            engine
+                .as_ref()
+                .unwrap()
+                .paper_latest()
+                .unwrap()
+                .unwrap()
+                .run_id,
+            "1"
+        );
+        assert!(started.elapsed() < Duration::from_secs(60));
     }
 }

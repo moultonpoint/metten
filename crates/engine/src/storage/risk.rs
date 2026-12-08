@@ -5,7 +5,23 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 const DAY_MS: i64 = 86_400_000;
 
-pub(super) const SCHEMA: &str = "
+/// The first run of the daily account a restarted paper run continues; NULL for every other run.
+macro_rules! account_since {
+    () => {
+        "account_since INTEGER
+       CHECK(account_since IS NULL OR (scope=run_id AND account_since BETWEEN 1 AND run_id-1))"
+    };
+}
+
+/// Schema 9: a schema-7 or -8 workspace gains the column; an older one is created with it.
+pub(super) const ADD_ACCOUNT_SINCE: &str = concat!(
+    "ALTER TABLE run_risk ADD COLUMN ",
+    account_since!(),
+    "; PRAGMA user_version=9;"
+);
+
+pub(super) const SCHEMA: &str = concat!(
+    "
 CREATE TABLE IF NOT EXISTS run_risk (
     run_id INTEGER PRIMARY KEY REFERENCES paper_runs(run_id),
     scope INTEGER NOT NULL CHECK(scope IN (0,run_id)),
@@ -13,7 +29,10 @@ CREATE TABLE IF NOT EXISTS run_risk (
     profit_target INTEGER CHECK(profit_target>0),
     resume_next_day INTEGER NOT NULL CHECK(resume_next_day IN (0,1)),
     funds_adjustment INTEGER NOT NULL DEFAULT 0 CHECK(scope=0 OR funds_adjustment=0),
-    stopped_day INTEGER
+    stopped_day INTEGER,
+    ",
+    account_since!(),
+    "
 ) STRICT;
 CREATE INDEX IF NOT EXISTS risk_runs_by_scope ON run_risk(scope,run_id);
 CREATE TABLE IF NOT EXISTS daily_stops (
@@ -23,22 +42,24 @@ CREATE TABLE IF NOT EXISTS daily_stops (
     PRIMARY KEY(scope,utc_day)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS settlements_by_day ON paper_settlements(close_day,run_id);
-PRAGMA user_version=7;";
+PRAGMA user_version=7;"
+);
 
-/// `scope` is 0 for live runs and the run id for paper runs. Each mode keeps one daily account
-/// per workspace: paper runs share theirs, so a paper run restarted after an error keeps the
-/// day's results and stop (issue #99 decision 4).
+/// `scope` is 0 for live runs and the run id for paper runs: each scope is one daily account.
+/// A paper run a `--paper-run` restart continues shares its account with the runs of that chain,
+/// `since` its first one (issue #99 decision 4).
 #[derive(Clone, Copy)]
 struct Policy {
     scope: i64,
     limits: DailyLimits,
     stopped_day: Option<i64>,
+    since: Option<i64>,
 }
 
 impl Policy {
     fn read(db: &Connection, run: i64) -> Result<Option<Self>, Failure> {
         db.query_row(
-            "SELECT scope,maximum_loss,profit_target,resume_next_day,stopped_day
+            "SELECT scope,maximum_loss,profit_target,resume_next_day,stopped_day,account_since
              FROM run_risk WHERE run_id=?1",
             [run],
             |row| {
@@ -50,6 +71,7 @@ impl Policy {
                         resume_next_day: row.get(3)?,
                     },
                     stopped_day: row.get(4)?,
+                    since: row.get(5)?,
                 })
             },
         )
@@ -57,23 +79,36 @@ impl Policy {
         .map_err(paper_storage)
     }
 
+    /// The condition on a scope for this account, after `scope`: `=?1` alone, as for every run
+    /// that continues none; for a chain, the run ids from `since`, bound as parameter `next`.
+    /// A chain's runs are consecutive paper runs, so the range holds exactly them.
+    fn account(self, next: usize) -> String {
+        match self.since {
+            None => "=?1".into(),
+            Some(_) => format!(" BETWEEN ?{next} AND ?1"),
+        }
+    }
+
     fn pending(self, db: &Connection) -> Result<(i64, i64), Failure> {
         db.query_row_cached(
-            "SELECT coalesce(sum(a.cost+a.fee) FILTER (WHERE a.state IN ('full','partial')),0),
+            &format!("SELECT coalesce(sum(a.cost+a.fee) FILTER (WHERE a.state IN ('full','partial')),0),
                     coalesce(sum(a.reserved) FILTER (WHERE a.state IN ('intent','dispatched','unknown')),0)
              FROM run_risk r JOIN paper_attempts a USING(run_id)
              LEFT JOIN paper_settlements s USING(run_id,paper_market_id)
-             WHERE (r.scope=0)=(?1=0) AND s.settlement_id IS NULL",
-            [self.scope],
+             WHERE r.scope{} AND s.settlement_id IS NULL", self.account(2)),
+            rusqlite::params_from_iter([self.scope].into_iter().chain(self.since)),
             |row| Ok((row.get(0)?, row.get(1)?)),
         ).map_err(paper_storage)
     }
 
     fn settled(self, db: &Connection, day: i64) -> Result<i64, Failure> {
         db.query_row_cached(
-            "SELECT coalesce(sum(s.net),0) FROM paper_settlements s
-             JOIN run_risk r USING(run_id) WHERE (r.scope=0)=(?1=0) AND s.close_day=?2",
-            params![self.scope, day],
+            &format!(
+                "SELECT coalesce(sum(s.net),0) FROM paper_settlements s
+             JOIN run_risk r USING(run_id) WHERE r.scope{} AND s.close_day=?2",
+                self.account(3)
+            ),
+            rusqlite::params_from_iter([self.scope, day].into_iter().chain(self.since)),
             |row| row.get(0),
         )
         .map_err(paper_storage)
@@ -81,8 +116,11 @@ impl Policy {
 
     fn stop(self, db: &Connection, day: i64) -> Result<Option<String>, Failure> {
         db.query_row(
-            "SELECT reason FROM daily_stops WHERE (scope=0)=(?1=0) AND utc_day=?2 LIMIT 1",
-            params![self.scope, day],
+            &format!(
+                "SELECT reason FROM daily_stops WHERE scope{} AND utc_day=?2",
+                self.account(3)
+            ),
+            rusqlite::params_from_iter([self.scope, day].into_iter().chain(self.since)),
             |row| row.get(0),
         )
         .optional()
@@ -136,6 +174,7 @@ pub(super) fn save_settings(
     live: bool,
     limits: Option<DailyLimits>,
     go: i64,
+    since: Option<i64>,
 ) -> Result<(), Failure> {
     let Some(limits) = limits else {
         return if live {
@@ -162,23 +201,59 @@ pub(super) fn save_settings(
         scope,
         limits,
         stopped_day: None,
+        since,
     };
     let day = utc_day(go, 0)?;
     let stopped = policy.latch(db, day)?.then_some(day);
     db.execute(
-        "INSERT INTO run_risk(run_id,scope,maximum_loss,profit_target,resume_next_day,stopped_day)
-         VALUES(?1,?2,?3,?4,?5,?6)",
+        "INSERT INTO run_risk(run_id,scope,maximum_loss,profit_target,resume_next_day,stopped_day,account_since)
+         VALUES(?1,?2,?3,?4,?5,?6,?7)",
         params![
             run,
             scope,
             limits.maximum_loss,
             limits.profit_target,
             limits.resume_next_day,
-            stopped
+            stopped,
+            since
         ],
     )
     .map_err(paper_storage)?;
     Ok(())
+}
+
+/// The first run of the daily account a new paper run continues by continuing `run`, which must be
+/// this workspace's latest paper run, stopped. A chain carries forward: continuing a run that
+/// continued another keeps the first one's account.
+pub(super) fn continued_account(db: &Connection, run: i64, live: bool) -> Result<i64, Failure> {
+    let (state, scope, since): (String, Option<i64>, Option<i64>) = db
+        .query_row(
+            "SELECT r.control_state,p.scope,p.account_since
+             FROM paper_runs r LEFT JOIN run_risk p USING(run_id) WHERE r.run_id=?1",
+            [run],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(paper_storage)?
+        .ok_or_else(|| Failure::new("continued_run_unknown"))?;
+    if live || scope == Some(0) {
+        return Err(Failure::new("continued_run_live"));
+    }
+    if state != "stopped" {
+        return Err(Failure::new("continued_run_not_stopped"));
+    }
+    let latest: i64 = db
+        .query_row(
+            "SELECT max(r.run_id) FROM paper_runs r LEFT JOIN run_risk p USING(run_id)
+             WHERE p.scope IS NOT 0",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(paper_storage)?;
+    if latest != run {
+        return Err(Failure::new("continued_run_not_latest"));
+    }
+    Ok(since.unwrap_or(run))
 }
 
 pub(super) fn matches_settings(

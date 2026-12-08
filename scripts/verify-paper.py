@@ -49,13 +49,13 @@ def executable(app):
 
 def check_database(workspace):
     with sqlite3.connect(f"file:{workspace / 'session.sqlite'}?mode=ro", uri=True) as db:
-        if db.execute("PRAGMA user_version").fetchone() != (8,):
+        if db.execute("PRAGMA user_version").fetchone() != (9,):
             raise ValueError("Unexpected paper schema")
         if db.execute("SELECT cash FROM paper_runs ORDER BY run_id").fetchall() != [(10736870000,), (17368750000,)]:
             raise ValueError("Paper cash did not reconcile")
         if db.execute("SELECT auto_transition,transition_market_id FROM paper_runs ORDER BY run_id").fetchall() != [(0, None), (1, None)]:
             raise ValueError("Unexpected authorization or transition for the synthetic scenario")
-        if db.execute("SELECT scope,maximum_loss FROM run_risk ORDER BY run_id").fetchall() != [(1, 10000000000), (2, 10000000000)]:
+        if db.execute("SELECT scope,maximum_loss,account_since FROM run_risk ORDER BY run_id").fetchall() != [(1, 10000000000, None), (2, 10000000000, None)]:
             raise ValueError("daily limit settings were not retained as independent paper scopes")
         if db.execute("SELECT payout,net FROM paper_settlements ORDER BY settlement_id").fetchall() != [(1000000000, 736870000), (10000000000, 7368750000)]:
             raise ValueError("Paper settlement did not reconcile")

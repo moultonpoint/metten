@@ -600,13 +600,10 @@ fn settled_qualification_survives_an_error_in_a_later_market() {
     assert_eq!(engine.paper_qualification(version).unwrap(), Some(proof));
 }
 
-/// Issue #99 decision 4: a paper run started after another one ended on an error, on the same
-/// UTC day, keeps that day's results and stop instead of a fresh daily limit.
-#[test]
-fn a_paper_run_restarted_the_same_utc_day_keeps_the_daily_stop() {
-    let dir = tempfile::tempdir().unwrap();
-    let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
-    let mut start = two_windows(&engine);
+/// A paper run that reaches its daily profit target and is then ended by the engine on an error,
+/// with its start for the next run and that day's account.
+fn profit_then_error(engine: &Engine) -> (Start, i64, DailyRisk) {
+    let mut start = two_windows(engine);
     start.settings.limits = Some(DailyLimits {
         maximum_loss: 100 * DOLLAR,
         profit_target: Some(DOLLAR),
@@ -614,34 +611,166 @@ fn a_paper_run_restarted_the_same_utc_day_keeps_the_daily_stop() {
     });
     let settlement = a_settlement(No, 901000);
     start.settlement_manifest.push(settlement.clone());
-    let mut driver = Driver::from_start(&engine, start.clone());
+    let mut driver = Driver::from_start(engine, start.clone());
     enter_a(&mut driver);
     buy_a(&mut driver, 4_000_000);
     driver.input(901000, Payload::Settlement(settlement));
-    let first = driver.summary.daily_risk.clone().unwrap();
-    assert_eq!(first.stop_reason.as_deref(), Some("daily_profit"));
-    // The engine ends the run on an error.
+    let risk = driver.summary.daily_risk.clone().unwrap();
+    assert_eq!(risk.stop_reason.as_deref(), Some("daily_profit"));
+    fail(&driver, 901001);
+    start.settlement_manifest.clear();
+    (start, driver.context.run_id, risk)
+}
+/// The engine ends `driver`'s run on an error: a book for a binding the run does not have.
+fn fail(driver: &Driver, at: u64) {
     let invalid_book = Book {
         binding_id: 999,
-        ..book_a(&driver, 2, 901001)
+        ..book_a(driver, 2, at)
     };
-    let input = next(&driver, 901001, Payload::Book(invalid_book));
-    assert!(engine.paper_input(input).is_err());
-    assert_eq!(
-        engine
-            .paper_summary(driver.context.run_id)
-            .unwrap()
-            .control_state,
-        "stopped"
+    assert!(
+        driver
+            .engine
+            .paper_input(next(driver, at, Payload::Book(invalid_book)))
+            .is_err()
     );
-    start.start_uuid = "00000000-0000-4000-8000-000000000002".into();
-    start.settlement_manifest.clear();
-    let second = Driver::from_start(&engine, start).summary;
-    assert_ne!(second.run_id, driver.summary.run_id);
-    let risk = second.daily_risk.unwrap();
+    let run = driver.engine.paper_summary(driver.context.run_id).unwrap();
+    assert_eq!(run.control_state, "stopped");
+}
+fn again(mut start: Start, number: u8, continues: Option<i64>) -> Start {
+    start.start_uuid = format!("00000000-0000-4000-8000-00000000000{number}");
+    start.continues = continues;
+    start
+}
+
+/// Issue #99 decision 4: a paper run that continues the run the engine stopped, the same UTC
+/// day, keeps that day's results and stop instead of a fresh daily limit; so does a run that
+/// continues that one in turn.
+#[test]
+fn a_paper_run_restarted_the_same_utc_day_keeps_the_daily_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+    let (start, first_run, first) = profit_then_error(&engine);
+    let second = Driver::from_start(&engine, again(start.clone(), 2, Some(first_run)));
+    assert_ne!(second.context.run_id, first_run);
+    let risk = second.summary.daily_risk.clone().unwrap();
     assert_eq!(risk.utc_day, first.utc_day);
     assert_eq!(risk.settled_net, first.settled_net);
     assert_eq!(risk.stop_reason.as_deref(), Some("daily_profit"));
+    fail(&second, 1000);
+    let third = Driver::from_start(&engine, again(start, 3, Some(second.context.run_id)));
+    let risk = third.summary.daily_risk.unwrap();
+    assert_eq!(risk.settled_net, first.settled_net);
+    assert_eq!(risk.stop_reason.as_deref(), Some("daily_profit"));
+}
+
+/// A run that continues none, such as a window run, a `--paper-check` run or a new
+/// `--paper-run` command, keeps its own daily account: an earlier run's stop the same UTC day
+/// does not block it.
+#[test]
+fn a_new_paper_run_the_same_utc_day_keeps_its_own_daily_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+    let (start, _, first) = profit_then_error(&engine);
+    let risk = Driver::from_start(&engine, again(start, 2, None))
+        .summary
+        .daily_risk
+        .unwrap();
+    assert_eq!(risk.utc_day, first.utc_day);
+    assert_eq!(risk.settled_net, "0");
+    assert_eq!(risk.stop_reason, None);
+}
+
+/// The shared account is still a UTC day: a run continuing the stopped one after midnight starts
+/// the new day with nothing settled and no stop.
+#[test]
+fn a_paper_run_restarted_after_midnight_starts_a_fresh_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+    let (mut start, first_run, first) = profit_then_error(&engine);
+    let day: i64 = first.utc_day.parse().unwrap();
+    start.go_utc_ms = (day + 1) * 86_400_000;
+    let risk = Driver::from_start(&engine, again(start, 2, Some(first_run)))
+        .summary
+        .daily_risk
+        .unwrap();
+    assert_eq!(risk.utc_day, (day + 1).to_string());
+    assert_eq!(risk.settled_net, "0");
+    assert_eq!(risk.stop_reason, None);
+}
+
+/// A run continues only this workspace's latest paper run, once it has stopped; anything else is
+/// refused with its reason and starts nothing.
+#[test]
+fn a_continued_run_must_be_this_workspaces_latest_stopped_paper_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+    let start = two_windows(&engine);
+    let mut start = again(start, 1, None);
+    start.settings.limits = Some(DailyLimits {
+        maximum_loss: 100 * DOLLAR,
+        profit_target: None,
+        resume_next_day: false,
+    });
+    let refused = |start: Start| engine.paper_start(go(start)).unwrap_err().code;
+    // A run id this workspace never had, such as one from another workspace.
+    assert_eq!(
+        refused(again(start.clone(), 2, Some(7))),
+        "continued_run_unknown"
+    );
+    let first = Driver::from_start(&engine, start.clone());
+    // An unresolved run is refused the same way (`paper_run_never_restarts_an_unresolved_run`).
+    assert_eq!(
+        refused(again(start.clone(), 2, Some(first.context.run_id))),
+        "continued_run_not_stopped"
+    );
+    fail(&first, 1000);
+    let second = Driver::from_start(&engine, again(start.clone(), 2, None));
+    fail(&second, 1000);
+    assert_eq!(
+        refused(again(start.clone(), 3, Some(first.context.run_id))),
+        "continued_run_not_latest"
+    );
+    // Without daily limits there is no account to continue.
+    let mut unlimited = again(start, 3, Some(second.context.run_id));
+    unlimited.settings.limits = None;
+    assert_eq!(refused(unlimited), "range");
+    assert_eq!(
+        engine.paper_latest().unwrap().unwrap().run_id,
+        second.context.run_id.to_string()
+    );
+}
+
+/// A schema-8 workspace, from before runs could continue another's daily account, opens as schema
+/// 9 with its records and daily accounts unchanged, and its runs can then be continued.
+#[test]
+fn a_schema_eight_workspace_upgrades_and_keeps_its_daily_accounts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("paper.sqlite");
+    let engine = Engine::open(&path).unwrap();
+    let (start, first_run, first) = profit_then_error(&engine);
+    let before = engine.paper_summary(first_run).unwrap();
+    drop(engine);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("ALTER TABLE run_risk DROP COLUMN account_since; PRAGMA user_version=8;")
+        .unwrap();
+    drop(db);
+
+    let engine = Engine::open(&path).unwrap();
+    let after = engine.paper_summary(first_run).unwrap();
+    assert_eq!(after.cash, before.cash);
+    assert_eq!(after.history_revision, before.history_revision);
+    assert_eq!(after.daily_risk.unwrap().stop_reason, first.stop_reason);
+    let risk = Driver::from_start(&engine, again(start, 2, Some(first_run)))
+        .summary
+        .daily_risk
+        .unwrap();
+    assert_eq!(risk.settled_net, first.settled_net);
+    drop(engine);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let version: i64 = db
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 9);
 }
 
 #[test]

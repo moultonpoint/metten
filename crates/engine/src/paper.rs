@@ -282,6 +282,9 @@ pub struct Start {
     pub markets: Vec<crate::strategy::MarketDescriptor>,
     pub settlement_manifest: Vec<SettlementManifestEntry>,
     pub go_utc_ms: i64,
+    /// The stopped run a restart continues: the new run keeps that run's daily account (issue #99
+    /// decision 4). Only `--paper-run` sets it; the engine checks it at start.
+    pub continues: Option<i64>,
 }
 impl Start {
     pub fn validate(&self) -> Result<(), PaperError> {
@@ -294,6 +297,9 @@ impl Start {
             || self.scenario_revision.len() > 128
             || self.scenario_revision.capacity() > 128
             || self.go_utc_ms < 899000
+            || self
+                .continues
+                .is_some_and(|run| run <= 0 || self.settings.limits.is_none())
             // Observed runs take on markets as discovered and settle only from supplied results.
             || (self.markets.is_empty() != (self.scenario_revision == OBSERVED_REVISION))
             || (self.scenario_revision == OBSERVED_REVISION && !self.settlement_manifest.is_empty())
@@ -666,7 +672,8 @@ impl Owner {
                             return Err(Failure::new("kraken_history_unavailable"));
                         }
                     }
-                    let (id, existing) = recorder.paper_prepare_id(&start.start_uuid, live)?;
+                    let (id, existing) =
+                        recorder.paper_prepare_id(&start.start_uuid, live, start.continues)?;
                     // Discovery prepares the current/next pair in one evaluator before rotating.
                     // A committed Go still answers by its saved identity and settings.
                     let requirements = rules.source_requirements();
@@ -2363,6 +2370,7 @@ impl Scenario {
                 .collect(),
             settlement_manifest: self.settlements.clone(),
             go_utc_ms,
+            continues: None,
         };
         start.validate()?;
         Ok(start)
@@ -2378,6 +2386,8 @@ pub enum Request {
         auto_transition: bool,
         /// Observed Kalshi market data at real time; otherwise the labeled built-in example.
         observed: bool,
+        /// The stopped run this one continues, as `Start::continues`.
+        continues: Option<i64>,
     },
     Pause {
         run_id: i64,
@@ -2435,6 +2445,7 @@ pub fn decode_request(value: &serde_json::Value) -> Result<Request, Failure> {
             "settings",
             "auto_transition",
             "origin",
+            "continues_run_id",
         ],
         "pause" | "resume" | "stop_after_market" | "check_settlement" => &["operation", "run_id"],
         "snapshot" => &["operation", "version_id"],
@@ -2535,6 +2546,7 @@ pub fn decode_request(value: &serde_json::Value) -> Result<Request, Failure> {
                     Some(Some("observed")) => true,
                     _ => return Err(invalid()),
                 },
+                continues: optional("continues_run_id")?,
             }
         }
         "pause" => Request::Pause {

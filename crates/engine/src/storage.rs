@@ -129,7 +129,7 @@ impl Recorder {
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
-        if version > 8 {
+        if version > 9 {
             return Err(
                 "This workspace was created by a newer Metten. Open it with that version.".into(),
             );
@@ -218,6 +218,17 @@ impl Recorder {
                  CREATE INDEX IF NOT EXISTS paper_runs_by_strategy ON paper_runs(strategy_version_id);
                  PRAGMA user_version=8;"
             ).map_err(|_| "Paper qualification migration failed; original records are preserved.".to_string())?;
+        }
+        if version < 9 {
+            connection
+                .execute_batch(if version < 7 {
+                    "PRAGMA user_version=9;"
+                } else {
+                    risk::ADD_ACCOUNT_SINCE
+                })
+                .map_err(|_| {
+                    "Daily risk migration failed; original records are preserved.".to_string()
+                })?;
         }
         connection
             .execute_batch("COMMIT")
@@ -890,6 +901,10 @@ impl Recorder {
             return Err(Failure::new("unsupported_input"));
         }
         let tx = self.connection.transaction().map_err(paper_storage)?;
+        let since = match start.continues {
+            Some(run) => Some(risk::continued_account(&tx, run, live)?),
+            None => None,
+        };
         let blocked: bool = tx
             .query_row(PAPER_START_BLOCKED, [live], |r| r.get(0))
             .map_err(paper_storage)?;
@@ -898,7 +913,7 @@ impl Recorder {
         }
         tx.execute("INSERT INTO paper_runs(run_id,start_uuid,strategy_version_id,format_revision,meaning_id,quantity,minimum_price,maximum_price,starting_balance,fee_model,simulation_model,scenario_revision,settlement_manifest,go_utc_ms,control_state,cash,auto_transition) VALUES(?12,?1,?2,2,'metten_rules_2',?3,?4,?5,?6,?7,?8,?9,?10,?11,'collecting',?6,?13)",params![start.start_uuid,start.strategy_version_id,start.settings.quantity as i64,start.settings.minimum_price.millionths() as i64,start.settings.maximum_price.millionths() as i64,start.settings.starting_balance,FEE_MODEL,SIMULATION_MODEL,start.scenario_revision,manifest,start.go_utc_ms,prepared_id,start.auto_transition]).map_err(paper_storage)?;
         let id = tx.last_insert_rowid();
-        risk::save_settings(&tx, id, live, start.settings.limits, start.go_utc_ms)?;
+        risk::save_settings(&tx, id, live, start.settings.limits, start.go_utc_ms, since)?;
         for market in &start.markets {
             let open = start
                 .go_utc_ms
@@ -2218,6 +2233,7 @@ impl Recorder {
         &self,
         uuid: &str,
         live: bool,
+        continues: Option<i64>,
     ) -> Result<(i64, bool), crate::paper::Failure> {
         if let Some(id) = self
             .connection
@@ -2230,6 +2246,10 @@ impl Recorder {
             .map_err(paper_storage)?
         {
             return Ok((id, true));
+        }
+        // Before the general refusal, so a run that may not be continued says why.
+        if let Some(run) = continues {
+            risk::continued_account(&self.connection, run, live)?;
         }
         if self
             .connection

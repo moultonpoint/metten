@@ -403,12 +403,14 @@ pub(super) fn settled(db: &Connection, run: i64, close_day: i64, at: i64) -> Res
         )
         .map_err(paper_storage)?;
     let today = utc_day(go, at)?.max(utc_day(authority.1, authority.2)?);
+    // A stopped run's own late result keeps the day it latched, read after midnight or not.
     if policy.latch(db, close_day)?
-        && close_day == today
-        && matches!(
-            authority.3.as_str(),
-            "collecting" | "waiting" | "active" | "paused"
-        )
+        && (close_day == today
+            && matches!(
+                authority.3.as_str(),
+                "collecting" | "waiting" | "active" | "paused"
+            )
+            || authority.0 == run && authority.3 == "stopped")
     {
         db.execute(
             "UPDATE run_risk SET stopped_day=coalesce(stopped_day,?2) WHERE run_id=?1",

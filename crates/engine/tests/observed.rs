@@ -1607,6 +1607,36 @@ fn participated(engine: &Engine, run: i64, n: u64) -> bool {
         .any(|m| m.source_market_id == market(n) && m.participated)
 }
 
+/// A stopped run's holding that closed before UTC midnight settles past its profit target from a
+/// result read after midnight: the run still reports that day's stop.
+#[test]
+fn a_stopped_run_keeps_the_daily_stop_its_late_settlement_latched() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+    let mut start = observed(&engine);
+    start.go_utc_ms = 1_795_046_400_000 - 3_600_000; // one hour before a UTC midnight
+    start.settings.limits = Some(DailyLimits {
+        maximum_loss: 50 * DOLLAR,
+        profit_target: Some(5 * DOLLAR),
+        resume_next_day: false,
+    });
+    let mut driver = Driver::from_start(&engine, start);
+    let run = driver.context.run_id;
+    buy_in_market_one(&mut driver);
+    engine.paper_control(run, Control::StopAfterMarket).unwrap();
+    driver.input(open(2), Payload::Advance);
+    assert_eq!(driver.summary.control_state, "stopped");
+    assert!(driver.summary.pending_holdings);
+    let after_midnight = 3_600_000 + MINUTE;
+    let summary = engine
+        .paper_check_settlement_with(run, vec![result(1, rules::Side::No, after_midnight)])
+        .unwrap()
+        .summary;
+    let risk = summary.daily_risk.unwrap();
+    assert_eq!(risk.utc_day, "20776");
+    assert_eq!(risk.stop_reason.as_deref(), Some("daily_profit"));
+}
+
 /// One continuous run: a day-one profit target stops entry until UTC midnight, the next day enters
 /// again, and after 12 hours a fresh source state and evaluator start at a market boundary.
 /// The boundary remains monitored while its fresh data warms; history, daily results and

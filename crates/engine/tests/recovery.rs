@@ -1013,7 +1013,8 @@ fn crashes_between_paper_writes_reopen_with_only_written_money() {
                 }
                 "before_order" => {
                     driver.update(61000, false);
-                    written = driver.ordinal + 1;
+                    // The refused input's decision evidence carries no input record.
+                    written = driver.ordinal;
                     db.execute_batch(&refuse("BEFORE INSERT ON paper_attempts"))
                         .unwrap();
                     let book = Payload::Book(driver.book(10_000_000));

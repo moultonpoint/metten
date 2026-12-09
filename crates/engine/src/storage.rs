@@ -1579,7 +1579,8 @@ impl Recorder {
         decision: &crate::strategy::Decision,
     ) -> Result<(), crate::paper::Failure> {
         use crate::paper::Failure;
-        let tx = self.paper_tx()?;
+        // Display-only: it does not carry a paper run's input record (see `paper_unsynced`).
+        let tx = self.connection.transaction().map_err(paper_storage)?;
         let market: i64 = tx
             .query_row_cached(
                 "SELECT paper_market_id FROM paper_markets WHERE run_id=?1 AND source_market_id=?2",
@@ -1675,6 +1676,23 @@ impl Recorder {
         let witness = serde_json::to_string(primary).map_err(|_| Failure::new("resource_limit"))?;
         tx.execute_cached("UPDATE paper_markets SET summary=json_set(summary,'$.primary_witness',json(?3),'$.purchase_check',json(?4),'$.more_evidence',json(?5)),evidence_revision=evidence_revision+1 WHERE run_id=?1 AND paper_market_id=?2",params![run,market,witness,check,if decision.more_evidence {"true"}else{"false"}]).map_err(paper_storage)?;
         tx.commit().map_err(paper_storage)
+    }
+
+    /// Commits `write` unsynced. WAL keeps commits in order, so the next synced commit (an
+    /// input checkpoint within a second of run time, or any money step) makes it durable. A
+    /// synced commit per changed decision left a paper run's reader seconds behind a busy book.
+    pub(crate) fn paper_unsynced(
+        &mut self,
+        write: impl FnOnce(&mut Self) -> Result<(), crate::paper::Failure>,
+    ) -> Result<(), crate::paper::Failure> {
+        self.connection
+            .execute_batch("PRAGMA synchronous=NORMAL")
+            .map_err(paper_storage)?;
+        let written = write(self);
+        self.connection
+            .execute_batch("PRAGMA synchronous=FULL")
+            .map_err(paper_storage)?;
+        written
     }
 
     pub(crate) fn paper_market_progress(

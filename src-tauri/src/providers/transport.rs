@@ -1003,7 +1003,8 @@ impl Progress {
             _ => None,
         };
         self.requested[i] = Some(Instant::now());
-        self.data[i] = stream == Stream::Metadata;
+        // A quiet market prints no trade for minutes; only its acknowledgement is owed.
+        self.data[i] = matches!(stream, Stream::Metadata | Stream::Trades);
         self.acknowledged[i] = false;
         if stream == Stream::Book
             && let Control::KalshiSubscribe { markets, .. }
@@ -1188,6 +1189,43 @@ mod failure_tests {
             p.recovery[2],
             Some(Control::KalshiIndexes { id: 9999, .. })
         ));
+    }
+    #[test]
+    fn a_quiet_trade_subscription_has_no_first_data_deadline() {
+        use metten_engine::sources::Stream;
+        let mut p = Progress::new();
+        for (id, channel) in [(1, Channel::Book), (2, Channel::Trade), (3, Channel::Brti)] {
+            p.request(&Control::KalshiSubscribe {
+                id,
+                channel,
+                markets: vec!["KXBTC15M-M".into()],
+            })
+            .unwrap();
+        }
+        let start = p.requested[Stream::Trades as usize].unwrap();
+        p.acknowledge(1);
+        p.acknowledge(3);
+        p.received(Stream::Book, Some("KXBTC15M-M"));
+        p.received(Stream::Brti, None);
+        assert_eq!(
+            p.deadline(),
+            Some(start + Duration::from_secs(5)),
+            "an unacknowledged trade subscription still times out"
+        );
+        p.acknowledge(2);
+        assert_eq!(
+            p.deadline(),
+            None,
+            "no trade yet is not a dead subscription"
+        );
+        p.request(&Control::KalshiSubscribe {
+            id: 4,
+            channel: Channel::Brti,
+            markets: vec![],
+        })
+        .unwrap();
+        p.acknowledge(4);
+        assert!(p.deadline().is_some(), "BRTI still owes its first tick");
     }
     #[tokio::test(start_paused = true)]
     async fn explicit_close_and_unpolled_owned_drop_restart_the_usable_interval() {

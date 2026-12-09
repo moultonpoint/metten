@@ -3286,6 +3286,48 @@ mod tests {
         }
     }
 
+    /// The busy end of a live market (issue #99): every quote flips a condition, so every input
+    /// changes the decision's evidence. The reader must take in the burst faster than it arrives;
+    /// a synced commit per changed decision held it seconds behind.
+    #[test]
+    fn a_burst_of_changed_decisions_is_read_as_fast_as_it_arrives() {
+        let text = rules(
+            &[ask_input("yes_ask", "yes"), ask_input("no_ask", "no")].join(","),
+            "",
+            "yes",
+            &[
+                compare("yes_ask", "at_most", "50", "contract_cents"),
+                compare("no_ask", "at_most", "30", "contract_cents"),
+            ]
+            .join(","),
+        );
+        let mut h = Live::new(Some(&text));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (60, "100"), (70, "100"), 0);
+        h.read(open(0) - 1000);
+        h.read(open(0) + 200);
+        assert!(h.participated(0));
+        let start = open(0) + 1000;
+        let changes = 1000;
+        for n in 0..changes {
+            h.sources.book(
+                0,
+                (if n % 2 == 1 { 40 } else { 60 }, "100"),
+                (70, "100"),
+                start + 6 * n,
+            );
+        }
+        let arrived = Duration::from_millis(6 * changes);
+        let inputs = h.driver.log.len();
+        let read = Instant::now();
+        h.read(start + 6 * changes);
+        let read = read.elapsed();
+        assert!(h.driver.log.len() - inputs >= changes as usize);
+        assert!(read < arrived, "{read:?} to read {arrived:?} of changes");
+        assert_eq!(h.disconnects(), 0);
+        assert_eq!(h.bought(0), ("0".into(), "0".into()));
+    }
+
     /// A full book queue is a feed loss, never a silent skip: the run reads no quote from the
     /// gap, records Kalshi disconnected and buys nothing on it. Fresh data after the loss resumes
     /// the market it had already entered.

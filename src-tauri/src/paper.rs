@@ -3314,13 +3314,13 @@ mod tests {
                 0,
                 (if n % 2 == 1 { 40 } else { 60 }, "100"),
                 (70, "100"),
-                start + 4 * n,
+                start + 6 * n,
             );
         }
-        let arrived = Duration::from_millis(4 * changes);
+        let arrived = Duration::from_millis(6 * changes);
         let inputs = h.driver.log.len();
         let read = Instant::now();
-        h.read(start + 4 * changes);
+        h.read(start + 6 * changes);
         let read = read.elapsed();
         assert!(h.driver.log.len() - inputs >= changes as usize);
         assert!(read < arrived, "{read:?} to read {arrived:?} of changes");

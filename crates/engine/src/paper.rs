@@ -939,25 +939,34 @@ impl Run {
         let Some(market) = self.current_market.as_deref() else {
             return Ok(());
         };
-        recorder.paper_decision(self.id, market, decision)?;
-        recorder.paper_market_progress(
-            self.id,
-            market,
-            decision
-                .leaves
-                .iter()
-                .find(|leaf| {
-                    decision
-                        .witnesses
-                        .first()
-                        .and_then(|w| w.option_id.as_ref())
-                        == Some(&leaf.option_id)
-                })
-                .map_or("unavailable_evidence", |leaf| {
-                    leaf.purchase_block.unwrap_or(leaf.reason)
-                }),
-            decision.leaves.iter().any(|l| l.qualified_side.is_some()),
-        )
+        let id = self.id;
+        let write = |recorder: &mut Recorder| {
+            recorder.paper_decision(id, market, decision)?;
+            recorder.paper_market_progress(
+                id,
+                market,
+                decision
+                    .leaves
+                    .iter()
+                    .find(|leaf| {
+                        decision
+                            .witnesses
+                            .first()
+                            .and_then(|w| w.option_id.as_ref())
+                            == Some(&leaf.option_id)
+                    })
+                    .map_or("unavailable_evidence", |leaf| {
+                        leaf.purchase_block.unwrap_or(leaf.reason)
+                    }),
+                decision.leaves.iter().any(|l| l.qualified_side.is_some()),
+            )
+        };
+        // Paper evidence may lose its last second in a crash, like the run's input record.
+        if self.live {
+            write(recorder)
+        } else {
+            recorder.paper_unsynced(write)
+        }
     }
     fn new(
         id: i64,

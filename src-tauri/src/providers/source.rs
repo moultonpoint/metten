@@ -632,7 +632,7 @@ impl SourceWorker {
         let schedule = self.schedule.clone();
         let paper = &self.paper;
         let mut accepted = None;
-        // Kalshi ended or refused a wanted stream with a transient code: reconnect (issue #99).
+        // Kalshi ended or refused a wanted stream with a transient code (issue #99).
         let mut dropped = false;
         let mut emit = |event| {
             if !item.fence.current(item.generation) {
@@ -735,7 +735,8 @@ impl SourceWorker {
                     *trade_sid = None;
                 }
                 if ended && !blocked[stream as usize] {
-                    // Codes 10 (internal error) and 25 (buffer overflow) are transient.
+                    // Codes 10 (channel error) and 25 (buffer overflow) are transient: drop the
+                    // connection so the provider task subscribes again on a new one.
                     if let Ok(mut paper) = paper.lock() {
                         paper.lose(
                             provider_streams(Provider::Kalshi),
@@ -1084,19 +1085,12 @@ impl SourceWorker {
                 paper.lose_provider(item.provider, "decoding", error);
             }
             item.fence.fail(error);
-            if dropped {
-                // The provider task reconnects. Pace it like a failed connection, and clear this
-                // one now: the task's own notice arrives with a token this already replaced.
-                if let Some(retry) = &item.retry
-                    && let Ok(mut retry) = retry.lock()
-                {
-                    retry.delay(error);
-                }
-                // A provider's first stream is the one its connection is tracked by.
-                let token = self.state.token(provider_streams(item.provider)[0]);
-                let state = metten_engine::sources::Connection::Disconnected;
-                consume(self.connection(item.provider, token, state, at)?)?;
-                return Err(error);
+            if dropped
+                && let Some(retry) = &item.retry
+                && let Ok(mut retry) = retry.lock()
+            {
+                // The provider task reconnects as after a gap, but not at once.
+                retry.hold();
             }
             revoke_gates(&self.gates, provider_streams(item.provider))?;
             let reason = match error {

@@ -1025,8 +1025,9 @@ impl Observed {
                 stop,
             )?;
             self.markets.push((m.ticker.clone(), open, None));
-            if at > open + LATE_OPENING_MS {
-                // Its journal row stays `prepared`: say why it is never entered (issue #99).
+            if at > open {
+                // Metadata first heard after an opening cannot authorize it: the journal row
+                // stays `prepared`, so say why (issue #99).
                 eprintln!(
                     "paper market {} not entered: open for {} s when it was listed",
                     m.ticker,

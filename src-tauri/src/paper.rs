@@ -859,6 +859,15 @@ impl Observed {
         }
         Ok(())
     }
+    /// Decision 3 (issue #99): only a stream the run reads can cost it its provider. Every
+    /// purchase reads the book, and every market's identity comes from metadata.
+    fn reads(&self) -> [bool; 6] {
+        std::array::from_fn(|s| {
+            s == source::Stream::Book as usize
+                || s == source::Stream::Metadata as usize
+                || self.requirements.iter().any(|r| stream(r) == s)
+        })
+    }
     fn requirement(&self, binding: u32) -> Option<&strategy::SourceRequirement> {
         let b = self.catalog.iter().find(|b| b.binding_id == binding)?;
         self.requirements.iter().find(|r| r.input_id == b.input_id)
@@ -1193,6 +1202,7 @@ impl Observed {
         stop: &AtomicBool,
     ) -> Result<(), Failure> {
         if let Some(reader) = frame.reader.clone() {
+            reader.reads(self.reads());
             self.reader = Some(reader);
         }
         if frame.deferred {
@@ -1226,13 +1236,7 @@ impl Observed {
                 epochs[stream as usize] = old[stream as usize];
             }
         }
-        // Decision 3 (issue #99): only a stream the run reads can cost it its provider. Every
-        // purchase reads the book, and every market's identity comes from metadata.
-        let reads: [bool; 6] = std::array::from_fn(|s| {
-            s == source::Stream::Book as usize
-                || s == source::Stream::Metadata as usize
-                || self.requirements.iter().any(|r| stream(r) == s)
-        });
+        let reads = self.reads();
         let mut lost = [false; 3];
         for (p, (provider, connection, named)) in PROVIDERS.into_iter().enumerate() {
             let read = |s: &usize| provider_of(*s) == p && reads[*s];
@@ -3754,14 +3758,15 @@ mod tests {
     }
     /// A purchase window one second long, with no change and no lease renewal inside it, is
     /// evaluated at its start: the rule's deadline is an input of its own.
-    /// Kalshi delivers bursts between two reads; the busiest gap of the acceptance run (issue #99)
-    /// held 1,347 trades and 4,071 book changes. A run whose rules read no trade keeps its quote
-    /// through any trade burst; one that reads Kalshi trades keeps it through that gap, book
-    /// changes and all, and loses the feed only when a burst overflows the trades queue.
+    /// Kalshi delivers bursts of trades between two reads; the largest measured was 213 (issue
+    /// #99, fourth live run). A run whose rules read no trade queues none, so no burst is a loss
+    /// for it (eight of the acceptance run's nine full queues were such trades); one that reads
+    /// Kalshi trades keeps its quote through the measured peak and loses the feed only when a
+    /// burst overflows the trades queue.
     #[test]
     fn a_trade_burst_costs_only_a_run_that_reads_trades() {
         let traded = r#"{"id":"traded","source":"kalshi","instrument":"current_contract","field":"last_trade","unit":"contract_cents","side":"yes"}"#;
-        for (reads_trades, burst) in [(false, 1600), (true, 1347), (true, 1600)] {
+        for (reads_trades, burst) in [(false, 600), (true, 213), (true, 600)] {
             let inputs = if reads_trades {
                 format!("{},{traded}", ask_input("yes_ask", "yes"))
             } else {
@@ -3792,16 +3797,16 @@ mod tests {
                     open(0) + 30_100,
                 );
             }
-            if burst == 1347 {
-                for n in 0..4071 {
-                    let size = if n % 2 == 0 { "101" } else { "100" };
-                    h.sources
-                        .book(0, (40, size), (60, "100"), open(0) + 30_100 + n / 11);
-                }
-            }
-            h.read(open(0) + 30_500);
+            let lost = reads_trades && burst > 512;
+            h.read_with(open(0) + 30_500, |frame| {
+                assert_eq!(frame.lost[source::Stream::Trades as usize], lost);
+                let trades = frame.changes.iter();
+                let trades = trades.filter(|c| c.1 == source::Stream::Trades as usize);
+                // A lost stream's records are dropped with it; an unread stream's never queue.
+                let queued = if reads_trades && !lost { burst } else { 0 };
+                assert_eq!(trades.count(), queued);
+            });
             h.hold(open(0) + 30_500, open(0) + 36_000, 4000, refresh);
-            let lost = reads_trades && burst > 1500;
             assert_eq!(h.disconnects(), usize::from(lost), "{reads_trades} {burst}");
             if !lost {
                 assert_eq!(

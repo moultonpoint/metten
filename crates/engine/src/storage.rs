@@ -1689,7 +1689,7 @@ impl Recorder {
         write: impl FnOnce(&mut Self) -> Result<(), crate::paper::Failure>,
     ) -> Result<(), crate::paper::Failure> {
         self.connection
-            .execute_batch("PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=0")
+            .execute_batch("PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=NORMAL")
             .map_err(paper_storage)?;
         let written = write(self);
         self.connection
@@ -2320,31 +2320,38 @@ mod paper_transaction_tests {
     /// log keeps every frame for the next synced commit, which checkpoints as before.
     #[test]
     fn unsynced_commits_leave_the_checkpoint_to_a_synced_commit() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut recorder, _) = Recorder::open(&dir.path().join("workspace.sqlite")).unwrap();
-        recorder
-            .connection
-            .execute_batch("CREATE TABLE probe(n)")
-            .unwrap();
-        let pragma = |recorder: &Recorder, sql: &str, column: usize| -> i64 {
-            let read = |r: &rusqlite::Row| r.get(column);
-            recorder.connection.query_row(sql, [], read).unwrap()
-        };
-        let before = pragma(&recorder, "PRAGMA wal_autocheckpoint", 0);
-        // Each commit adds at least one page: well past SQLite's 1,000-page automatic checkpoint,
-        // after which the next commit would have started the log again.
-        for n in 0..1200 {
+        // Frames left in the log after 1,200 unsynced commits, then `synced` ordinary ones.
+        let frames = |synced: i64| -> i64 {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut recorder, _) = Recorder::open(&dir.path().join("workspace.sqlite")).unwrap();
+            let pragma = |recorder: &Recorder, sql: &str, column: usize| -> i64 {
+                let read = |r: &rusqlite::Row| r.get(column);
+                recorder.connection.query_row(sql, [], read).unwrap()
+            };
+            let insert = |r: &mut Recorder, n: i64| {
+                let written = r.connection.execute("INSERT INTO probe VALUES(?1)", [n]);
+                written.map(|_| ()).map_err(paper_storage)
+            };
             recorder
-                .paper_unsynced(|r| {
-                    let written = r.connection.execute("INSERT INTO probe VALUES(?1)", [n]);
-                    written.map(|_| ()).map_err(paper_storage)
-                })
+                .connection
+                .execute_batch("CREATE TABLE probe(n)")
                 .unwrap();
-        }
-        assert_eq!(pragma(&recorder, "PRAGMA wal_autocheckpoint", 0), before);
-        assert_eq!(pragma(&recorder, "PRAGMA synchronous", 0), 2);
-        // Frames in the log: all 1,200 commits are still there.
-        assert!(pragma(&recorder, "PRAGMA wal_checkpoint(PASSIVE)", 1) >= 1200);
+            let before = pragma(&recorder, "PRAGMA wal_autocheckpoint", 0);
+            // Each commit adds at least one page: well past SQLite's 1,000-page automatic
+            // checkpoint, after which the next commit would have started the log again.
+            for n in 0..1200 {
+                recorder.paper_unsynced(|r| insert(r, n)).unwrap();
+            }
+            assert_eq!(pragma(&recorder, "PRAGMA wal_autocheckpoint", 0), before);
+            assert_eq!(pragma(&recorder, "PRAGMA synchronous", 0), 2);
+            for n in 0..synced {
+                insert(&mut recorder, n).unwrap();
+            }
+            pragma(&recorder, "PRAGMA wal_checkpoint(PASSIVE)", 1)
+        };
+        assert!(frames(0) >= 1200);
+        // The first synced commit checkpoints them all, so the second starts the log again.
+        assert!(frames(2) <= 2);
     }
 
     #[test]

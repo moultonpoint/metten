@@ -55,13 +55,12 @@ pub struct SourceWorker {
 }
 /// Accepted changes a stream may hold for the observed paper run between its reads.
 const PAPER_CHANGES: usize = 128;
-/// Kalshi trades' own limit, one record per trade. Like the book's, it holds the busiest gap
-/// between two reads of the acceptance run (issue #99): 1,347 trades in 3.3 s, plus a tenth.
-const PAPER_TRADE_CHANGES: usize = 1_500;
-/// The order book's own limit. A full queue is a feed loss, so it holds that gap's 4,071
-/// changes, plus a tenth; the 10-second dead-reader window at that rate would not fit the
-/// adapters' memory.
-pub const PAPER_BOOK_CHANGES: usize = 4_500;
+/// Kalshi trades' own limit, one record per trade: 2.4 times the largest burst measured between
+/// two reads, 213 trades in 40 ms (issue #99, fourth live run).
+const PAPER_TRADE_CHANGES: usize = 512;
+/// The order book's own limit. A full queue is a feed loss, so it holds the 10-second dead-reader
+/// window at 330 changes a second, the top of the observed all-source average (issue #99).
+pub const PAPER_BOOK_CHANGES: usize = 3_300;
 /// Reserved per buffered book change: four readings with a ticker of at most 128 bytes and a
 /// `sid:seq` identity, plus its queue and read slots.
 const PAPER_BOOK_CHANGE_BYTES: usize = 1536;
@@ -76,9 +75,10 @@ const PAPER_READER: Duration = Duration::from_secs(10);
 /// Quiet book receipts keep one timestamp per millisecond, separately from quote changes.
 const PAPER_BOOK_RECEIPTS: usize = PAPER_READER.as_millis() as usize + 1;
 /// Quiet receipts allow growth of both their timestamps and the confirmations built from them.
-/// About 11.1 MiB in all; a read briefly holds two, 22.3 MiB of the adapters' 64 MiB. With three
-/// sockets and their readers, both books, decoder scratch, discovery and views, every bounded
-/// charge at once is 53.8 MiB; eight full raw slots on top (61.8 MiB) still fit.
+/// About 7.4 MiB in all (the 512-trade queue adds 0.75 MiB); a read briefly holds two, 14.9 MiB of
+/// the adapters' 64 MiB. With three sockets and their readers, both books, decoder scratch,
+/// discovery and views, every bounded charge at once is 46.4 MiB; eight full raw slots on top (54.4
+/// MiB) now fit.
 const PAPER_QUEUE_BYTES: usize = (4 * PAPER_CHANGES + PAPER_TRADE_CHANGES) * PAPER_CHANGE_BYTES
     + PAPER_BOOK_CHANGES * PAPER_BOOK_CHANGE_BYTES
     + 64 * PAPER_BOOK_RECEIPTS;
@@ -116,6 +116,8 @@ pub struct Paper {
     /// A stream dropped a change (overflow), the reader stopped or the clock was rebased since the
     /// last read.
     lost: [bool; 6],
+    /// Streams the reader's rules do not read: their changes are not queued for it.
+    unread: [bool; 6],
     /// View fences for rollovers or scoped absence, without a lost paper stream.
     view_revocations: [u64; 6],
     /// The stream counters the last read that took changes reported.
@@ -129,6 +131,17 @@ pub struct Paper {
 pub struct PaperReader {
     paper: Arc<std::sync::Mutex<Paper>>,
     id: u64,
+}
+impl PaperReader {
+    /// The run reads only these streams. A busy stream it does not read (Kalshi trades, 8 of the
+    /// acceptance run's 9 full queues) then takes no queue slot and none of its reader's time.
+    pub fn reads(&self, streams: [bool; 6]) {
+        if let Ok(mut paper) = self.paper.lock()
+            && paper.reader_id == self.id
+        {
+            paper.unread = streams.map(|read| !read);
+        }
+    }
 }
 impl Drop for PaperReader {
     fn drop(&mut self) {
@@ -175,6 +188,7 @@ impl Paper {
         self.listening = None;
         self.clear_changes();
         self.lost = [false; 6];
+        self.unread = [false; 6];
         self.read_epochs = None;
     }
     fn clear_changes(&mut self) {
@@ -274,7 +288,7 @@ impl Paper {
     }
     /// Claims a slot for one accepted change on `stream` while a run reads; overflow is a loss.
     fn claim(&mut self, stream: usize) -> bool {
-        if !self.reader_listening() {
+        if !self.reader_listening() || self.unread[stream] {
             return false;
         }
         let limit = match metten_engine::sources::STREAMS[stream] {
@@ -4271,7 +4285,7 @@ mod tests {
         assert!(waited < Duration::from_secs(5));
     }
     /// All three sockets connected with a read pending on each, both Kalshi books, the window's
-    /// source read, a decode and a discovery parse, about 50.5 MiB at the parse: a read still holds
+    /// source read, a decode and a discovery parse, about 43.1 MiB at the parse: a read still holds
     /// two queue reservations without losing any stream, and the parse still fits. It leaves out
     /// the book replacement overlap, HTTP bodies and queued raw frames, which the total at
     /// `PAPER_QUEUE_BYTES` counts.

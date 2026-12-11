@@ -1025,6 +1025,14 @@ impl Observed {
                 stop,
             )?;
             self.markets.push((m.ticker.clone(), open, None));
+            if at > open + LATE_OPENING_MS {
+                // Its journal row stays `prepared`: say why it is never entered (issue #99).
+                eprintln!(
+                    "paper market {} not entered: open for {} s when it was listed",
+                    m.ticker,
+                    (at - open) / 1000
+                );
+            }
             if driver.context.epoch_ms != self.epoch_ms {
                 return Ok(());
             }
@@ -2831,12 +2839,18 @@ mod tests {
                 fences: std::array::from_fn(|_| Fence::new()),
                 seq: [0, 0, 9],
             };
-            sources.connect(Provider::Kalshi, 0);
-            sources.kalshi(
-                r#"{"type":"subscribed","msg":{"sid":1,"channel":"orderbook_delta"}}"#,
-                0,
-            );
+            sources.kalshi_open(0);
             sources
+        }
+        /// Kalshi connected on a new connection, with its book subscribed.
+        fn kalshi_open(&mut self, at: u64) {
+            self.fences[0] = Fence::new();
+            self.seq[0] = 0;
+            self.connect(Provider::Kalshi, at);
+            self.kalshi(
+                r#"{"type":"subscribed","msg":{"sid":1,"channel":"orderbook_delta"}}"#,
+                at,
+            );
         }
         /// The source worker's clock 0 in UTC ms: the run's Go.
         fn go(&self) -> i64 {
@@ -3369,6 +3383,63 @@ mod tests {
             h.receipt(0).unwrap().attempt_virtual_ms,
             Some(fresh.to_string())
         );
+    }
+
+    /// Kalshi's weekly closure (issue #99, 10 December): the last market closes with no successor,
+    /// then Kalshi ends the lifecycle subscription with its transient channel error. That is a
+    /// dropped connection for the provider's own reconnect, so nothing waits for a person: when
+    /// Kalshi lists markets again the same run registers the one already open, which it could not
+    /// watch from its opening, and enters the next.
+    #[test]
+    fn a_subscription_kalshi_ends_is_a_dropped_connection_and_the_run_resumes() {
+        let mut h = Live::new(None);
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (35, "100"), (70, "100"), 0);
+        h.sources.kalshi(
+            r#"{"type":"subscribed","msg":{"sid":3,"channel":"market_lifecycle_v2"}}"#,
+            0,
+        );
+        h.read(open(0) - 1000);
+        h.read(open(0) + 200);
+        assert!(h.participated(0));
+        h.hold(open(0) + 200, open(1) - 1000, 4000, |s, at| {
+            s.book(0, (35, "100"), (70, "100"), at)
+        });
+        let ended = open(3);
+        h.hold(open(1) - 1000, ended, 60_000, |_, _| ());
+        assert_eq!(
+            h.sources.feed(
+                Provider::Kalshi,
+                r#"{"type":"error","sid":3,"seq":1,"msg":{"code":10}}"#,
+                ended
+            ),
+            Err(crate::providers::Failure::Transport)
+        );
+        h.read(ended + 250);
+        assert_eq!(h.disconnects(), 1);
+        let back = open(8) + 30_000;
+        h.hold(ended + 250, back - 1000, 60_000, |_, _| ());
+        // Kalshi reopens: the provider's reconnect gets through, and markets 8 (open for 30 s)
+        // and 9 are listed.
+        h.sources.kalshi_open(back);
+        h.sources.list(&[8, 9], None, back);
+        h.hold(back, open(9) - 800, 4000, |s, at| {
+            for n in [8, 9] {
+                s.book(n, (35, "100"), (70, "100"), at)
+            }
+        });
+        h.sources.book(9, (35, "100"), (70, "100"), open(9) - 500);
+        h.read(open(9) + 200);
+        assert_eq!(h.disconnects(), 1);
+        // Market 8 is journaled as listed but, already open, is not entered; market 9 is.
+        let listed = h.events(|e| {
+            matches!(e, source::SourceEvent::RegisterMarket { descriptor, .. }
+                if descriptor.market_id == ticker(8))
+        });
+        assert_eq!(listed.len(), 1);
+        assert!(!h.participated(8));
+        assert!(h.participated(9));
+        assert_ne!(h.state(), "stopped");
     }
 
     /// Buys YES at most 50 only from one minute after the opening.

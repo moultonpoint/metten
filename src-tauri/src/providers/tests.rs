@@ -2654,6 +2654,136 @@ async fn three_owned_provider_tasks_send_seven_initial_controls_without_extra_co
     peer.await.unwrap();
 }
 
+/// Kalshi's weekly closure (issue #99): Kalshi ends a running subscription with its transient
+/// internal error while the exchange is shut. The provider task drops that connection, waits
+/// its paced delay, connects and subscribes again with the key it already holds; nothing stays
+/// blocked for a person to clear, and the new connection's book is current.
+#[tokio::test]
+async fn a_subscription_kalshi_ends_reconnects_and_subscribes_again() {
+    use futures_util::{SinkExt, StreamExt};
+    use metten_engine::sources::Stream;
+    use tokio_tungstenite::tungstenite::Message;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let transport = Arc::new(transport::Transport::controlled(
+        listener.local_addr().unwrap(),
+    ));
+    let (log, mut logs) = mpsc::channel(16);
+    let peer = tokio::spawn(async move {
+        let mut connection = 0;
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut peek = [0; 4096];
+            let n = socket.peek(&mut peek).await.unwrap();
+            if !std::str::from_utf8(&peek[..n])
+                .unwrap()
+                .starts_with("GET /trade-api/ws/v2 ")
+            {
+                // The exchange is shut: market discovery waits and asks again.
+                use tokio::io::AsyncWriteExt;
+                let body = r#"{"exchange_active":false}"#;
+                let _ = socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                continue;
+            }
+            connection += 1;
+            let log = log.clone();
+            tokio::spawn(async move {
+                let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+                while let Some(Ok(Message::Text(text))) = socket.next().await {
+                    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    if value["cmd"] != "subscribe" {
+                        continue;
+                    }
+                    let channel = value["params"]["channels"][0].as_str().unwrap().to_owned();
+                    let sid = match channel.as_str() {
+                        "orderbook_delta" => 1,
+                        "trade" => 2,
+                        "cfbenchmarks_value" => 3,
+                        "market_lifecycle_v2" => 4,
+                        _ => panic!("unexpected channel"),
+                    };
+                    let mut frames = vec![format!(
+                        r#"{{"type":"subscribed","msg":{{"sid":{sid},"channel":"{channel}"}}}}"#
+                    )];
+                    if connection == 1 && sid == 4 {
+                        frames.push(r#"{"type":"error","sid":4,"seq":1,"msg":{"code":10,"msg":"Channel error"}}"#.into());
+                        frames.push(r#"{"type":"unsubscribed","sid":4,"seq":2}"#.into());
+                    }
+                    if connection == 2 && sid == 1 {
+                        frames.push(r#"{"type":"orderbook_snapshot","sid":1,"seq":1,"msg":{"market_ticker":"KXBTC15M-0","yes_dollars_fp":[["0.36","1"]],"no_dollars_fp":[["0.64","1"]]}}"#.into());
+                    }
+                    for frame in frames {
+                        if socket.send(Message::Text(frame.into())).await.is_err() {
+                            return;
+                        }
+                    }
+                    log.send((connection, sid, Instant::now())).await.unwrap();
+                }
+            });
+        }
+    });
+    let worker = SourceWorker::prepare(
+        &all_source_strategy(),
+        &source_markets(),
+        transport.memory().clone(),
+    )
+    .unwrap();
+    let mut owner = Coordinator::new();
+    let mut handle = owner.start_sources(worker).unwrap();
+    owner
+        .start_provider(
+            Provider::Kalshi,
+            transport.clone(),
+            &mut handle,
+            Some(("synthetic".into(), signing::Key::parse(&ed_pem()).unwrap())),
+        )
+        .unwrap();
+    // Both connections subscribe the same four channels; the second waits out the paced delay.
+    let subscribed = tokio::time::timeout(Duration::from_secs(15), async {
+        let mut seen = Vec::new();
+        while seen.iter().filter(|(c, _, _)| *c == 2).count() < 4 {
+            seen.push(logs.recv().await.unwrap());
+        }
+        seen
+    })
+    .await
+    .expect("no second connection: the ended stream was left for a person to reconnect");
+    let ended = subscribed
+        .iter()
+        .find(|(c, sid, _)| (*c, *sid) == (1, 4))
+        .unwrap()
+        .2;
+    let again = subscribed.iter().find(|(c, _, _)| *c == 2).unwrap().2;
+    assert!(
+        again - ended >= Duration::from_secs(5),
+        "reconnect not paced"
+    );
+    assert_eq!(transport.attempts(Provider::Kalshi).unwrap()[1], 2);
+    let current = tokio::time::timeout(SHUTDOWN, async {
+        loop {
+            if handle.latest.borrow().as_ref().is_some_and(|view| {
+                view.stream_current(Stream::Book)
+                    && view.wire_snapshot(0)["bindings"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|b| b["field"] == "buyable_ask" && b["value"] == "36")
+            }) {
+                break;
+            }
+            handle.latest.changed().await.unwrap();
+        }
+    })
+    .await;
+    let view = handle.latest.borrow().clone().unwrap();
+    assert!(current.is_ok(), "{}", view.wire_snapshot(0));
+    assert_eq!(view.wire_snapshot(0)["sources"][0]["connection"], "open");
+    for stream in [Stream::Book, Stream::Trades, Stream::Brti, Stream::Metadata] {
+        assert!(view.stream_current(stream), "{stream:?}");
+    }
+    assert!(owner.active(Provider::Kalshi));
+    owner.shutdown(Instant::now() + SHUTDOWN).await.unwrap();
+    peer.abort();
+}
+
 #[tokio::test]
 async fn unpolled_owned_service_drop_revokes_its_session_and_releases_the_socket() {
     use futures_util::StreamExt;
@@ -3879,8 +4009,8 @@ fn logical_kalshi_retirement_preserves_brti_and_releases_old_subscription_ids() 
 }
 
 #[test]
-fn provider_ended_brti_subscription_preserves_the_book_without_command_identity() {
-    use metten_engine::sources::{Connection, Stream};
+fn provider_ended_brti_subscription_drops_the_connection_without_command_identity() {
+    use metten_engine::sources::Connection;
     for code in [10, 25] {
         let memory = memory::Memory::default();
         let mut worker =
@@ -3914,24 +4044,31 @@ fn provider_ended_brti_subscription_preserves_the_book_without_command_identity(
         let error = format!(
             r#"{{"type":"error","sid":3,"seq":1,"msg":{{"code":{code},"msg":"stream ended"}}}}"#
         );
-        for bytes in [
-            error.as_bytes(),
-            error.as_bytes(),
-            br#"{"type":"unsubscribed","sid":3,"seq":2}"#,
-        ] {
-            feed_source(&mut worker, &fence, Provider::Kalshi, bytes, 1, None).unwrap();
-            let view = worker.snapshot(1).unwrap();
-            assert!(fence.current(fence.token()));
-            assert!(view.stream_current(Stream::Book));
-            assert!(
-                view.wire_snapshot(1)["bindings"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter(|b| b["source"] == "brti")
-                    .all(|b| b["reason"] == "disconnected")
-            );
-        }
+        // Either code is transient: the whole connection is dropped for the paced reconnect.
+        assert_eq!(
+            feed_source(
+                &mut worker,
+                &fence,
+                Provider::Kalshi,
+                error.as_bytes(),
+                1,
+                None
+            ),
+            Err(Failure::Transport)
+        );
+        assert!(!fence.current(fence.token()));
+        let view = worker.snapshot(1).unwrap();
+        assert_eq!(
+            view.wire_snapshot(1)["sources"][0]["connection"],
+            "disconnected"
+        );
+        let wire = view.wire_snapshot(1);
+        let mut kalshi = wire["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b["source"] == "brti" || b["field"] == "buyable_ask");
+        assert!(kalshi.all(|b| b["usable"] == false), "{wire}");
     }
 }
 

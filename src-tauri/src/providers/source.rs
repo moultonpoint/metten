@@ -55,12 +55,13 @@ pub struct SourceWorker {
 }
 /// Accepted changes a stream may hold for the observed paper run between its reads.
 const PAPER_CHANGES: usize = 128;
-/// Kalshi trades' own limit, one record per trade: 2.4 times the largest burst measured between
-/// two reads, 213 trades in 40 ms (issue #99, fourth live run).
-const PAPER_TRADE_CHANGES: usize = 512;
-/// The order book's own limit. A full queue is a feed loss, so it holds the 10-second dead-reader
-/// window at 330 changes a second, the top of the observed all-source average (issue #99).
-pub const PAPER_BOOK_CHANGES: usize = 3_300;
+/// Kalshi trades' own limit, one record per trade. Like the book's, it holds the busiest gap
+/// between two reads of the acceptance run (issue #99): 1,347 trades in 3.3 s, plus a tenth.
+const PAPER_TRADE_CHANGES: usize = 1_500;
+/// The order book's own limit. A full queue is a feed loss, so it holds that gap's 4,071
+/// changes, plus a tenth; the 10-second dead-reader window at that rate would not fit the
+/// adapters' memory.
+pub const PAPER_BOOK_CHANGES: usize = 4_500;
 /// Reserved per buffered book change: four readings with a ticker of at most 128 bytes and a
 /// `sid:seq` identity, plus its queue and read slots.
 const PAPER_BOOK_CHANGE_BYTES: usize = 1536;
@@ -75,10 +76,9 @@ const PAPER_READER: Duration = Duration::from_secs(10);
 /// Quiet book receipts keep one timestamp per millisecond, separately from quote changes.
 const PAPER_BOOK_RECEIPTS: usize = PAPER_READER.as_millis() as usize + 1;
 /// Quiet receipts allow growth of both their timestamps and the confirmations built from them.
-/// About 7.4 MiB in all (the 512-trade queue adds 0.75 MiB); a read briefly holds two, 14.9 MiB of
-/// the adapters' 64 MiB. With three sockets and their readers, both books, decoder scratch,
-/// discovery and views, every bounded charge at once is 46.4 MiB; eight full raw slots on top (54.4
-/// MiB) now fit.
+/// About 11.1 MiB in all; a read briefly holds two, 22.3 MiB of the adapters' 64 MiB. With three
+/// sockets and their readers, both books, decoder scratch, discovery and views, every bounded
+/// charge at once is 53.8 MiB; eight full raw slots on top (61.8 MiB) still fit.
 const PAPER_QUEUE_BYTES: usize = (4 * PAPER_CHANGES + PAPER_TRADE_CHANGES) * PAPER_CHANGE_BYTES
     + PAPER_BOOK_CHANGES * PAPER_BOOK_CHANGE_BYTES
     + 64 * PAPER_BOOK_RECEIPTS;
@@ -4271,7 +4271,7 @@ mod tests {
         assert!(waited < Duration::from_secs(5));
     }
     /// All three sockets connected with a read pending on each, both Kalshi books, the window's
-    /// source read, a decode and a discovery parse, about 43.1 MiB at the parse: a read still holds
+    /// source read, a decode and a discovery parse, about 50.5 MiB at the parse: a read still holds
     /// two queue reservations without losing any stream, and the parse still fits. It leaves out
     /// the book replacement overlap, HTTP bodies and queued raw frames, which the total at
     /// `PAPER_QUEUE_BYTES` counts.

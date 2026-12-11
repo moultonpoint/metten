@@ -632,6 +632,8 @@ impl SourceWorker {
         let schedule = self.schedule.clone();
         let paper = &self.paper;
         let mut accepted = None;
+        // Kalshi ended or refused a wanted stream with a transient code (issue #99).
+        let mut dropped = false;
         let mut emit = |event| {
             if !item.fence.current(item.generation) {
                 return Err(Failure::Stopped);
@@ -733,35 +735,16 @@ impl SourceWorker {
                     *trade_sid = None;
                 }
                 if ended && !blocked[stream as usize] {
-                    let scopes = if stream == metten_engine::sources::Stream::Metadata {
-                        &MARKET_STREAMS[..]
-                    } else {
-                        std::slice::from_ref(&stream)
-                    };
+                    // Codes 10 (channel error) and 25 (buffer overflow) are transient: drop the
+                    // connection so the provider task subscribes again on a new one.
                     if let Ok(mut paper) = paper.lock() {
-                        paper.lose(scopes, format_args!("Kalshi {stream:?} subscription ended"));
+                        paper.lose(
+                            provider_streams(Provider::Kalshi),
+                            format_args!("Kalshi {stream:?} subscription ended"),
+                        );
                     }
-                    revoke_gates(gates, scopes)?;
-                    for scope in scopes {
-                        blocked[*scope as usize] = true;
-                    }
-                    consume(
-                        state
-                            .invalidate(
-                                metten_engine::sources::Scope::Stream(stream),
-                                Unavailable::Disconnected,
-                                at,
-                                None,
-                            )
-                            .map_err(|_| Failure::Protocol)?,
-                    )?;
-                    if let Some(progress) = &item.progress {
-                        progress.send_modify(|p| {
-                            for scope in scopes {
-                                p.disable(*scope);
-                            }
-                        });
-                    }
+                    dropped = true;
+                    return Err(Failure::Transport);
                 } else if enabled[if stream == metten_engine::sources::Stream::Brti {
                     1
                 } else {
@@ -789,6 +772,16 @@ impl SourceWorker {
                 let stream = { progress.borrow().requested_stream(id) }.ok_or(Failure::Protocol)?;
                 if blocked[stream as usize] {
                     return Ok(());
+                }
+                if code == 10 {
+                    if let Ok(mut paper) = paper.lock() {
+                        paper.lose(
+                            provider_streams(Provider::Kalshi),
+                            format_args!("Kalshi {stream:?} subscription refused (code 10)"),
+                        );
+                    }
+                    dropped = true;
+                    return Err(Failure::Transport);
                 }
                 let scopes = if stream == metten_engine::sources::Stream::Metadata {
                     &MARKET_STREAMS[..]
@@ -1092,6 +1085,13 @@ impl SourceWorker {
                 paper.lose_provider(item.provider, "decoding", error);
             }
             item.fence.fail(error);
+            if dropped
+                && let Some(retry) = &item.retry
+                && let Ok(mut retry) = retry.lock()
+            {
+                // The provider task reconnects as after a gap, but not at once.
+                retry.hold();
+            }
             revoke_gates(&self.gates, provider_streams(item.provider))?;
             let reason = match error {
                 Failure::Capacity => Unavailable::Overflow,

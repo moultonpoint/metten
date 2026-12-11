@@ -219,6 +219,13 @@ impl Retry {
             self.next = None;
         }
     }
+    /// Kalshi ended a wanted stream on a working connection: the reconnect waits the first
+    /// retry step without counting a failure, whose pace would also space out market discovery.
+    // shortcut: a fixed 5 s however often Kalshi repeats it, grow it if a closure shows a loop.
+    pub fn hold(&mut self) {
+        let until = Instant::now() + Duration::from_secs(5);
+        self.next = Some(self.next.map_or(until, |next| next.max(until)));
+    }
     pub fn delay(&mut self, failure: Failure) -> Option<Duration> {
         self.usable_since = None;
         self.cleared = Some(Instant::now());

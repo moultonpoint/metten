@@ -1703,6 +1703,7 @@ impl SourceView {
             return Ok(reader);
         }
         paper.reader_id = paper.reader_id.checked_add(1).ok_or(Failure::Capacity)?;
+        paper.unread = [false; 6];
         let reader = Arc::new(PaperReader {
             paper: self.paper.clone(),
             id: paper.reader_id,

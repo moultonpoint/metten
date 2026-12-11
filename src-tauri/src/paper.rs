@@ -149,6 +149,9 @@ impl NativePaper {
                 // Listen before spawning: accepted changes must survive the first poll's delay.
                 let first = observe(Some(&[]))
                     .unwrap_or_else(|| Frame::unavailable(observed.go_utc, Duration::ZERO));
+                if let Some(reader) = &first.reader {
+                    reader.reads(observed.reads());
+                }
                 Some((observe, observed, go, first))
             }
         };

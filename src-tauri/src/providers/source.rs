@@ -116,6 +116,8 @@ pub struct Paper {
     /// A stream dropped a change (overflow), the reader stopped or the clock was rebased since the
     /// last read.
     lost: [bool; 6],
+    /// Streams the reader's rules do not read: their changes are not queued for it.
+    unread: [bool; 6],
     /// View fences for rollovers or scoped absence, without a lost paper stream.
     view_revocations: [u64; 6],
     /// The stream counters the last read that took changes reported.
@@ -129,6 +131,17 @@ pub struct Paper {
 pub struct PaperReader {
     paper: Arc<std::sync::Mutex<Paper>>,
     id: u64,
+}
+impl PaperReader {
+    /// The run reads only these streams. A busy stream it does not read (Kalshi trades, 8 of the
+    /// acceptance run's 9 full queues) then takes no queue slot and none of its reader's time.
+    pub fn reads(&self, streams: [bool; 6]) {
+        if let Ok(mut paper) = self.paper.lock()
+            && paper.reader_id == self.id
+        {
+            paper.unread = streams.map(|read| !read);
+        }
+    }
 }
 impl Drop for PaperReader {
     fn drop(&mut self) {
@@ -175,6 +188,7 @@ impl Paper {
         self.listening = None;
         self.clear_changes();
         self.lost = [false; 6];
+        self.unread = [false; 6];
         self.read_epochs = None;
     }
     fn clear_changes(&mut self) {
@@ -274,7 +288,7 @@ impl Paper {
     }
     /// Claims a slot for one accepted change on `stream` while a run reads; overflow is a loss.
     fn claim(&mut self, stream: usize) -> bool {
-        if !self.reader_listening() {
+        if !self.reader_listening() || self.unread[stream] {
             return false;
         }
         let limit = match metten_engine::sources::STREAMS[stream] {
@@ -1689,6 +1703,7 @@ impl SourceView {
             return Ok(reader);
         }
         paper.reader_id = paper.reader_id.checked_add(1).ok_or(Failure::Capacity)?;
+        paper.unread = [false; 6];
         let reader = Arc::new(PaperReader {
             paper: self.paper.clone(),
             id: paper.reader_id,

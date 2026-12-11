@@ -149,6 +149,9 @@ impl NativePaper {
                 // Listen before spawning: accepted changes must survive the first poll's delay.
                 let first = observe(Some(&[]))
                     .unwrap_or_else(|| Frame::unavailable(observed.go_utc, Duration::ZERO));
+                if let Some(reader) = &first.reader {
+                    reader.reads(observed.reads());
+                }
                 Some((observe, observed, go, first))
             }
         };
@@ -859,6 +862,15 @@ impl Observed {
         }
         Ok(())
     }
+    /// Decision 3 (issue #99): only a stream the run reads can cost it its provider. Every
+    /// purchase reads the book, and every market's identity comes from metadata.
+    fn reads(&self) -> [bool; 6] {
+        std::array::from_fn(|s| {
+            s == source::Stream::Book as usize
+                || s == source::Stream::Metadata as usize
+                || self.requirements.iter().any(|r| stream(r) == s)
+        })
+    }
     fn requirement(&self, binding: u32) -> Option<&strategy::SourceRequirement> {
         let b = self.catalog.iter().find(|b| b.binding_id == binding)?;
         self.requirements.iter().find(|r| r.input_id == b.input_id)
@@ -1193,6 +1205,7 @@ impl Observed {
         stop: &AtomicBool,
     ) -> Result<(), Failure> {
         if let Some(reader) = frame.reader.clone() {
+            reader.reads(self.reads());
             self.reader = Some(reader);
         }
         if frame.deferred {
@@ -1226,13 +1239,7 @@ impl Observed {
                 epochs[stream as usize] = old[stream as usize];
             }
         }
-        // Decision 3 (issue #99): only a stream the run reads can cost it its provider. Every
-        // purchase reads the book, and every market's identity comes from metadata.
-        let reads: [bool; 6] = std::array::from_fn(|s| {
-            s == source::Stream::Book as usize
-                || s == source::Stream::Metadata as usize
-                || self.requirements.iter().any(|r| stream(r) == s)
-        });
+        let reads = self.reads();
         let mut lost = [false; 3];
         for (p, (provider, connection, named)) in PROVIDERS.into_iter().enumerate() {
             let read = |s: &usize| provider_of(*s) == p && reads[*s];
@@ -3755,8 +3762,9 @@ mod tests {
     /// A purchase window one second long, with no change and no lease renewal inside it, is
     /// evaluated at its start: the rule's deadline is an input of its own.
     /// Kalshi delivers bursts of trades between two reads; the largest measured was 213 (issue
-    /// #99, fourth live run). A run whose rules read no trade keeps its quote through any burst; one
-    /// that reads Kalshi trades keeps it through the measured peak and loses the feed only when a
+    /// #99, fourth live run). A run whose rules read no trade queues none, so no burst is a loss
+    /// for it (eight of the acceptance run's nine full queues were such trades); one that reads
+    /// Kalshi trades keeps its quote through the measured peak and loses the feed only when a
     /// burst overflows the trades queue.
     #[test]
     fn a_trade_burst_costs_only_a_run_that_reads_trades() {
@@ -3792,9 +3800,16 @@ mod tests {
                     open(0) + 30_100,
                 );
             }
-            h.read(open(0) + 30_500);
-            h.hold(open(0) + 30_500, open(0) + 36_000, 4000, refresh);
             let lost = reads_trades && burst > 512;
+            h.read_with(open(0) + 30_500, |frame| {
+                assert_eq!(frame.lost[source::Stream::Trades as usize], lost);
+                let trades = frame.changes.iter();
+                let trades = trades.filter(|c| c.1 == source::Stream::Trades as usize);
+                // A lost stream's records are dropped with it; an unread stream's never queue.
+                let queued = if reads_trades && !lost { burst } else { 0 };
+                assert_eq!(trades.count(), queued);
+            });
+            h.hold(open(0) + 30_500, open(0) + 36_000, 4000, refresh);
             assert_eq!(h.disconnects(), usize::from(lost), "{reads_trades} {burst}");
             if !lost {
                 assert_eq!(

@@ -134,6 +134,7 @@ impl Kalshi {
             "market_lifecycle_v2"
             | "event_lifecycle"
             | "event_fee_update"
+            | "event_finalized"
             | "milestone_updated" => Some(Stream::Metadata),
             _ => None,
         }
@@ -402,6 +403,20 @@ impl Kalshi {
                 return Err(Failure::Protocol);
             }
             // The read-only slice does not calculate fees or authorize purchases.
+            return emit(Event::Heartbeat);
+        }
+        if m.kind == "event_finalized" {
+            #[derive(Deserialize)]
+            struct Finalized<'a> {
+                event_ticker: &'a str,
+                finalized_ts: u64,
+            }
+            let event: Finalized<'_> = decode(m.msg.ok_or(Failure::Protocol)?.get().as_bytes())?;
+            identity(event.event_ticker)?;
+            if event.finalized_ts == 0 {
+                return Err(Failure::Protocol);
+            }
+            // Every market of the event has settled; final results are read separately.
             return emit(Event::Heartbeat);
         }
         if m.kind == "milestone_updated" {
@@ -701,6 +716,8 @@ mod tests {
             br#"{"type":"event_lifecycle","sid":1,"seq":1,"msg":{"event_ticker":"OTHER-EVENT","exchange_index":0,"title":"Created \"quoted\"","subtitle":"Details","collateral_return_type":"MECNET","series_ticker":"OTHER"}}"#.as_slice(),
             br#"{"type":"event_fee_update","sid":1,"seq":2,"msg":{"event_ticker":"OTHER-EVENT","fee_type_override":null,"fee_multiplier_override":null}}"#,
             br#"{"type":"milestone_updated","sid":1,"seq":3,"msg":{"milestone_id":"other-milestone","last_updated_ts_us":1796140552100001,"milestone":{}}}"#,
+            // Added by Kalshi on 10 December 2026; unrecognised, it ended the feed (issue #99).
+            br#"{"type":"event_finalized","sid":1,"seq":4,"msg":{"event_ticker":"OTHER-EVENT","finalized_ts":1797089570},"sending_ts_ms":1797089570387}"#,
         ] {
             let mut heartbeat = false;
             adapter.decode(bytes, &[], |event| {heartbeat=matches!(event, Event::Heartbeat); Ok(())}).unwrap();
@@ -715,14 +732,14 @@ mod tests {
         );
         assert_eq!(
             adapter.decode(
-                br#"{"type":"milestone_updated","sid":1,"seq":4,"msg":["other-milestone",1796140552100001,{}]}"#,
+                br#"{"type":"milestone_updated","sid":1,"seq":5,"msg":["other-milestone",1796140552100001,{}]}"#,
                 &[],
                 |_| Ok(())
             ),
             Err(Failure::Protocol)
         );
         let mut changed = false;
-        adapter.decode(br#"{"type":"market_lifecycle_v2","sid":1,"seq":5,"msg":{"market_ticker":"KXBTC15M-M","event_type":"close_date_updated","close_ts":1796140800}}"#, &["KXBTC15M-M".into()], |event| {changed=matches!(event,Event::MetadataChanged);Ok(())}).unwrap();
+        adapter.decode(br#"{"type":"market_lifecycle_v2","sid":1,"seq":6,"msg":{"market_ticker":"KXBTC15M-M","event_type":"close_date_updated","close_ts":1796140800}}"#, &["KXBTC15M-M".into()], |event| {changed=matches!(event,Event::MetadataChanged);Ok(())}).unwrap();
         assert!(changed);
         for payload in [
             r#"{"event_ticker":"OTHER-EVENT"}"#,

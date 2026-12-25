@@ -2,7 +2,7 @@
 
 use metten_engine::ValidatedStrategy;
 use metten_runtime::{
-    ContainerSession, SourceFeed, arena, http, paper, provider_credential::FileEnvStore,
+    ContainerSession, SourceFeed, arena, http, ledger, paper, provider_credential::FileEnvStore,
     providers::Environment, replay,
 };
 use std::{
@@ -11,14 +11,20 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
 static SHUTDOWN_SIGNAL: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-extern "C" fn handle_termination_signal(_sig: libc::c_int) {
+extern "C" fn handle_termination_signal(sig: libc::c_int) {
     SHUTDOWN_SIGNAL.store(true, Ordering::SeqCst);
+    let count = SHUTDOWN_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
+    // First signal triggers clean stop-after-market; a second SIGINT/SIGTERM exits immediately.
+    if count >= 2 {
+        unsafe { libc::_exit(128 + sig) };
+    }
 }
 
 fn install_signal_handlers() {
@@ -175,7 +181,7 @@ fn validate_command(path: &Path) -> Result<(), String> {
             let sources: Vec<_> = strategy
                 .source_requirements()
                 .iter()
-                .map(|r| format!("{:?}.{}.{}", r.source, r.instrument, r.field))
+                .map(ledger::format_source_req)
                 .collect();
             let out = serde_json::json!({
                 "valid": true,
@@ -295,7 +301,7 @@ fn arena_command(
     } else {
         (None, None)
     };
-    let feed = SourceFeed::open(env, FileEnvStore::from_env())?;
+    let feed = Arc::new(SourceFeed::open(env, FileEnvStore::from_env())?);
     let stop = Arc::new(AtomicBool::new(false));
     let bridge_stop = stop.clone();
     let bridge_done = Arc::new(AtomicBool::new(false));
@@ -313,7 +319,7 @@ fn arena_command(
         &workspace,
         &strategies_dir,
         &settings,
-        &feed,
+        feed.clone(),
         stop,
         sink,
         on_ready,
@@ -337,7 +343,13 @@ fn arena_command(
                 "{}",
                 serde_json::to_string_pretty(&scorecard).unwrap_or_default()
             );
-            Ok(())
+            let all_errored = !scorecard.strategies.is_empty()
+                && scorecard.strategies.iter().all(|s| s.error.is_some());
+            if all_errored {
+                Err("all arena strategies exited with errors".into())
+            } else {
+                Ok(())
+            }
         }
         (Ok(scorecard), Err(shutdown_err)) => {
             println!(
@@ -424,7 +436,13 @@ fn replay_command(
         "{}",
         serde_json::to_string_pretty(&report).unwrap_or_default()
     );
-    Ok(())
+    let all_errored =
+        !report.strategies.is_empty() && report.strategies.iter().all(|s| s.error.is_some());
+    if all_errored {
+        Err("all replayed strategies failed".into())
+    } else {
+        Ok(())
+    }
 }
 
 fn self_check_command() -> Result<(), String> {

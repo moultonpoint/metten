@@ -1,0 +1,576 @@
+//! Unified strategy catalog, stream mapping, formatting, and read-only ledger scoring.
+//!
+//! Single source of truth shared by `arena`, `replay`, `http`, `paper`, and the CLI so slug
+//! normalization, stream routing, drawdown math, fill/attempt accounting, and USD formatting
+//! can never drift across code paths.
+
+use metten_engine::{
+    Engine, RuleError, ValidatedStrategy,
+    paper::{DOLLAR, MarketReceipt, RunSummary},
+    sources as engine_sources, strategy,
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+};
+
+/// Formats a fixed-point `10^-8` USD integer without floating-point rounding.
+pub fn format_usd_1e8(raw: i64) -> String {
+    let sign = if raw < 0 { "-" } else { "" };
+    let abs = i128::from(raw).unsigned_abs();
+    let whole = abs / (DOLLAR as u128);
+    let frac = abs % (DOLLAR as u128);
+    let frac_str = format!("{frac:08}");
+    let trimmed = frac_str.trim_end_matches('0');
+    if trimmed.len() <= 2 {
+        format!("{sign}{whole}.{:02}", frac / 1_000_000)
+    } else {
+        format!("{sign}{whole}.{trimmed}")
+    }
+}
+
+pub fn parse_i64(text: &str) -> i64 {
+    text.parse::<i64>().unwrap_or(0)
+}
+
+pub fn format_source_req(req: &strategy::SourceRequirement) -> String {
+    format!("{:?}.{}.{}", req.source, req.instrument, req.field)
+}
+
+pub fn format_first_validation_error(errors: &[RuleError]) -> String {
+    errors
+        .first()
+        .map(|e| format!("{}: {} ({})", e.path, e.message, e.code))
+        .unwrap_or_else(|| "invalid strategy".into())
+}
+
+pub fn disconnected_sources_snapshot(environment: Option<&str>) -> Value {
+    let mut snap = json!({
+        "kind": "snapshot",
+        "sources": [
+            {"source": "kalshi", "connection": "disconnected", "enabled": false},
+            {"source": "brti", "connection": "disconnected", "enabled": false},
+            {"source": "coinbase", "connection": "disconnected", "enabled": false},
+            {"source": "kraken", "connection": "disconnected", "enabled": false}
+        ],
+        "markets": []
+    });
+    if let Some(env) = environment {
+        snap["environment"] = json!(env);
+    }
+    snap
+}
+
+/// Normalizes a file stem or user label into a safe lowercase hyphenated slug (`1..=48` chars).
+pub fn sanitize_slug(stem: &str) -> String {
+    let mut out = String::new();
+    for ch in stem.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if (ch == '-' || ch == '_' || ch == ' ') && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "strategy".into()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+/// Validates a safe strategy slug: lowercase ASCII alphanumeric + internal hyphens, `1..=48` chars.
+pub fn is_valid_slug(slug: &str) -> bool {
+    if slug.is_empty() || slug.len() > 48 {
+        return false;
+    }
+    let bytes = slug.as_bytes();
+    if !bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        || !bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+    {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+    {
+        return false;
+    }
+    !slug.contains("settings") && !slug.contains("scenario")
+}
+
+/// Maps one validated strategy source requirement to its engine `Stream` index.
+pub fn stream_for_requirement(r: &strategy::SourceRequirement) -> usize {
+    (match (r.source, r.field.as_str()) {
+        (strategy::Source::Kalshi, _) if r.instrument == "current_market" => {
+            engine_sources::Stream::Metadata
+        }
+        (strategy::Source::Kalshi, "last_trade") => engine_sources::Stream::Trades,
+        (strategy::Source::Kalshi, _) => engine_sources::Stream::Book,
+        (strategy::Source::Brti, _) => engine_sources::Stream::Brti,
+        (strategy::Source::Coinbase, _) => engine_sources::Stream::Coinbase,
+        (strategy::Source::Kraken, _) => engine_sources::Stream::Kraken,
+    }) as usize
+}
+
+/// Computes all required providers and stream flags for a validated strategy.
+pub fn streams_for_strategy(parsed: &ValidatedStrategy) -> (Vec<strategy::Source>, [bool; 6]) {
+    let mut sources = vec![strategy::Source::Kalshi];
+    let mut streams = [false; 6];
+    // Execution book and metadata lifecycle are always required for observed paper runs.
+    streams[engine_sources::Stream::Book as usize] = true;
+    streams[engine_sources::Stream::Metadata as usize] = true;
+    for req in parsed.source_requirements() {
+        if !sources.contains(&req.source) {
+            sources.push(req.source);
+        }
+        streams[stream_for_requirement(&req)] = true;
+    }
+    (sources, streams)
+}
+
+#[derive(Clone, Debug)]
+pub struct StrategyEntry {
+    pub slug: String,
+    pub name: String,
+    pub path: PathBuf,
+    pub sources: Vec<strategy::Source>,
+    pub streams: [bool; 6],
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StrategyDocSummary {
+    pub slug: String,
+    pub name: String,
+    pub sources: Vec<String>,
+    pub explanation: String,
+    pub json: String,
+}
+
+fn is_non_strategy_helper_file(path: &Path) -> bool {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    file_name.contains("settings") || file_name.contains("scenario")
+}
+
+/// Loads and validates one strategy JSON file using the canonical slug rule.
+pub fn load_strategy_entry(path: &Path) -> Result<StrategyEntry, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("cannot read strategy {}: {e}", path.display()))?;
+    let parsed = ValidatedStrategy::parse(&text).map_err(|errors| {
+        format!(
+            "strategy {} rejected: {}",
+            path.display(),
+            format_first_validation_error(&errors)
+        )
+    })?;
+    let slug = sanitize_slug(
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("strategy"),
+    );
+    let (sources, streams) = streams_for_strategy(&parsed);
+    Ok(StrategyEntry {
+        slug,
+        name: parsed.name().to_owned(),
+        path: path.to_path_buf(),
+        sources,
+        streams,
+    })
+}
+
+/// Discovers validated `format: 2` strategies in `dir`, returning `(entries, skipped_warnings)`.
+/// Invalid or half-edited JSON files are skipped with warnings instead of crashing the whole
+/// arena, while returning `Err` if no valid strategies exist in the directory.
+pub fn discover_strategies_with_warnings(
+    dir: &Path,
+    settings_path: Option<&Path>,
+) -> Result<(Vec<StrategyEntry>, Vec<String>), String> {
+    let settings_canon = settings_path.and_then(|p| fs::canonicalize(p).ok());
+    let mut paths: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|e| format!("cannot read strategies directory {}: {e}", dir.display()))?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        })
+        .collect();
+    paths.sort();
+
+    let mut used_slugs = BTreeSet::new();
+    let mut entries = Vec::new();
+    let mut warnings = Vec::new();
+
+    for path in paths {
+        if settings_canon
+            .as_ref()
+            .is_some_and(|s| fs::canonicalize(&path).ok().as_ref() == Some(s))
+        {
+            continue;
+        }
+        if is_non_strategy_helper_file(&path) {
+            continue;
+        }
+        let text = match fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                warnings.push(format!("skipped unreadable {}: {e}", path.display()));
+                continue;
+            }
+        };
+        let parsed = match ValidatedStrategy::parse(&text) {
+            Ok(p) => p,
+            Err(errors) => {
+                warnings.push(format!(
+                    "skipped invalid strategy {}: {}",
+                    path.display(),
+                    format_first_validation_error(&errors)
+                ));
+                continue;
+            }
+        };
+        let base_slug = sanitize_slug(
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("strategy"),
+        );
+        let mut slug = base_slug.clone();
+        let mut suffix = 2usize;
+        while !used_slugs.insert(slug.clone()) {
+            slug = format!("{base_slug}-{suffix}");
+            suffix += 1;
+        }
+        let (sources, streams) = streams_for_strategy(&parsed);
+        entries.push(StrategyEntry {
+            slug,
+            name: parsed.name().to_owned(),
+            path,
+            sources,
+            streams,
+        });
+    }
+    if entries.is_empty() {
+        let detail = if warnings.is_empty() {
+            format!("no valid strategy JSON files found in {}", dir.display())
+        } else {
+            format!(
+                "no valid strategy JSON files found in {} ({})",
+                dir.display(),
+                warnings.join("; ")
+            )
+        };
+        return Err(detail);
+    }
+    Ok((entries, warnings))
+}
+
+/// Loads all validated strategy documents from `dir` using the exact same slug rules as Arena.
+pub fn load_strategy_catalog(dir: &Path) -> Vec<StrategyDocSummary> {
+    let Ok((entries, _)) = discover_strategies_with_warnings(dir, None) else {
+        return Vec::new();
+    };
+    entries
+        .into_iter()
+        .filter_map(|entry| {
+            let json = fs::read_to_string(&entry.path).ok()?;
+            let parsed = ValidatedStrategy::parse(&json).ok()?;
+            let sources = parsed
+                .source_requirements()
+                .iter()
+                .map(format_source_req)
+                .collect();
+            Some(StrategyDocSummary {
+                slug: entry.slug,
+                name: entry.name,
+                sources,
+                explanation: parsed.explanation().to_owned(),
+                json,
+            })
+        })
+        .collect()
+}
+
+/// Unified accounting metrics computed from a run summary and its full market receipts.
+#[derive(Clone, Debug)]
+pub struct ScoredMetrics {
+    pub control_state: String,
+    pub cash: i64,
+    pub starting_balance: i64,
+    pub pending_holdings: i64,
+    pub settled_net_sum: i64,
+    pub total_fees: i64,
+    pub max_drawdown: i64,
+    pub markets_seen: u64,
+    pub markets_traded: u64,
+    pub attempts: u64,
+    pub full_fills: u64,
+    pub partial_fills: u64,
+    pub zero_fills: u64,
+    pub unsettled_markets: u64,
+    pub filled_contracts: u64,
+    pub wins: u64,
+    pub losses: u64,
+    pub win_rate_pct: Option<String>,
+    pub skip_reasons: BTreeMap<String, u64>,
+}
+
+/// Collects every market receipt for `run_id` from a live `Engine`, propagating read errors
+/// instead of silently truncating totals.
+pub fn collect_engine_markets(engine: &Engine, run_id: i64) -> Result<Vec<MarketReceipt>, String> {
+    let mut rows = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = engine
+            .paper_history(Some(run_id), cursor)
+            .map_err(|e| format!("failed to read strategy history: {}", e.code))?;
+        rows.extend(page.markets);
+        cursor = page.next_cursor.and_then(|c| c.parse::<i64>().ok());
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok(rows)
+}
+
+/// Scores a run summary and its complete market history into exact fixed-point metrics.
+pub fn score_markets(run: Option<&RunSummary>, rows: &[MarketReceipt]) -> ScoredMetrics {
+    // Chronological order for exact peak-to-trough drawdown across settled markets.
+    let mut ordered: Vec<&MarketReceipt> = rows.iter().collect();
+    ordered.sort_by_key(|r| (parse_i64(&r.open_utc_ms), parse_i64(&r.paper_market_id)));
+
+    let mut markets_seen = 0u64;
+    let mut markets_traded = 0u64;
+    let mut attempts = 0u64;
+    let mut full_fills = 0u64;
+    let mut partial_fills = 0u64;
+    let mut zero_fills = 0u64;
+    let mut unsettled_markets = 0u64;
+    let mut filled_contracts = 0u64;
+    let mut wins = 0u64;
+    let mut losses = 0u64;
+    let mut total_fees: i64 = 0;
+    let mut settled_net_sum: i64 = 0;
+    let mut equity: i64 = 0;
+    let mut peak: i64 = 0;
+    let mut max_drawdown: i64 = 0;
+    let mut skip_reasons: BTreeMap<String, u64> = BTreeMap::new();
+
+    for row in ordered {
+        markets_seen += 1;
+        let row_attempts = row.attempt_count.parse::<u64>().unwrap_or(0);
+        attempts = attempts.saturating_add(row_attempts);
+        let filled = row
+            .filled_quantity
+            .as_deref()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        match row.attempt_state.as_deref() {
+            Some("full") => full_fills += 1,
+            Some("partial") => partial_fills += 1,
+            Some("zero") => zero_fills += 1,
+            Some(other)
+                if row_attempts > 0
+                    && filled == 0
+                    && !matches!(other, "intent" | "dispatched" | "unknown" | "canceled") =>
+            {
+                zero_fills += 1;
+            }
+            _ => {}
+        }
+        if filled > 0 {
+            markets_traded += 1;
+            filled_contracts += filled;
+            if let Some(ref fee_str) = row.fee {
+                total_fees = total_fees.saturating_add(parse_i64(fee_str));
+            }
+            if let Some(ref net_str) = row.settled_net {
+                let net = parse_i64(net_str);
+                settled_net_sum = settled_net_sum.saturating_add(net);
+                equity = equity.saturating_add(net);
+                if equity > peak {
+                    peak = equity;
+                }
+                let dd = peak.saturating_sub(equity);
+                if dd > max_drawdown {
+                    max_drawdown = dd;
+                }
+                if net > 0 {
+                    wins += 1;
+                } else if net < 0 {
+                    losses += 1;
+                }
+            } else {
+                unsettled_markets += 1;
+            }
+        } else {
+            *skip_reasons.entry(row.reason.clone()).or_insert(0) += 1;
+        }
+    }
+
+    let (control_state, cash, starting_balance, pending_holdings) = match run {
+        Some(run) => (
+            run.control_state.clone(),
+            parse_i64(&run.cash),
+            parse_i64(&run.starting_balance),
+            run.daily_risk
+                .as_ref()
+                .map(|r| parse_i64(&r.pending_holdings))
+                .unwrap_or(0),
+        ),
+        None => ("starting".into(), 0, 0, 0),
+    };
+    let decided = wins + losses;
+    let win_rate_pct = (decided > 0).then(|| {
+        let bps = (wins * 10_000) / decided;
+        format!("{}.{:02}", bps / 100, bps % 100)
+    });
+
+    ScoredMetrics {
+        control_state,
+        cash,
+        starting_balance,
+        pending_holdings,
+        settled_net_sum,
+        total_fees,
+        max_drawdown,
+        markets_seen,
+        markets_traded,
+        attempts,
+        full_fills,
+        partial_fills,
+        zero_fills,
+        unsettled_markets,
+        filled_contracts,
+        wins,
+        losses,
+        win_rate_pct,
+        skip_reasons,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_receipt(
+        id: &str,
+        open: &str,
+        reason: &str,
+        attempt_count: &str,
+        attempt_state: Option<&str>,
+        filled: Option<&str>,
+        settled_net: Option<&str>,
+    ) -> MarketReceipt {
+        MarketReceipt {
+            run_id: "1".into(),
+            paper_market_id: id.into(),
+            source_market_id: format!("MKT-{id}"),
+            source_contract_id: format!("MKT-{id}-C"),
+            series_id: "KXBTC15M".into(),
+            open_utc_ms: open.into(),
+            close_utc_ms: open.into(),
+            close_day: "20261225".into(),
+            reason: reason.into(),
+            participated: true,
+            risk_block: None,
+            requested_quantity: "1".into(),
+            attempt_state: attempt_state.map(str::to_owned),
+            side: Some("yes".into()),
+            price: Some("30".into()),
+            available_millionths: None,
+            attempt_virtual_ms: None,
+            filled_quantity: filled.map(str::to_owned),
+            cost: None,
+            fee: Some("1000000".into()),
+            debit: None,
+            payout: None,
+            settled_net: settled_net.map(str::to_owned),
+            winning_side: None,
+            settlement_virtual_ms: None,
+            settlement_recorded_at: None,
+            strategy_version_id: "1".into(),
+            scenario_revision: "observed".into(),
+            primary_witness: None,
+            more_evidence: false,
+            purchase_check: None,
+            attempt_count: attempt_count.into(),
+            recovery: None,
+        }
+    }
+
+    #[test]
+    fn score_markets_separates_skipped_markets_from_zero_fills_and_tracks_drawdown_and_unsettled() {
+        let rows = vec![
+            // Skipped market (participated=true, condition_false, zero attempts): NOT a zero-fill!
+            sample_receipt("1", "1000", "condition_false", "0", None, None, None),
+            // True zero-fill attempt (state = "zero"): counts as zero_fills = 1
+            sample_receipt(
+                "2",
+                "2000",
+                "insufficient_quantity",
+                "1",
+                Some("zero"),
+                Some("0"),
+                None,
+            ),
+            // Win (+$0.70)
+            sample_receipt(
+                "3",
+                "3000",
+                "filled",
+                "1",
+                Some("full"),
+                Some("1"),
+                Some("70000000"),
+            ),
+            // Loss (-$0.30) -> drawdown = $0.30
+            sample_receipt(
+                "4",
+                "4000",
+                "filled",
+                "1",
+                Some("full"),
+                Some("1"),
+                Some("-30000000"),
+            ),
+            // Unsettled fill (no settled_net yet) -> unsettled_markets = 1
+            sample_receipt("5", "5000", "filled", "1", Some("full"), Some("1"), None),
+        ];
+
+        let scored = score_markets(None, &rows);
+        assert_eq!(scored.markets_seen, 5);
+        assert_eq!(scored.markets_traded, 3);
+        assert_eq!(scored.attempts, 4);
+        assert_eq!(scored.full_fills, 3);
+        assert_eq!(
+            scored.zero_fills, 1,
+            "condition_false must never count as a zero fill"
+        );
+        assert_eq!(scored.unsettled_markets, 1);
+        assert_eq!(scored.wins, 1);
+        assert_eq!(scored.losses, 1);
+        assert_eq!(scored.win_rate_pct.as_deref(), Some("50.00"));
+        assert_eq!(scored.settled_net_sum, 40_000_000);
+        assert_eq!(scored.max_drawdown, 30_000_000);
+        assert_eq!(scored.skip_reasons.get("condition_false"), Some(&1));
+        assert_eq!(scored.skip_reasons.get("insufficient_quantity"), Some(&1));
+    }
+
+    #[test]
+    fn sanitize_slug_normalizes_spaces_and_punctuation_consistently() {
+        assert_eq!(sanitize_slug("My Strat"), "my-strat");
+        assert_eq!(sanitize_slug("Reversal_2Tick!"), "reversal-2tick");
+        assert!(is_valid_slug(&sanitize_slug("My Strat")));
+        assert!(!is_valid_slug("my strat"));
+        assert!(!is_valid_slug("../escape"));
+    }
+}

@@ -3,7 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#f8fafc" id="theme-color-meta">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f8fafc">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#13151b">
   <title>Metten — Strategy Arena</title>
   <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/assets/tokens.css">
@@ -17,7 +19,7 @@
     <div class="shell topbar-inner">
       <div class="brand-group">
         <a class="brand-link" href="#arena" aria-label="Metten Strategy Arena home" translate="no">
-          <svg class="brand-lockup" viewBox="-32 -32 1060.29 234" width="144" height="32" role="img" aria-label="Metten">
+          <svg class="brand-lockup" viewBox="-32 -32 1060.29 234" width="240" height="53" role="img" aria-label="Metten">
             <g>
               <path fill="currentColor" d="M95.35 0H181.83C198.83 0 210.65 10.35 210.65 28.09V36.22C210.65 53.22 198.83 63.57 182.57 63.57H152.26C143.39 63.57 140.43 60.61 136 55.43C130.83 49.52 124.91 48.04 116.04 48.04H63.57C59.87 48.04 58.39 45.83 60.61 41.39L76.13 11.83C80.57 3.7 85.74 0 95.35 0Z"/>
               <path fill="#304FFF" d="M30.3 53.96H116.04C133.04 53.96 144.13 67.26 138.22 82.78L124.91 107.17C122.7 112.35 118.26 114.57 110.87 114.57H30.3C13.3 114.57 0 102 0 84.26C0 67.26 13.3 53.96 30.3 53.96Z" transform="translate(0 0.74)"/>
@@ -35,9 +37,9 @@
         </a>
 
         <nav class="nav-links" aria-label="Dashboard sections">
-          <a class="nav-link" href="#arena" aria-current="location">Arena</a>
-          <a class="nav-link" href="#journal">Journal</a>
-          <a class="nav-link" href="#inspector">Strategy Inspector</a>
+          <a class="nav-link" href="#arena" data-section="arena" aria-current="location">Arena</a>
+          <a class="nav-link" href="#journal" data-section="journal">Journal</a>
+          <a class="nav-link" href="#inspector" data-section="inspector">Test &amp; Replay</a>
         </nav>
       </div>
 
@@ -48,16 +50,21 @@
           <span class="kbd-chip" translate="no">⌘&nbsp;K</span>
         </button>
 
-        <button type="button" class="btn btn--compact btn--icon" id="btn-theme" aria-label="Toggle light or dark theme" title="Toggle theme">
+        <button type="button" class="btn btn--compact btn--icon" id="btn-theme" aria-label="Toggle light or dark theme" title="Toggle light or dark theme">
           <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
         </button>
 
-        <button type="button" class="btn btn--compact btn--warn" id="btn-pause" disabled>
+        <button type="button" class="btn btn--compact btn--gain" id="btn-resume" hidden title="Resume paused strategies">
+          <svg class="ico ico--sm" viewBox="0 0 24 24" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+          <span>Resume</span>
+        </button>
+
+        <button type="button" class="btn btn--compact btn--warn" id="btn-pause" disabled title="Available when running a live Arena">
           <svg class="ico ico--sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
           <span>Pause All</span>
         </button>
 
-        <button type="button" class="btn btn--compact btn--danger" id="btn-stop" disabled>
+        <button type="button" class="btn btn--compact btn--danger" id="btn-stop" disabled title="Available when running a live Arena">
           <svg class="ico ico--sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>
           <span>Stop After Market</span>
         </button>
@@ -75,7 +82,7 @@
       <div class="workspace-head">
         <div>
           <h1 class="workspace-title">Strategy Arena</h1>
-          <p class="workspace-sub" id="workspace-subtitle">Parallel strategies sharing one observed feed, isolated SQLite ledgers, and deterministic rules.</p>
+          <p class="workspace-sub" id="workspace-subtitle">Test JSON strategies in milliseconds via replay, or compare them side-by-side on one shared paper feed.</p>
         </div>
         <div class="head-meta">
           <span class="badge badge--paper" id="badge-mode">
@@ -96,10 +103,10 @@
         <div class="kpi-cell">
           <span class="kpi-label">Pending Exposure</span>
           <span class="kpi-value" id="kpi-pending">$0.00</span>
-          <span class="kpi-note" id="kpi-pending-note">Unsettled open holdings</span>
+          <span class="kpi-note" id="kpi-pending-note">Open holdings not yet settled</span>
         </div>
         <div class="kpi-cell">
-          <span class="kpi-label">Confirmed Fills / Attempts</span>
+          <span class="kpi-label">Filled Markets / Attempts</span>
           <span class="kpi-value" id="kpi-fills">0 / 0</span>
           <span class="kpi-note" id="kpi-fills-note">0 full · 0 partial · 0 zero-fill</span>
         </div>
@@ -128,23 +135,30 @@
         <div class="section-head">
           <div>
             <h2 class="section-title" id="heading-arena">Leaderboard</h2>
-            <p class="section-desc">Ranked by settled net P&amp;L. Settled profit, open exposure, order attempts, and confirmed fills remain separate.</p>
+            <p class="section-desc">Ranked by settled net P&amp;L. Realized profit, open exposure, order attempts, and fills are tracked separately.</p>
           </div>
-          <button type="button" class="btn btn--compact" id="btn-refresh">
-            <svg class="ico ico--sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
-            <span>Refresh</span>
-          </button>
+          <div class="section-actions">
+            <a class="btn btn--compact btn--primary" href="#inspector">
+              <svg class="ico ico--sm" viewBox="0 0 24 24" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+              <span>Test Strategy Now</span>
+            </a>
+            <button type="button" class="btn btn--compact" id="btn-refresh">
+              <svg class="ico ico--sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+              <span>Refresh</span>
+            </button>
+          </div>
         </div>
 
-        <div class="table-frame">
+        <div class="table-frame" tabindex="0" role="region" aria-label="Strategy Arena leaderboard">
           <table class="data-table">
             <thead>
               <tr>
                 <th scope="col">Strategy</th>
                 <th scope="col" class="num">Settled P&amp;L</th>
+                <th scope="col" class="num">Drawdown</th>
                 <th scope="col" class="num">Pending</th>
                 <th scope="col" class="num">Cash</th>
-                <th scope="col" class="num">Fills / Attempts</th>
+                <th scope="col" class="num">Filled / Attempts</th>
                 <th scope="col" class="num">Win Rate</th>
                 <th scope="col" class="num">Fees</th>
                 <th scope="col">Top Skip Reason</th>
@@ -153,7 +167,7 @@
             </thead>
             <tbody id="arena-tbody">
               <tr>
-                <td colspan="9" class="empty-cell">Loading strategy arena…</td>
+                <td colspan="10" class="empty-cell">Loading strategy arena…</td>
               </tr>
             </tbody>
           </table>
@@ -163,15 +177,20 @@
       <section id="journal" class="panel-section" aria-labelledby="heading-journal">
         <div class="section-head">
           <div>
-            <h2 class="section-title" id="heading-journal">Market Journal</h2>
-            <p class="section-desc" id="journal-subtitle">Select a strategy to inspect per-market attempts, fills, fees, settlements, and skip reasons.</p>
+            <div class="section-title-row">
+              <h2 class="section-title" id="heading-journal">Market Journal</h2>
+              <span class="badge badge--paper" id="badge-journal-origin" hidden>Replay</span>
+            </div>
+            <p class="section-desc" id="journal-subtitle">Inspect per-market entries, fills, fees, settlements, and skip reasons.</p>
           </div>
 
           <div class="toolbar">
+            <button type="button" class="btn btn--compact" id="btn-exit-replay" hidden>Back to Arena Journal</button>
+
             <div class="field-group">
               <label class="field-label" for="journal-strategy-select">Strategy</label>
               <select class="control-select" id="journal-strategy-select" name="strategy">
-                <option value="">No strategies loaded</option>
+                <option value="">No recorded runs yet</option>
               </select>
             </div>
 
@@ -180,7 +199,7 @@
               <div class="filter-group" role="group" aria-labelledby="filter-label">
                 <button type="button" class="filter-btn" data-filter="all" aria-pressed="true">All</button>
                 <button type="button" class="filter-btn" data-filter="filled" aria-pressed="false">Filled</button>
-                <button type="button" class="filter-btn" data-filter="skipped" aria-pressed="false">Skipped</button>
+                <button type="button" class="filter-btn" data-filter="unfilled" aria-pressed="false">Unfilled</button>
               </div>
             </div>
           </div>
@@ -188,7 +207,7 @@
 
         <div class="skip-bar" id="skip-bar" aria-label="Skip reason counts"></div>
 
-        <div class="table-frame">
+        <div class="table-frame" tabindex="0" role="region" aria-label="Market journal">
           <table class="data-table">
             <thead>
               <tr>
@@ -205,7 +224,7 @@
             </thead>
             <tbody id="journal-tbody">
               <tr>
-                <td colspan="9" class="empty-cell">Select a strategy above to view recorded markets.</td>
+                <td colspan="9" class="empty-cell">No recorded markets yet. Run Fast Replay below to inspect any strategy immediately.</td>
               </tr>
             </tbody>
           </table>
@@ -222,8 +241,8 @@
       <div class="shell">
         <div class="section-head">
           <div>
-            <h2 class="section-title" id="heading-inspector">Strategy Inspector</h2>
-            <p class="section-desc">Validate any <code translate="no">metten_rules_2</code> JSON against the Rust engine and read its deterministic plain-English rule explanation.</p>
+            <h2 class="section-title" id="heading-inspector">Strategy Inspector &amp; Fast Replay</h2>
+            <p class="section-desc">Edit or paste any <code translate="no">metten_rules_2</code> strategy, validate its rules against the Rust engine, and run an instant in-memory replay.</p>
           </div>
         </div>
 
@@ -231,9 +250,16 @@
           <div>
             <div class="inspector-controls">
               <div class="field-group">
-                <label class="field-label" for="inspector-preset">Load Active Strategy</label>
+                <label class="field-label" for="inspector-preset">Strategy Preset</label>
                 <select class="control-select" id="inspector-preset" name="preset">
-                  <option value="">Choose a loaded strategy…</option>
+                  <option value="">Choose a strategy…</option>
+                </select>
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="inspector-recording">Replay Tape</label>
+                <select class="control-select" id="inspector-recording" name="recording">
+                  <option value="sample:btc15m-reversal">Bundled 5-Market BTC 15m Reversal Sample</option>
                 </select>
               </div>
 
@@ -242,39 +268,63 @@
                 <span>Upload JSON</span>
                 <input type="file" id="inspector-file" accept=".json,application/json" class="sr-only">
               </label>
-
-              <div class="field-group">
-                <label class="field-label" for="inspector-slug">Save Slug (Optional)</label>
-                <input type="text" class="control-input" id="inspector-slug" name="slug" autocomplete="off" spellcheck="false" placeholder="momentum-v2…">
-              </div>
             </div>
 
             <div class="field-group">
               <label class="field-label" for="inspector-json">Strategy JSON (<code translate="no">format: 2</code>)</label>
-              <textarea id="inspector-json" class="code-editor" name="strategy_json" spellcheck="false" autocomplete="off" aria-describedby="inspector-help" placeholder="{&quot;format&quot;: 2, &quot;name&quot;: &quot;…&quot;}"></textarea>
+              <textarea id="inspector-json" class="code-editor" name="strategy_json" spellcheck="false" autocomplete="off" aria-describedby="inspector-help" placeholder="{&quot;format&quot;: 2, &quot;name&quot;: &quot;Reversal 2-Tick&quot;, &quot;inputs&quot;: [...], &quot;purchase_options&quot;: [...]}"></textarea>
             </div>
-            <div id="inspector-help" class="field-help" role="status" aria-live="polite">Paste or upload a strategy file, then validate against the Rust engine.</div>
+            <div id="inspector-help" class="field-help" role="status" aria-live="polite">Choose a preset or paste JSON, then click Run Fast Replay to test it in milliseconds.</div>
 
             <div class="inspector-controls mt-3">
-              <button type="button" class="btn btn--primary" id="btn-validate">
-                <svg class="ico ico--sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
-                <span>Validate Strategy</span>
+              <button type="button" class="btn btn--primary" id="btn-replay">
+                <svg class="ico ico--sm" viewBox="0 0 24 24" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+                <span>Run Fast Replay</span>
               </button>
+              <button type="button" class="btn" id="btn-benchmark-all">
+                <svg class="ico ico--sm" viewBox="0 0 24 24" aria-hidden="true"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+                <span>Benchmark All</span>
+              </button>
+              <button type="button" class="btn" id="btn-validate">
+                <svg class="ico ico--sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+                <span>Validate Rules</span>
+              </button>
+            </div>
+
+            <div class="inspector-controls mt-3">
+              <div class="field-group">
+                <label class="field-label" for="inspector-slug">Save Filename Slug</label>
+                <input type="text" class="control-input" id="inspector-slug" name="slug" autocomplete="off" spellcheck="false" placeholder="my-reversal-v2">
+              </div>
               <button type="button" class="btn" id="btn-save-strategy">
                 <svg class="ico ico--sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
-                <span>Save to Strategies Folder</span>
+                <span>Save to Folder</span>
               </button>
             </div>
+            <div id="save-hint" class="field-help"></div>
           </div>
 
-          <div class="readout-card" aria-live="polite">
-            <div class="readout-bar">
-              <span translate="no">POST /api/strategies/validate</span>
-              <span class="badge" id="readout-status">Idle</span>
+          <div class="readout-stack">
+            <div class="readout-card" aria-live="polite" id="replay-card">
+              <div class="readout-bar">
+                <span>Fast Replay Results</span>
+                <span class="badge" id="replay-status">Ready</span>
+              </div>
+              <div class="readout-body" id="replay-body">
+                <h3 class="readout-title">Run a strategy to see instant P&amp;L and trades</h3>
+                <p class="section-desc">Click <strong>Run Fast Replay</strong> to execute the strategy on the left in memory, or <strong>Benchmark All</strong> to rank every strategy side-by-side.</p>
+              </div>
             </div>
-            <div class="readout-body" id="readout-body">
-              <h3 class="readout-title">No strategy validated yet</h3>
-              <p class="section-desc">Choose a strategy on the left or paste JSON to inspect its required sources, memory budget, and exact purchase rules.</p>
+
+            <div class="readout-card" aria-live="polite">
+              <div class="readout-bar">
+                <span>Rule Validation &amp; Explanation</span>
+                <span class="badge" id="readout-status">Idle</span>
+              </div>
+              <div class="readout-body" id="readout-body">
+                <h3 class="readout-title">No strategy validated yet</h3>
+                <p class="section-desc">Choose a strategy on the left or paste JSON to inspect its required feeds, memory budget, and exact purchase rules.</p>
+              </div>
             </div>
           </div>
         </div>
@@ -290,12 +340,13 @@
         <a href="/healthz" translate="no">/healthz</a>
         <a href="/api/status" translate="no">/api/status</a>
         <a href="/api/strategies" translate="no">/api/strategies</a>
+        <a href="/api/recordings" translate="no">/api/recordings</a>
       </div>
     </div>
   </footer>
 
   <dialog id="cmd-dialog" class="modal" aria-label="Command palette">
-    <input type="search" id="cmd-input" class="cmd-search" autocomplete="off" spellcheck="false" placeholder="Jump to section, strategy, or control…">
+    <input type="search" id="cmd-input" class="cmd-search" role="combobox" aria-label="Search dashboard commands" aria-autocomplete="list" aria-controls="cmd-list" aria-expanded="true" autocomplete="off" spellcheck="false" placeholder="Jump to section, strategy, replay, or control…">
     <ul id="cmd-list" class="cmd-list" role="listbox" aria-label="Commands"></ul>
   </dialog>
 
@@ -304,11 +355,24 @@
       <h2 class="modal-title" id="stop-dialog-title">Stop Arena After Current Market?</h2>
     </div>
     <div class="modal-body">
-      <p class="m-0">Fencing stop-after-market blocks new purchases on every active strategy immediately and lets any open 15-minute holding finish cleanly before the container exits.</p>
+      <p class="m-0">No new entries will start after the active 15-minute market closes. Open paper holdings settle cleanly before the container exits.</p>
     </div>
     <div class="modal-actions">
       <button type="button" class="btn btn--compact" id="btn-stop-cancel">Cancel</button>
-      <button type="button" class="btn btn--compact btn--danger" id="btn-stop-confirm">Confirm Stop After Market</button>
+      <button type="button" class="btn btn--compact btn--danger" id="btn-stop-confirm">Stop After Market</button>
+    </div>
+  </dialog>
+
+  <dialog id="overwrite-dialog" class="modal" aria-labelledby="overwrite-dialog-title">
+    <div class="modal-head">
+      <h2 class="modal-title" id="overwrite-dialog-title">Overwrite Existing Strategy?</h2>
+    </div>
+    <div class="modal-body">
+      <p class="m-0" id="overwrite-dialog-message">A strategy file with this slug already exists. Replace it?</p>
+    </div>
+    <div class="modal-actions">
+      <button type="button" class="btn btn--compact" id="btn-overwrite-cancel">Cancel</button>
+      <button type="button" class="btn btn--compact btn--warn" id="btn-overwrite-confirm">Overwrite File</button>
     </div>
   </dialog>
 </body>

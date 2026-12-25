@@ -166,10 +166,16 @@ pub enum StrategyResponse {
 use serde::{Deserialize, Serialize};
 use std::{
     path::Path,
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
 };
 use storage::Recorder;
+
+static EPHEMERAL_DB_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -277,17 +283,106 @@ impl Engine {
         Self::open_with_venue(path, |venue| venue)
     }
 
+    /// Opens a fast throwaway in-memory engine for deterministic replay only (zero disk writes or
+    /// fsync). Never use this for persistent paper or live runs.
+    pub fn open_ephemeral() -> Result<Self, String> {
+        let id = EPHEMERAL_DB_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let uri = format!(
+            "file:metten_ephemeral_{}_{id}?mode=memory&cache=shared",
+            std::process::id()
+        );
+        let (recorder, settings) =
+            Recorder::open_ephemeral(&uri).map_err(|e| recording_error(&e))?;
+        let venue =
+            Box::new(storage::PaperVenue::open_ephemeral(&uri).map_err(|e| recording_error(&e))?);
+        Self::finish_open(recorder, settings, venue)
+    }
+
+    /// Reads the latest paper run summary from a SQLite workspace strictly read-only, without
+    /// acquiring the exclusive workspace lock, running crash recovery, or writing any rows.
+    pub fn inspect_readonly_latest(
+        path: impl AsRef<Path>,
+    ) -> Result<Option<paper::RunSummary>, String> {
+        let recorder = Recorder::open_readonly(path.as_ref())?;
+        if !recorder.has_paper_tables()? {
+            return Ok(None);
+        }
+        recorder
+            .paper_latest()
+            .map_err(|e| format!("failed to read strategy run: {}", e.code))
+    }
+
+    /// Reads one page of paper history from a SQLite workspace strictly read-only, without
+    /// acquiring the exclusive workspace lock, running crash recovery, or writing any rows.
+    pub fn inspect_readonly_history(
+        path: impl AsRef<Path>,
+        run: Option<i64>,
+        before: Option<i64>,
+    ) -> Result<paper::HistoryPage, String> {
+        let recorder = Recorder::open_readonly(path.as_ref())?;
+        if !recorder.has_paper_tables()? {
+            return Ok(paper::HistoryPage {
+                markets: Vec::new(),
+                next_cursor: None,
+            });
+        }
+        recorder
+            .paper_history(run, before, None)
+            .map_err(|e| format!("failed to read strategy history: {}", e.code))
+    }
+
+    /// Reads the latest run and all of its recorded markets strictly read-only, propagating any
+    /// SQLite read errors instead of truncating totals.
+    pub fn inspect_readonly_run_markets(
+        path: impl AsRef<Path>,
+    ) -> Result<(Option<paper::RunSummary>, Vec<paper::MarketReceipt>), String> {
+        let recorder = Recorder::open_readonly(path.as_ref())?;
+        if !recorder.has_paper_tables()? {
+            return Ok((None, Vec::new()));
+        }
+        let latest = recorder
+            .paper_latest()
+            .map_err(|e| format!("failed to read strategy run: {}", e.code))?;
+        let mut rows = Vec::new();
+        if let Some(ref run) = latest {
+            let run_id = run
+                .run_id
+                .parse::<i64>()
+                .map_err(|_| "invalid stored run_id".to_string())?;
+            let mut cursor = None;
+            loop {
+                let page = recorder
+                    .paper_history(Some(run_id), cursor, None)
+                    .map_err(|e| format!("failed to read strategy history: {}", e.code))?;
+                rows.extend(page.markets);
+                cursor = page.next_cursor.and_then(|c| c.parse::<i64>().ok());
+                if cursor.is_none() {
+                    break;
+                }
+            }
+        }
+        Ok((latest, rows))
+    }
+
     /// Opens with the workspace's controlled paper venue, which `wrap` may observe or interrupt
     /// (tests and the packaged check lose replies or exit around it).
     pub fn open_with_venue(
         path: impl AsRef<Path>,
         wrap: impl FnOnce(Box<dyn paper::Venue>) -> Box<dyn paper::Venue>,
     ) -> Result<Self, String> {
-        let (mut recorder, settings) =
+        let (recorder, settings) =
             Recorder::open(path.as_ref()).map_err(|e| recording_error(&e))?;
-        let mut venue = wrap(Box::new(
+        let venue = wrap(Box::new(
             storage::PaperVenue::open(path.as_ref()).map_err(|e| recording_error(&e))?,
         ));
+        Self::finish_open(recorder, settings, venue)
+    }
+
+    fn finish_open(
+        mut recorder: Recorder,
+        settings: WriterSettings,
+        mut venue: Box<dyn paper::Venue>,
+    ) -> Result<Self, String> {
         recorder.paper_validate_balances().map_err(|_| {
             recording_error(
                 "Paper account integrity could not be established. Saved records are retained.",
@@ -2178,5 +2273,105 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[test]
+    fn inspect_readonly_reads_active_workspace_without_locking_or_mutating() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.sqlite");
+        let engine = Engine::open(&path).unwrap();
+        let text = include_str!("../../../examples/learning.json");
+        let StrategyResponse::Saved { version } = engine
+            .strategies(StrategyRequest::Save {
+                json: text.into(),
+                reviewed_json: text.into(),
+            })
+            .unwrap()
+        else {
+            panic!("saved strategy")
+        };
+        let settings = paper::Settings {
+            quantity: 1,
+            minimum_price: strategy::Decimal::parse("1").unwrap(),
+            maximum_price: strategy::Decimal::parse("99").unwrap(),
+            starting_balance: 100 * paper::DOLLAR,
+            limits: None,
+        };
+        engine
+            .paper_start(paper::Start {
+                start_uuid: "00000000-0000-4000-8000-000000000777".into(),
+                strategy_version_id: version.id.parse().unwrap(),
+                auto_transition: false,
+                settings,
+                scenario_revision: paper::OBSERVED_REVISION.into(),
+                markets: Vec::new(),
+                settlement_manifest: Vec::new(),
+                go_utc_ms: 1_795_046_400_000,
+                continues: None,
+            })
+            .unwrap();
+
+        let count_events = || -> i64 {
+            let db = rusqlite::Connection::open_with_flags(
+                &path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            db.query_row("SELECT count(*) FROM session_events", [], |r| r.get(0))
+                .unwrap()
+        };
+        let events_before = count_events();
+
+        // While the live Engine holds the exclusive workspace lock and has a collecting run,
+        // read-only inspection must succeed and leave both session_events and control_state intact.
+        for _ in 0..5 {
+            let (latest, markets) = Engine::inspect_readonly_run_markets(&path).unwrap();
+            let run = latest.expect("expected active run summary");
+            assert_eq!(run.control_state, "collecting");
+            assert!(markets.is_empty());
+        }
+        assert_eq!(count_events(), events_before);
+        assert_eq!(
+            engine.paper_latest().unwrap().unwrap().control_state,
+            "collecting"
+        );
+        engine.stop_and_save().unwrap();
+    }
+
+    #[test]
+    fn open_ephemeral_runs_in_memory_without_writing_disk_files() {
+        let engine = Engine::open_ephemeral().unwrap();
+        let text = include_str!("../../../examples/learning.json");
+        let StrategyResponse::Saved { version } = engine
+            .strategies(StrategyRequest::Save {
+                json: text.into(),
+                reviewed_json: text.into(),
+            })
+            .unwrap()
+        else {
+            panic!("saved strategy")
+        };
+        let settings = paper::Settings {
+            quantity: 1,
+            minimum_price: strategy::Decimal::parse("1").unwrap(),
+            maximum_price: strategy::Decimal::parse("99").unwrap(),
+            starting_balance: 100 * paper::DOLLAR,
+            limits: None,
+        };
+        let reply = engine
+            .paper_start(paper::Start {
+                start_uuid: "00000000-0000-4000-8000-000000000888".into(),
+                strategy_version_id: version.id.parse().unwrap(),
+                auto_transition: false,
+                settings,
+                scenario_revision: paper::OBSERVED_REVISION.into(),
+                markets: Vec::new(),
+                settlement_manifest: Vec::new(),
+                go_utc_ms: 1_795_046_400_000,
+                continues: None,
+            })
+            .unwrap();
+        assert_eq!(reply.summary.control_state, "collecting");
+        engine.stop_and_save().unwrap();
     }
 }

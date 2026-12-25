@@ -3,6 +3,7 @@
 
 pub mod arena;
 pub mod http;
+pub mod ledger;
 pub mod paper;
 pub mod provider_credential;
 pub mod providers;
@@ -117,16 +118,7 @@ impl SourceFeed {
                     snap["environment"] = serde_json::json!(environment);
                     snap
                 }
-                None => serde_json::json!({
-                    "kind": "snapshot",
-                    "environment": environment,
-                    "sources": [
-                        {"source": "kalshi", "connection": "disconnected", "enabled": false},
-                        {"source": "brti", "connection": "disconnected", "enabled": false},
-                        {"source": "coinbase", "connection": "disconnected", "enabled": false},
-                        {"source": "kraken", "connection": "disconnected", "enabled": false}
-                    ]
-                }),
+                None => crate::ledger::disconnected_sources_snapshot(Some(environment)),
             }
         })
     }
@@ -268,6 +260,7 @@ impl SourceFeed {
 /// Self-contained container runtime owning one SQLite engine, shared provider feeds, credentials,
 /// and paper playback driver.
 pub struct ContainerSession {
+    _lock: arena::WorkspaceLock,
     engine: Arc<Engine>,
     feed: SourceFeed,
     paper: Mutex<paper::NativePaper>,
@@ -296,6 +289,7 @@ impl ContainerSession {
                 workspace.display()
             )
         })?;
+        let lock = arena::WorkspaceLock::acquire(workspace)?;
         let engine = Arc::new(Engine::open(workspace.join("session.sqlite"))?);
         let feed = SourceFeed::open(environment, store)?;
         let mut native_paper = paper::NativePaper::default();
@@ -315,6 +309,7 @@ impl ContainerSession {
         });
         let paper_stop = native_paper.stop_signal();
         Ok(Self {
+            _lock: lock,
             engine,
             feed,
             paper: Mutex::new(native_paper),
@@ -337,31 +332,12 @@ impl ContainerSession {
 
     pub fn paper_request(
         &self,
-        mut request: engine_paper::Request,
+        request: engine_paper::Request,
     ) -> Result<Value, engine_paper::Failure> {
         if self.quitting.load(Ordering::SeqCst) {
             return Err(engine_paper::Failure::new("quitting"));
         }
-        if matches!(&request, engine_paper::Request::Resume { .. }) {
-            paper::admit_resume(&self.engine, &mut request);
-        }
-        if let engine_paper::Request::Pause { run_id }
-        | engine_paper::Request::StopAfterMarket { run_id } = &request
-        {
-            self.engine.fence_paper_control(
-                *run_id,
-                if matches!(&request, engine_paper::Request::Pause { .. }) {
-                    engine_paper::Control::Pause
-                } else {
-                    engine_paper::Control::StopAfterMarket
-                },
-            )?;
-        }
-        let mut owner = self
-            .paper
-            .lock()
-            .map_err(|_| engine_paper::Failure::new("unconfirmed"))?;
-        paper::dispatch(self.engine.clone(), &mut owner, request)
+        paper::route_request(&self.engine, &self.paper, request)
     }
 
     /// Gracefully stops playback, shuts down provider feeds, and persists final engine state.

@@ -4,8 +4,8 @@ services:
       context: .
       dockerfile: Dockerfile
     image: metten:local
-    restart: unless-stopped
-    stop_grace_period: 60s
+    restart: on-failure:3
+    stop_grace_period: 21m
     environment:
       METTEN_WORKSPACE: /data
       METTEN_ENVIRONMENT: ${METTEN_ENVIRONMENT:-production}

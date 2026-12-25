@@ -1,14 +1,16 @@
 //! Container HTTP API and embedded Strategy Arena web dashboard.
 //!
-//! Serves read-only status/journal views, deterministic strategy JSON validation/saving, and
-//! immediate pause/stop-after-market fencing without ever exposing credentials or private keys.
+//! Serves read-only status/journal views, deterministic strategy JSON validation/saving,
+//! one-click in-memory deterministic replay, and immediate pause/resume/stop-after-market
+//! controls without ever exposing credentials or private keys.
 
 use crate::{
     arena::{
         ArenaControl, ArenaScorecard, StrategyDocSummary, StrategyEntry, StrategyHistoryResponse,
-        score_engine,
+        score_from_parts,
     },
-    replay::TickRecorder,
+    ledger,
+    replay::{self, RecordingInfo, StrategyReplayOutcome, TickRecorder},
 };
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode, header};
@@ -23,7 +25,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{net::TcpListener, sync::oneshot};
 
@@ -31,10 +33,14 @@ const INDEX_HTML: &str = include_str!("dashboard/index.html");
 const TOKENS_CSS: &str = include_str!("dashboard/tokens.css");
 const APP_CSS: &str = include_str!("dashboard/app.css");
 const APP_JS: &str = include_str!("dashboard/app.js");
-const FAVICON_SVG: &str =
-    include_str!("../../../assets/brand/exports/svg/metten-b-micro-primary.svg");
+const SAMPLE_RECORDING_JSONL: &str = include_str!("../../../examples/btc15m-reversal-sample.jsonl");
+const DEFAULT_REPLAY_SETTINGS_JSON: &str =
+    include_str!("../../../examples/paper-settings.example.json");
+const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><style>rect{fill:#F8FAFC}.ink{fill:#15171C}@media(prefers-color-scheme:dark){rect{fill:#15171C}.ink{fill:#F1EFE8}}</style><rect width="24" height="24" rx="5"/><path class="ink" d="M10.1 4.5h6.1c1.2 0 2 .8 2 2v.6c0 1.2-.8 2-2 2h-2.1c-.7 0-1-.2-1.4-.6-.4-.4-.9-.6-1.6-.6H7.9c-.3 0-.4-.2-.2-.5l1.1-2.1c.3-.5.7-.8 1.3-.8Z"/><path fill="#304FFF" d="M5.5 8.5h6c1.2 0 2 1 1.6 2.1l-.9 1.7c-.2.4-.5.6-1.1.6H5.5c-1.2 0-2.1-.9-2.1-2.2 0-1.2.9-2.2 2.1-2.2Z"/><path class="ink" d="M8.3 13.4h3.2c.9 0 1.4-.2 1.7-.8.2-.7.7-1 1.3-1h1.7c1.2 0 2 .9 2 2.2v1c0 1.2-.8 2-2 2H8.3c-1.1 0-1.8-.8-1.8-1.7 0-1 .7-1.7 1.8-1.7Z"/></svg>"##;
 
-const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024;
+const SAMPLE_RECORDING_ID: &str = "sample:btc15m-reversal";
+const WORKSPACE_RECORDING_ID: &str = "workspace:all";
+const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
 const CSP_HEADER: &str = "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 const DISCLAIMER: &str = "Paper and replay outcomes never prove live exchange acceptance or fills.";
 
@@ -89,6 +95,25 @@ impl DashboardState {
         self.allow_save && self.strategies_dir.as_ref().is_some_and(|d| d.is_dir())
     }
 
+    fn save_disabled_reason(&self) -> Option<&'static str> {
+        if self.can_save_strategy() {
+            None
+        } else if !self.allow_save {
+            Some(
+                "Saving is disabled (set METTEN_HTTP_ALLOW_SAVE=1 or pass --allow-save with a writable strategies folder).",
+            )
+        } else {
+            Some("No writable strategies directory is mounted.")
+        }
+    }
+
+    fn standby_catalog(&self) -> Vec<StrategyDocSummary> {
+        let Some(dir) = self.strategies_dir.as_ref() else {
+            return Vec::new();
+        };
+        ledger::load_strategy_catalog(dir)
+    }
+
     fn standby_scorecard(&self) -> ArenaScorecard {
         let arena_root = self.workspace.join("arena");
         let Ok(read_dir) = fs::read_dir(&arena_root) else {
@@ -109,13 +134,14 @@ impl DashboardState {
             .collect();
         dirs.sort_by(|a, b| a.0.cmp(&b.0));
 
+        // Load catalog once per poll instead of once per strategy.
+        let catalog = self.standby_catalog();
         let mut ranked = Vec::new();
         for (slug, db) in dirs {
-            let Ok(engine) = Engine::open(&db) else {
-                continue;
-            };
-            let name = self
-                .find_strategy_name(&slug)
+            let name = catalog
+                .iter()
+                .find(|s| s.slug == slug)
+                .map(|s| s.name.clone())
                 .unwrap_or_else(|| slug.clone());
             let entry = StrategyEntry {
                 slug: slug.clone(),
@@ -124,7 +150,15 @@ impl DashboardState {
                 sources: Vec::new(),
                 streams: [false; 6],
             };
-            ranked.push(score_engine(&entry, &engine, None));
+            // Strictly read-only SQLite open: zero locks, zero crash recovery, zero writes.
+            match Engine::inspect_readonly_run_markets(&db) {
+                Ok((latest, rows)) => {
+                    ranked.push(score_from_parts(&entry, latest.as_ref(), &rows, None));
+                }
+                Err(err) => {
+                    ranked.push(score_from_parts(&entry, None, &[], Some(err)));
+                }
+            }
         }
         ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.slug.cmp(&b.1.slug)));
         ArenaScorecard {
@@ -132,68 +166,6 @@ impl DashboardState {
             strategy_count: ranked.len(),
             strategies: ranked.into_iter().map(|(_, s)| s).collect(),
         }
-    }
-
-    fn standby_catalog(&self) -> Vec<StrategyDocSummary> {
-        let Some(dir) = self.strategies_dir.as_ref() else {
-            return Vec::new();
-        };
-        let Ok(entries) = fs::read_dir(dir) else {
-            return Vec::new();
-        };
-        let mut paths: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|d| d.path()))
-            .filter(|p| {
-                p.is_file()
-                    && p.extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-            })
-            .collect();
-        paths.sort();
-
-        let mut out = Vec::new();
-        for path in paths {
-            let file_name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if file_name.contains("settings") || file_name.contains("scenario") {
-                continue;
-            }
-            let Ok(json) = fs::read_to_string(&path) else {
-                continue;
-            };
-            let Ok(parsed) = ValidatedStrategy::parse(&json) else {
-                continue;
-            };
-            let slug = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("strategy")
-                .to_ascii_lowercase();
-            let sources = parsed
-                .source_requirements()
-                .iter()
-                .map(|r| format!("{:?}.{}.{}", r.source, r.instrument, r.field))
-                .collect();
-            out.push(StrategyDocSummary {
-                slug,
-                name: parsed.name().to_owned(),
-                sources,
-                explanation: parsed.explanation().to_owned(),
-                json,
-            });
-        }
-        out
-    }
-
-    fn find_strategy_name(&self, slug: &str) -> Option<String> {
-        self.standby_catalog()
-            .into_iter()
-            .find(|s| s.slug == slug)
-            .map(|s| s.name)
     }
 
     fn standby_history(
@@ -212,22 +184,20 @@ impl DashboardState {
         if !db.is_file() {
             return Ok(None);
         }
-        let engine = Engine::open(&db)?;
-        let run = engine
-            .paper_latest()
-            .map_err(|e| format!("failed to read strategy run: {}", e.code))?;
+        let run = Engine::inspect_readonly_latest(&db)?;
         let (markets, next_cursor) = if let Some(ref latest) = run
             && let Ok(run_id) = latest.run_id.parse::<i64>()
         {
-            let page = engine
-                .paper_history(Some(run_id), before)
-                .map_err(|e| format!("failed to read strategy history: {}", e.code))?;
+            let page = Engine::inspect_readonly_history(&db, Some(run_id), before)?;
             (page.markets, page.next_cursor)
         } else {
             (Vec::new(), None)
         };
         let name = self
-            .find_strategy_name(slug)
+            .standby_catalog()
+            .into_iter()
+            .find(|s| s.slug == slug)
+            .map(|s| s.name)
             .unwrap_or_else(|| slug.to_owned());
         Ok(Some(StrategyHistoryResponse {
             slug: slug.to_owned(),
@@ -238,26 +208,106 @@ impl DashboardState {
             next_cursor,
         }))
     }
+
+    fn recordings_dir(&self) -> PathBuf {
+        self.workspace.join("recordings")
+    }
+
+    fn list_recordings(&self) -> Vec<Value> {
+        let mut out = vec![json!({
+            "id": SAMPLE_RECORDING_ID,
+            "label": "Bundled 5-Market BTC 15m Reversal Sample (Controlled)",
+            "kind": "sample_controlled",
+            "bytes": SAMPLE_RECORDING_JSONL.len(),
+        })];
+
+        let rec_dir = self.recordings_dir();
+        if let Ok(read_dir) = fs::read_dir(&rec_dir) {
+            let mut files: Vec<(String, u64)> = read_dir
+                .filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let p = e.path();
+                    if !p.is_file() {
+                        return None;
+                    }
+                    let ext = p.extension().and_then(|x| x.to_str())?;
+                    if !ext.eq_ignore_ascii_case("jsonl") {
+                        return None;
+                    }
+                    let name = p.file_name().and_then(|n| n.to_str())?.to_owned();
+                    let size = e.metadata().ok().map_or(0, |m| m.len());
+                    Some((name, size))
+                })
+                .collect();
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            if !files.is_empty() {
+                let total_bytes: u64 = files.iter().map(|(_, s)| *s).sum();
+                out.push(json!({
+                    "id": WORKSPACE_RECORDING_ID,
+                    "label": format!("All Recorded Workspace Segments ({} files)", files.len()),
+                    "kind": "observed_recording",
+                    "bytes": total_bytes,
+                }));
+                for (name, bytes) in files {
+                    out.push(json!({
+                        "id": name,
+                        "label": format!("Recorded: {name}"),
+                        "kind": "observed_recording",
+                        "bytes": bytes,
+                    }));
+                }
+            }
+        }
+        out
+    }
+
+    fn load_recording_by_id(
+        &self,
+        recording_id: &str,
+    ) -> Result<(Vec<crate::paper::Frame>, RecordingInfo), String> {
+        if recording_id.is_empty() || recording_id == SAMPLE_RECORDING_ID {
+            return replay::parse_recording_str(SAMPLE_RECORDING_ID, SAMPLE_RECORDING_JSONL);
+        }
+        if recording_id == WORKSPACE_RECORDING_ID {
+            return replay::load_recording(&self.recordings_dir());
+        }
+        if recording_id.contains('/')
+            || recording_id.contains('\\')
+            || recording_id.contains("..")
+            || !recording_id.ends_with(".jsonl")
+        {
+            return Err("invalid recording identifier".into());
+        }
+        let target = self.recordings_dir().join(recording_id);
+        replay::load_recording(&target)
+    }
+
+    fn default_replay_settings(&self) -> Value {
+        if let Some(dir) = self.strategies_dir.as_ref() {
+            let candidate = dir.join("paper-settings.example.json");
+            if let Ok(bytes) = fs::read(candidate)
+                && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+            {
+                return val;
+            }
+        }
+        serde_json::from_str(DEFAULT_REPLAY_SETTINGS_JSON).unwrap_or_else(|_| {
+            json!({
+                "quantity": "1",
+                "minimum_price": "1",
+                "maximum_price": "99",
+                "starting_balance": "100",
+                "maximum_loss": "25",
+                "profit_target": null,
+                "resume_next_day": true
+            })
+        })
+    }
 }
 
 /// Validates a safe strategy slug: lowercase ASCII alphanumeric + internal hyphens, 1..=48 chars.
 pub fn is_valid_slug(slug: &str) -> bool {
-    if slug.is_empty() || slug.len() > 48 {
-        return false;
-    }
-    let bytes = slug.as_bytes();
-    if !bytes.first().is_some_and(u8::is_ascii_alphanumeric)
-        || !bytes.last().is_some_and(u8::is_ascii_alphanumeric)
-    {
-        return false;
-    }
-    if !bytes
-        .iter()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-    {
-        return false;
-    }
-    !slug.contains("settings") && !slug.contains("scenario")
+    ledger::is_valid_slug(slug)
 }
 
 /// Handle to a running HTTP server task; stops cleanly on `shutdown()` or `Drop`.
@@ -342,27 +392,147 @@ fn text_response(
     status: StatusCode,
     content_type: &str,
     body: &'static str,
+    head_only: bool,
 ) -> Response<Full<Bytes>> {
+    let payload = if head_only {
+        Bytes::new()
+    } else {
+        Bytes::from_static(body.as_bytes())
+    };
     with_security_headers(Response::builder())
         .status(status)
         .header(header::CONTENT_TYPE, content_type)
-        .body(Full::new(Bytes::from_static(body.as_bytes())))
+        .header(header::CONTENT_LENGTH, body.len())
+        .body(Full::new(payload))
         .unwrap()
 }
 
-fn json_response(status: StatusCode, value: &Value) -> Response<Full<Bytes>> {
+fn json_response(status: StatusCode, value: &Value, head_only: bool) -> Response<Full<Bytes>> {
     let bytes = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    let len = bytes.len();
+    let payload = if head_only {
+        Bytes::new()
+    } else {
+        Bytes::from(bytes)
+    };
     with_security_headers(Response::builder())
         .status(status)
         .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::CONTENT_LENGTH, len)
+        .body(Full::new(payload))
+        .unwrap()
+}
+
+fn method_not_allowed(allow: &str) -> Response<Full<Bytes>> {
+    let bytes = serde_json::to_vec(&json!({ "error": "method not allowed" })).unwrap();
+    with_security_headers(Response::builder())
+        .status(StatusCode::METHOD_NOT_ALLOWED)
+        .header(header::ALLOW, allow)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::CONTENT_LENGTH, bytes.len())
         .body(Full::new(Bytes::from(bytes)))
         .unwrap()
+}
+
+fn is_allowed_host(host_header: &str) -> bool {
+    let raw = host_header.trim().to_ascii_lowercase();
+    if raw.is_empty() {
+        return false;
+    }
+    let host_only = if raw.starts_with('[') {
+        raw.split(']')
+            .next()
+            .map(|s| format!("{s}]"))
+            .unwrap_or(raw)
+    } else {
+        raw.split(':').next().unwrap_or("").to_owned()
+    };
+    if matches!(
+        host_only.as_str(),
+        "localhost" | "127.0.0.1" | "[::1]" | "0.0.0.0"
+    ) || host_only.ends_with(".localhost")
+        || host_only.ends_with(".ts.net")
+    {
+        return true;
+    }
+    // Allow RFC1918 container LAN & Tailscale 100.64.0.0/10 IPv4 literals.
+    if let Ok(ip) = host_only.parse::<std::net::Ipv4Addr>() {
+        let octets = ip.octets();
+        return ip.is_loopback()
+            || ip.is_private()
+            || (octets[0] == 100 && (64..=127).contains(&octets[1]));
+    }
+    false
+}
+
+/// Guards all state-changing and compute POST routes against cross-site form/no-cors CSRF and
+/// DNS rebinding attacks.
+fn check_post_security(req: &Request<Incoming>) -> Option<Response<Full<Bytes>>> {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    if let Some(h) = host
+        && !is_allowed_host(h)
+    {
+        return Some(json_response(
+            StatusCode::FORBIDDEN,
+            &json!({ "error": "disallowed Host header (local/private dashboard host required)" }),
+            false,
+        ));
+    }
+
+    let content_type = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    let is_json = content_type
+        .split(';')
+        .next()
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
+    if !is_json {
+        return Some(json_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            &json!({ "error": "POST requests require Content-Type: application/json" }),
+            false,
+        ));
+    }
+
+    if let Some(origin_raw) = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    {
+        let origin = origin_raw.trim();
+        let origin_host = origin
+            .strip_prefix("http://")
+            .or_else(|| origin.strip_prefix("https://"))
+            .and_then(|rest| rest.split('/').next());
+        let matches_host = match (origin_host, host) {
+            (Some(oh), Some(h)) => oh.eq_ignore_ascii_case(h) && is_allowed_host(oh),
+            (Some(oh), None) => is_allowed_host(oh),
+            _ => false,
+        };
+        if !matches_host {
+            return Some(json_response(
+                StatusCode::FORBIDDEN,
+                &json!({ "error": "cross-origin POST rejected" }),
+                false,
+            ));
+        }
+    }
+    None
 }
 
 fn parse_query_i64(query: Option<&str>, key: &str) -> Option<i64> {
     let query = query?;
     for pair in query.split('&') {
-        let (k, v) = pair.split_once('=')?;
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
         if k == key {
             return v.parse::<i64>().ok();
         }
@@ -382,6 +552,22 @@ async fn read_bounded_body(req: Request<Incoming>) -> Result<Bytes, StatusCode> 
 struct SaveStrategyBody {
     slug: String,
     json: String,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+#[derive(Deserialize)]
+struct ReplayRequestBody {
+    #[serde(default)]
+    json: Option<String>,
+    #[serde(default)]
+    slug: Option<String>,
+    #[serde(default)]
+    recording: Option<String>,
+    #[serde(default)]
+    settings: Option<Value>,
+    #[serde(default)]
+    all: bool,
 }
 
 fn extract_strategy_json(bytes: &[u8]) -> Result<String, String> {
@@ -403,7 +589,7 @@ fn validate_strategy_response(raw_json: &str) -> Response<Full<Bytes>> {
             let sources: Vec<String> = strategy
                 .source_requirements()
                 .iter()
-                .map(|r| format!("{:?}.{}.{}", r.source, r.instrument, r.field))
+                .map(ledger::format_source_req)
                 .collect();
             json_response(
                 StatusCode::OK,
@@ -415,6 +601,7 @@ fn validate_strategy_response(raw_json: &str) -> Response<Full<Bytes>> {
                     "sources": sources,
                     "explanation": strategy.explanation(),
                 }),
+                false,
             )
         }
         Err(errors) => {
@@ -434,13 +621,13 @@ fn validate_strategy_response(raw_json: &str) -> Response<Full<Bytes>> {
                     "valid": false,
                     "errors": list,
                 }),
+                false,
             )
         }
     }
 }
 
 fn sanitize_scorecard_paths(mut scorecard: ArenaScorecard) -> ArenaScorecard {
-    // Strip absolute host paths down to basename so responses never leak host directory layout.
     for strat in &mut scorecard.strategies {
         if let Some(name) = Path::new(&strat.strategy_file)
             .file_name()
@@ -457,28 +644,61 @@ async fn handle_request(
     req: Request<Incoming>,
 ) -> Response<Full<Bytes>> {
     let method = req.method().clone();
+    let is_head = method == Method::HEAD;
+    let is_read = method == Method::GET || is_head;
     let path = req.uri().path().to_owned();
     let query = req.uri().query().map(str::to_owned);
 
-    match (method, path.as_str()) {
-        (Method::GET, "/") | (Method::GET, "/index.html") => {
-            text_response(StatusCode::OK, "text/html; charset=utf-8", INDEX_HTML)
+    match path.as_str() {
+        "/" | "/index.html" => {
+            if !is_read {
+                return method_not_allowed("GET, HEAD");
+            }
+            text_response(
+                StatusCode::OK,
+                "text/html; charset=utf-8",
+                INDEX_HTML,
+                is_head,
+            )
         }
-        (Method::GET, "/assets/tokens.css") => {
-            text_response(StatusCode::OK, "text/css; charset=utf-8", TOKENS_CSS)
+        "/assets/tokens.css" => {
+            if !is_read {
+                return method_not_allowed("GET, HEAD");
+            }
+            text_response(
+                StatusCode::OK,
+                "text/css; charset=utf-8",
+                TOKENS_CSS,
+                is_head,
+            )
         }
-        (Method::GET, "/assets/app.css") => {
-            text_response(StatusCode::OK, "text/css; charset=utf-8", APP_CSS)
+        "/assets/app.css" => {
+            if !is_read {
+                return method_not_allowed("GET, HEAD");
+            }
+            text_response(StatusCode::OK, "text/css; charset=utf-8", APP_CSS, is_head)
         }
-        (Method::GET, "/assets/app.js") => text_response(
-            StatusCode::OK,
-            "application/javascript; charset=utf-8",
-            APP_JS,
-        ),
-        (Method::GET, "/assets/favicon.svg") => {
-            text_response(StatusCode::OK, "image/svg+xml", FAVICON_SVG)
+        "/assets/app.js" => {
+            if !is_read {
+                return method_not_allowed("GET, HEAD");
+            }
+            text_response(
+                StatusCode::OK,
+                "application/javascript; charset=utf-8",
+                APP_JS,
+                is_head,
+            )
         }
-        (Method::GET, "/healthz") => {
+        "/assets/favicon.svg" => {
+            if !is_read {
+                return method_not_allowed("GET, HEAD");
+            }
+            text_response(StatusCode::OK, "image/svg+xml", FAVICON_SVG, is_head)
+        }
+        "/healthz" => {
+            if !is_read {
+                return method_not_allowed("GET, HEAD");
+            }
             let mode = if state.control().is_some() {
                 "arena"
             } else {
@@ -492,41 +712,40 @@ async fn handle_request(
                     "version": env!("CARGO_PKG_VERSION"),
                     "mode": mode,
                 }),
+                is_head,
             )
         }
-        (Method::GET, "/api/status") => {
-            let control = state.control();
-            let recorder = state.recorder().map(|r| {
-                let mut stats = r.stats();
-                stats.dir = "recordings".into();
-                stats
-            });
-            let (runtime_state, scorecard, sources, can_control) = match control {
-                Some(ctrl) => (
-                    "live_arena",
-                    sanitize_scorecard_paths(ctrl.scorecard()),
-                    ctrl.source_snapshot(),
-                    true,
-                ),
-                None => (
-                    "standby",
-                    sanitize_scorecard_paths(state.standby_scorecard()),
-                    json!({
-                        "kind": "snapshot",
-                        "sources": [
-                            {"source": "kalshi", "connection": "disconnected", "enabled": false},
-                            {"source": "brti", "connection": "disconnected", "enabled": false},
-                            {"source": "coinbase", "connection": "disconnected", "enabled": false},
-                            {"source": "kraken", "connection": "disconnected", "enabled": false}
-                        ],
-                        "markets": []
-                    }),
-                    false,
-                ),
-            };
-            json_response(
-                StatusCode::OK,
-                &json!({
+        "/api/status" => {
+            if !is_read {
+                return method_not_allowed("GET, HEAD");
+            }
+            let state_bg = state.clone();
+            let payload = tokio::task::spawn_blocking(move || {
+                let control = state_bg.control();
+                let recorder = state_bg.recorder().map(|r| {
+                    let mut stats = r.stats();
+                    stats.dir = "recordings".into();
+                    stats
+                });
+                let (runtime_state, scorecard, sources, can_control) = match control {
+                    Some(ctrl) => (
+                        "live_arena",
+                        sanitize_scorecard_paths(ctrl.scorecard()),
+                        ctrl.source_snapshot(),
+                        true,
+                    ),
+                    None => (
+                        "standby",
+                        sanitize_scorecard_paths(state_bg.standby_scorecard()),
+                        ledger::disconnected_sources_snapshot(None),
+                        false,
+                    ),
+                };
+                let any_paused = scorecard
+                    .strategies
+                    .iter()
+                    .any(|s| s.control_state == "paused");
+                json!({
                     "mode": scorecard.mode,
                     "runtime_state": runtime_state,
                     "server_utc_ms": now_utc_ms(),
@@ -535,53 +754,97 @@ async fn handle_request(
                     "recorder": recorder,
                     "controls": {
                         "can_pause": can_control,
+                        "can_resume": can_control && any_paused,
                         "can_stop": can_control,
-                        "can_save_strategy": state.can_save_strategy(),
+                        "can_save_strategy": state_bg.can_save_strategy(),
+                        "save_disabled_reason": state_bg.save_disabled_reason(),
                     },
                     "disclaimer": DISCLAIMER,
-                }),
+                })
+            })
+            .await
+            .unwrap_or_else(|_| json!({ "error": "status snapshot worker failed" }));
+            json_response(StatusCode::OK, &payload, is_head)
+        }
+        "/api/strategies" => {
+            if !is_read {
+                return method_not_allowed("GET, HEAD");
+            }
+            let state_bg = state.clone();
+            let list = tokio::task::spawn_blocking(move || match state_bg.control() {
+                Some(ctrl) => ctrl.strategies_catalog(),
+                None => state_bg.standby_catalog(),
+            })
+            .await
+            .unwrap_or_default();
+            json_response(StatusCode::OK, &json!({ "strategies": list }), is_head)
+        }
+        "/api/recordings" => {
+            if !is_read {
+                return method_not_allowed("GET, HEAD");
+            }
+            let state_bg = state.clone();
+            let recordings = tokio::task::spawn_blocking(move || state_bg.list_recordings())
+                .await
+                .unwrap_or_default();
+            json_response(
+                StatusCode::OK,
+                &json!({ "recordings": recordings }),
+                is_head,
             )
         }
-        (Method::GET, "/api/strategies") => {
-            let list = match state.control() {
-                Some(ctrl) => ctrl.strategies_catalog(),
-                None => state.standby_catalog(),
-            };
-            json_response(StatusCode::OK, &json!({ "strategies": list }))
-        }
-        (Method::GET, p) if p.starts_with("/api/strategies/") && p.ends_with("/history") => {
+        p if p.starts_with("/api/strategies/") && p.ends_with("/history") => {
+            if !is_read {
+                return method_not_allowed("GET, HEAD");
+            }
             let slug = p
                 .trim_start_matches("/api/strategies/")
-                .trim_end_matches("/history");
-            if !is_valid_slug(slug) {
+                .trim_end_matches("/history")
+                .to_owned();
+            if !is_valid_slug(&slug) {
                 return json_response(
                     StatusCode::BAD_REQUEST,
                     &json!({ "error": "invalid strategy slug" }),
+                    is_head,
                 );
             }
             let before = parse_query_i64(query.as_deref(), "before");
-            let result = match state.control() {
-                Some(ctrl) => ctrl.strategy_history(slug, before),
-                None => state.standby_history(slug, before),
-            };
+            let state_bg = state.clone();
+            let slug_bg = slug.clone();
+            let result = tokio::task::spawn_blocking(move || match state_bg.control() {
+                Some(ctrl) => ctrl.strategy_history(&slug_bg, before),
+                None => state_bg.standby_history(&slug_bg, before),
+            })
+            .await
+            .unwrap_or_else(|_| Err("history worker failed".into()));
             match result {
-                Ok(Some(history)) => json_response(StatusCode::OK, &json!(history)),
+                Ok(Some(history)) => json_response(StatusCode::OK, &json!(history), is_head),
                 Ok(None) => json_response(
                     StatusCode::NOT_FOUND,
                     &json!({ "error": format!("unknown strategy '{slug}'") }),
+                    is_head,
                 ),
-                Err(err) => {
-                    json_response(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": err }))
-                }
+                Err(err) => json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({ "error": err }),
+                    is_head,
+                ),
             }
         }
-        (Method::POST, "/api/strategies/validate") => {
+        "/api/strategies/validate" => {
+            if method != Method::POST {
+                return method_not_allowed("POST");
+            }
+            if let Some(resp) = check_post_security(&req) {
+                return resp;
+            }
             let bytes = match read_bounded_body(req).await {
                 Ok(b) => b,
                 Err(code) => {
                     return json_response(
                         code,
-                        &json!({ "valid": false, "error": "request body exceeds 32 KiB limit" }),
+                        &json!({ "valid": false, "error": "request body exceeds 64 KiB limit" }),
+                        false,
                     );
                 }
             };
@@ -590,14 +853,186 @@ async fn handle_request(
                 Err(err) => json_response(
                     StatusCode::BAD_REQUEST,
                     &json!({ "valid": false, "error": err }),
+                    false,
                 ),
             }
         }
-        (Method::POST, "/api/strategies/save") => {
+        "/api/strategies/replay" => {
+            if method != Method::POST {
+                return method_not_allowed("POST");
+            }
+            if let Some(resp) = check_post_security(&req) {
+                return resp;
+            }
+            let bytes = match read_bounded_body(req).await {
+                Ok(b) => b,
+                Err(code) => {
+                    return json_response(
+                        code,
+                        &json!({ "error": "request body exceeds 64 KiB limit" }),
+                        false,
+                    );
+                }
+            };
+            let payload: ReplayRequestBody = match serde_json::from_slice(&bytes) {
+                Ok(p) => p,
+                Err(e) => {
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": format!("invalid replay payload: {e}") }),
+                        false,
+                    );
+                }
+            };
+            let recording_id = payload
+                .recording
+                .as_deref()
+                .unwrap_or(SAMPLE_RECORDING_ID)
+                .to_owned();
+
+            if !payload.all {
+                let Some(raw_json) = payload.json.clone() else {
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "error": "provide 'json' strategy text or set 'all': true" }),
+                        false,
+                    );
+                };
+                let parsed = match ValidatedStrategy::parse(&raw_json) {
+                    Ok(s) => s,
+                    Err(errors) => {
+                        let list: Vec<Value> = errors
+                            .iter()
+                            .map(
+                                |e| json!({ "path": e.path, "code": e.code, "message": e.message }),
+                            )
+                            .collect();
+                        return json_response(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            &json!({ "valid": false, "errors": list, "error": "strategy failed engine validation" }),
+                            false,
+                        );
+                    }
+                };
+                let slug = payload
+                    .slug
+                    .as_deref()
+                    .map(ledger::sanitize_slug)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| ledger::sanitize_slug(parsed.name()));
+                let name = parsed.name().to_owned();
+                let settings_opt = payload.settings;
+                let state_bg = state.clone();
+
+                let res = tokio::task::spawn_blocking(move || {
+                    let started = Instant::now();
+                    let (frames, rec_info) = state_bg.load_recording_by_id(&recording_id)?;
+                    let settings =
+                        settings_opt.unwrap_or_else(|| state_bg.default_replay_settings());
+                    let (_, outcome) = replay::replay_strategy_json(
+                        &slug,
+                        &name,
+                        &format!("{slug}.json"),
+                        &raw_json,
+                        &settings,
+                        &frames,
+                    );
+                    Ok::<Value, String>(json!({
+                        "origin": "deterministic_replay",
+                        "disclaimer": DISCLAIMER,
+                        "recording": rec_info,
+                        "total_elapsed_ms": started.elapsed().as_millis() as u64,
+                        "result": outcome,
+                    }))
+                })
+                .await
+                .unwrap_or_else(|_| Err("replay worker failed".into()));
+
+                return match res {
+                    Ok(val) => json_response(StatusCode::OK, &val, false),
+                    Err(err) => {
+                        json_response(StatusCode::BAD_REQUEST, &json!({ "error": err }), false)
+                    }
+                };
+            }
+
+            // Benchmark all catalog strategies in parallel on the chosen recording.
+            let settings_opt = payload.settings;
+            let state_bg = state.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                let started = Instant::now();
+                let catalog = match state_bg.control() {
+                    Some(ctrl) => ctrl.strategies_catalog(),
+                    None => state_bg.standby_catalog(),
+                };
+                if catalog.is_empty() {
+                    return Err("no strategies found in catalog to benchmark".into());
+                }
+                let (frames, rec_info) = state_bg.load_recording_by_id(&recording_id)?;
+                let settings = settings_opt.unwrap_or_else(|| state_bg.default_replay_settings());
+                let mut outcomes: Vec<((i64, i64), StrategyReplayOutcome)> =
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = catalog
+                            .iter()
+                            .map(|doc| {
+                                scope.spawn(|| {
+                                    replay::replay_strategy_json(
+                                        &doc.slug,
+                                        &doc.name,
+                                        &format!("{}.json", doc.slug),
+                                        &doc.json,
+                                        &settings,
+                                        &frames,
+                                    )
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().expect("benchmark replay thread panicked"))
+                            .collect()
+                    });
+                outcomes.sort_by(|a, b| {
+                    b.0.0
+                        .cmp(&a.0.0)
+                        .then_with(|| a.0.1.cmp(&b.0.1))
+                        .then_with(|| a.1.report.slug.cmp(&b.1.report.slug))
+                });
+                let list: Vec<StrategyReplayOutcome> =
+                    outcomes.into_iter().map(|(_, o)| o).collect();
+                Ok::<Value, String>(json!({
+                    "origin": "deterministic_replay",
+                    "disclaimer": DISCLAIMER,
+                    "recording": rec_info,
+                    "total_elapsed_ms": started.elapsed().as_millis() as u64,
+                    "strategy_count": list.len(),
+                    "results": list,
+                }))
+            })
+            .await
+            .unwrap_or_else(|_| Err("benchmark replay worker failed".into()));
+
+            match res {
+                Ok(val) => json_response(StatusCode::OK, &val, false),
+                Err(err) => json_response(StatusCode::BAD_REQUEST, &json!({ "error": err }), false),
+            }
+        }
+        "/api/strategies/save" => {
+            if method != Method::POST {
+                return method_not_allowed("POST");
+            }
+            if let Some(resp) = check_post_security(&req) {
+                return resp;
+            }
             if !state.can_save_strategy() {
                 return json_response(
                     StatusCode::FORBIDDEN,
-                    &json!({ "error": "strategy saving is disabled or strategies directory is not configured" }),
+                    &json!({
+                        "error": state
+                            .save_disabled_reason()
+                            .unwrap_or("strategy saving is disabled")
+                    }),
+                    false,
                 );
             }
             let bytes = match read_bounded_body(req).await {
@@ -605,7 +1040,8 @@ async fn handle_request(
                 Err(code) => {
                     return json_response(
                         code,
-                        &json!({ "error": "request body exceeds 32 KiB limit" }),
+                        &json!({ "error": "request body exceeds 64 KiB limit" }),
+                        false,
                     );
                 }
             };
@@ -615,6 +1051,7 @@ async fn handle_request(
                     return json_response(
                         StatusCode::BAD_REQUEST,
                         &json!({ "error": format!("invalid save payload: {e}") }),
+                        false,
                     );
                 }
             };
@@ -624,6 +1061,7 @@ async fn handle_request(
                     &json!({
                         "error": "invalid slug: use 1-48 lowercase letters, digits, or internal hyphens (cannot include 'settings' or 'scenario')"
                     }),
+                    false,
                 );
             }
             let strategy = match ValidatedStrategy::parse(&payload.json) {
@@ -636,15 +1074,36 @@ async fn handle_request(
                     return json_response(
                         StatusCode::UNPROCESSABLE_ENTITY,
                         &json!({ "valid": false, "errors": list, "error": "strategy failed engine validation" }),
+                        false,
                     );
                 }
             };
             let dir = state.strategies_dir.as_ref().unwrap();
             let target = dir.join(format!("{}.json", payload.slug));
+            if target.exists() && !payload.overwrite {
+                return json_response(
+                    StatusCode::CONFLICT,
+                    &json!({
+                        "error": format!("Strategy '{}.json' already exists. Choose a new slug or confirm overwrite.", payload.slug),
+                        "exists": true,
+                        "slug": payload.slug,
+                    }),
+                    false,
+                );
+            }
             let formatted = serde_json::from_str::<Value>(&payload.json)
                 .and_then(|v| serde_json::to_string_pretty(&v))
                 .unwrap_or(payload.json);
-            if let Err(err) = fs::write(&target, format!("{formatted}\n")) {
+            let tmp = dir.join(format!(
+                ".{}.{}.{}.tmp",
+                payload.slug,
+                std::process::id(),
+                now_utc_ms()
+            ));
+            let write_res =
+                fs::write(&tmp, format!("{formatted}\n")).and_then(|()| fs::rename(&tmp, &target));
+            if let Err(err) = write_res {
+                let _ = fs::remove_file(&tmp);
                 let status = if err.kind() == std::io::ErrorKind::PermissionDenied
                     || err.kind() == std::io::ErrorKind::ReadOnlyFilesystem
                 {
@@ -657,6 +1116,7 @@ async fn handle_request(
                     &json!({
                         "error": format!("cannot write strategy file (directory may be mounted read-only): {err}")
                     }),
+                    false,
                 );
             }
             json_response(
@@ -667,50 +1127,121 @@ async fn handle_request(
                     "name": strategy.name(),
                     "explanation": strategy.explanation(),
                 }),
+                false,
             )
         }
-        (Method::POST, "/api/control/pause") => {
+        "/api/control/pause" => {
+            if method != Method::POST {
+                return method_not_allowed("POST");
+            }
+            if let Some(resp) = check_post_security(&req) {
+                return resp;
+            }
             let Some(ctrl) = state.control() else {
                 return json_response(
                     StatusCode::CONFLICT,
                     &json!({ "error": "no active arena running (standby mode)" }),
+                    false,
                 );
             };
-            ctrl.pause_all();
+            let scorecard = tokio::task::spawn_blocking(move || {
+                ctrl.pause_all();
+                sanitize_scorecard_paths(ctrl.scorecard())
+            })
+            .await
+            .unwrap_or(ArenaScorecard {
+                mode: "paper",
+                strategy_count: 0,
+                strategies: Vec::new(),
+            });
             json_response(
                 StatusCode::OK,
                 &json!({
                     "ok": true,
                     "action": "pause",
-                    "scorecard": sanitize_scorecard_paths(ctrl.scorecard()),
+                    "scorecard": scorecard,
                 }),
+                false,
             )
         }
-        (Method::POST, "/api/control/stop") => {
+        "/api/control/resume" => {
+            if method != Method::POST {
+                return method_not_allowed("POST");
+            }
+            if let Some(resp) = check_post_security(&req) {
+                return resp;
+            }
             let Some(ctrl) = state.control() else {
                 return json_response(
                     StatusCode::CONFLICT,
                     &json!({ "error": "no active arena running (standby mode)" }),
+                    false,
                 );
             };
-            ctrl.stop_all();
+            let scorecard = tokio::task::spawn_blocking(move || {
+                ctrl.resume_all();
+                sanitize_scorecard_paths(ctrl.scorecard())
+            })
+            .await
+            .unwrap_or(ArenaScorecard {
+                mode: "paper",
+                strategy_count: 0,
+                strategies: Vec::new(),
+            });
+            json_response(
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "action": "resume",
+                    "scorecard": scorecard,
+                }),
+                false,
+            )
+        }
+        "/api/control/stop" => {
+            if method != Method::POST {
+                return method_not_allowed("POST");
+            }
+            if let Some(resp) = check_post_security(&req) {
+                return resp;
+            }
+            let Some(ctrl) = state.control() else {
+                return json_response(
+                    StatusCode::CONFLICT,
+                    &json!({ "error": "no active arena running (standby mode)" }),
+                    false,
+                );
+            };
+            let scorecard = tokio::task::spawn_blocking(move || {
+                ctrl.stop_all();
+                sanitize_scorecard_paths(ctrl.scorecard())
+            })
+            .await
+            .unwrap_or(ArenaScorecard {
+                mode: "paper",
+                strategy_count: 0,
+                strategies: Vec::new(),
+            });
             json_response(
                 StatusCode::OK,
                 &json!({
                     "ok": true,
                     "action": "stop_after_market",
-                    "scorecard": sanitize_scorecard_paths(ctrl.scorecard()),
+                    "scorecard": scorecard,
                 }),
+                false,
             )
         }
-        (_, p) if p.starts_with("/api/") => json_response(
+        p if p.starts_with("/api/") => json_response(
             StatusCode::NOT_FOUND,
-            &json!({ "error": "endpoint not found or method not allowed" }),
+            &json!({ "error": "endpoint not found" }),
+            is_head,
         ),
         _ => text_response(
             StatusCode::NOT_FOUND,
             "text/plain; charset=utf-8",
             "Not found",
+            is_head,
         ),
     }
 }
@@ -759,7 +1290,7 @@ mod tests {
     }
 
     #[test]
-    fn healthz_and_static_assets_serve_with_security_headers() {
+    fn healthz_head_and_static_assets_serve_with_security_headers() {
         let dir = unique_dir("assets");
         let state = DashboardState::new(dir.clone(), None, false);
         let server = HttpServerHandle::start("127.0.0.1:0".parse().unwrap(), state).unwrap();
@@ -774,6 +1305,7 @@ mod tests {
                 ("/assets/app.js", "application/javascript"),
                 ("/assets/favicon.svg", "image/svg+xml"),
                 ("/healthz", "application/json"),
+                ("/api/recordings", "application/json"),
             ] {
                 let resp = client.get(format!("{base}{path}")).send().await.unwrap();
                 assert_eq!(resp.status(), 200, "path {path}");
@@ -791,7 +1323,76 @@ mod tests {
                 );
                 assert_eq!(resp.headers().get("x-frame-options").unwrap(), "DENY");
                 assert!(resp.headers().get("content-security-policy").is_some());
+
+                // HEAD must return 200 with empty body.
+                let head = client.head(format!("{base}{path}")).send().await.unwrap();
+                assert_eq!(head.status(), 200, "HEAD {path}");
+                assert!(head.bytes().await.unwrap().is_empty());
             }
+
+            // Wrong method on valid endpoint must return 405 Method Not Allowed.
+            let wrong = client
+                .get(format!("{base}/api/control/pause"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(wrong.status(), 405);
+            assert_eq!(wrong.headers().get("allow").unwrap(), "POST");
+        });
+
+        server.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn post_routes_reject_csrf_cross_origin_and_non_json_content_types() {
+        let dir = unique_dir("csrf");
+        let strats_dir = dir.join("strategies");
+        fs::create_dir_all(&strats_dir).unwrap();
+        let state = DashboardState::new(dir.clone(), Some(strats_dir), true);
+        let server = HttpServerHandle::start("127.0.0.1:0".parse().unwrap(), state).unwrap();
+        let base = format!("http://{}", server.local_addr());
+
+        crate::block_on(async {
+            let client = reqwest::Client::new();
+
+            // text/plain no-cors CSRF attempt -> 415 Unsupported Media Type
+            let no_cors = client
+                .post(format!("{base}/api/control/stop"))
+                .header("content-type", "text/plain")
+                .body("{}")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(no_cors.status(), 415);
+
+            // Foreign Origin header -> 403 Forbidden
+            let foreign_origin = client
+                .post(format!("{base}/api/strategies/save"))
+                .header("content-type", "application/json")
+                .header("origin", "https://evil.example")
+                .body(
+                    serde_json::to_string(&json!({
+                        "slug": "pwned",
+                        "json": valid_strategy_json("Pwned")
+                    }))
+                    .unwrap(),
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(foreign_origin.status(), 403);
+
+            // Foreign Host header (DNS rebinding) -> 403 Forbidden
+            let foreign_host = client
+                .post(format!("{base}/api/control/pause"))
+                .header("content-type", "application/json")
+                .header("host", "rebind.evil.example:8080")
+                .body("{}")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(foreign_host.status(), 403);
         });
 
         server.shutdown();
@@ -808,9 +1409,9 @@ mod tests {
         crate::block_on(async {
             let client = reqwest::Client::new();
 
-            // Valid strategy JSON
             let ok_resp = client
                 .post(format!("{base}/api/strategies/validate"))
+                .header("content-type", "application/json")
                 .body(
                     serde_json::to_string(&json!({ "json": valid_strategy_json("Valid Test") }))
                         .unwrap(),
@@ -824,9 +1425,9 @@ mod tests {
             assert_eq!(ok_body["name"], "Valid Test");
             assert!(!ok_body["explanation"].as_str().unwrap().is_empty());
 
-            // Invalid strategy JSON -> 422 with structured rule errors
             let bad_resp = client
                 .post(format!("{base}/api/strategies/validate"))
+                .header("content-type", "application/json")
                 .body(
                     serde_json::to_string(&json!({ "json": "{\"format\":2,\"name\":\"Bad\"}" }))
                         .unwrap(),
@@ -839,10 +1440,10 @@ mod tests {
             assert_eq!(bad_body["valid"], false);
             assert!(!bad_body["errors"].as_array().unwrap().is_empty());
 
-            // Oversized request body (> 32 KiB) -> 413 Payload Too Large
             let big = "x".repeat(MAX_REQUEST_BODY_BYTES + 1024);
             let big_resp = client
                 .post(format!("{base}/api/strategies/validate"))
+                .header("content-type", "application/json")
                 .body(big)
                 .send()
                 .await
@@ -855,7 +1456,48 @@ mod tests {
     }
 
     #[test]
-    fn save_strategy_validates_slug_prevents_traversal_and_writes_valid_json() {
+    fn replay_endpoint_runs_reversal_strategy_on_bundled_sample_in_memory() {
+        let dir = unique_dir("replay-api");
+        let state = DashboardState::new(dir.clone(), None, false);
+        let server = HttpServerHandle::start("127.0.0.1:0".parse().unwrap(), state).unwrap();
+        let base = format!("http://{}", server.local_addr());
+
+        crate::block_on(async {
+            let client = reqwest::Client::new();
+            let reversal_json = include_str!("../../../examples/reversal-2tick.json");
+            let resp = client
+                .post(format!("{base}/api/strategies/replay"))
+                .header("content-type", "application/json")
+                .body(
+                    serde_json::to_string(&json!({
+                        "slug": "reversal-2tick",
+                        "json": reversal_json,
+                        "recording": SAMPLE_RECORDING_ID,
+                    }))
+                    .unwrap(),
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let body: Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+            assert_eq!(body["origin"], "deterministic_replay");
+            let report = &body["result"]["report"];
+            assert_eq!(report["markets_seen"], 5);
+            assert_eq!(report["markets_traded"], 4);
+            assert_eq!(report["wins"], 3);
+            assert_eq!(report["losses"], 1);
+            assert_eq!(report["zero_fills"], 0);
+            assert_eq!(report["unsettled_markets"], 0);
+            assert_eq!(body["result"]["markets"].as_array().unwrap().len(), 5);
+        });
+
+        server.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_strategy_prevents_traversal_and_silent_overwrite_unless_confirmed() {
         let dir = unique_dir("save");
         let strats_dir = dir.join("strategies");
         fs::create_dir_all(&strats_dir).unwrap();
@@ -867,9 +1509,9 @@ mod tests {
         crate::block_on(async {
             let client = reqwest::Client::new();
 
-            // Traversal attempt must be rejected with 400
             let trav = client
                 .post(format!("{base}/api/strategies/save"))
+                .header("content-type", "application/json")
                 .body(
                     serde_json::to_string(&json!({
                         "slug": "../escape",
@@ -882,9 +1524,9 @@ mod tests {
                 .unwrap();
             assert_eq!(trav.status(), 400);
 
-            // Reserved filename ('settings') rejected with 400
             let reserved = client
                 .post(format!("{base}/api/strategies/save"))
+                .header("content-type", "application/json")
                 .body(
                     serde_json::to_string(&json!({
                         "slug": "my-settings",
@@ -897,9 +1539,10 @@ mod tests {
                 .unwrap();
             assert_eq!(reserved.status(), 400);
 
-            // Valid slug + valid strategy -> 201 Created and persisted on disk
+            // First save -> 201 Created
             let saved = client
                 .post(format!("{base}/api/strategies/save"))
+                .header("content-type", "application/json")
                 .body(
                     serde_json::to_string(&json!({
                         "slug": "cobalt-dip-v1",
@@ -913,7 +1556,39 @@ mod tests {
             assert_eq!(saved.status(), 201);
             assert!(strats_dir.join("cobalt-dip-v1.json").is_file());
 
-            // Appears in GET /api/strategies
+            // Second save without overwrite: true -> 409 Conflict (no silent overwrite!)
+            let conflict = client
+                .post(format!("{base}/api/strategies/save"))
+                .header("content-type", "application/json")
+                .body(
+                    serde_json::to_string(&json!({
+                        "slug": "cobalt-dip-v1",
+                        "json": valid_strategy_json("Cobalt Dip V2")
+                    }))
+                    .unwrap(),
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(conflict.status(), 409);
+
+            // Explicit overwrite: true -> 201 Created
+            let overwritten = client
+                .post(format!("{base}/api/strategies/save"))
+                .header("content-type", "application/json")
+                .body(
+                    serde_json::to_string(&json!({
+                        "slug": "cobalt-dip-v1",
+                        "json": valid_strategy_json("Cobalt Dip V2"),
+                        "overwrite": true
+                    }))
+                    .unwrap(),
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(overwritten.status(), 201);
+
             let catalog_resp = client
                 .get(format!("{base}/api/strategies"))
                 .send()
@@ -924,7 +1599,7 @@ mod tests {
             let list = catalog["strategies"].as_array().unwrap();
             assert_eq!(list.len(), 1);
             assert_eq!(list[0]["slug"], "cobalt-dip-v1");
-            assert_eq!(list[0]["name"], "Cobalt Dip V1");
+            assert_eq!(list[0]["name"], "Cobalt Dip V2");
         });
 
         server.shutdown();
@@ -932,7 +1607,7 @@ mod tests {
     }
 
     #[test]
-    fn control_pause_and_stop_fence_active_arena_immediately_without_leaking_secrets() {
+    fn control_pause_resume_and_stop_fence_active_arena_without_leaking_secrets() {
         let dir = unique_dir("control");
         let strat_path = dir.join("buyer.json");
         let strat_text = valid_strategy_json("Live Control Buyer");
@@ -1014,7 +1689,6 @@ mod tests {
         crate::block_on(async {
             let client = reqwest::Client::new();
 
-            // Check GET /api/status and verify no secrets or raw key paths appear
             let status_text = client
                 .get(format!("{base}/api/status"))
                 .send()
@@ -1034,7 +1708,6 @@ mod tests {
                 "collecting"
             );
 
-            // Check GET /api/strategies/buyer/history
             let hist_resp = client
                 .get(format!("{base}/api/strategies/buyer/history"))
                 .send()
@@ -1045,20 +1718,38 @@ mod tests {
             assert_eq!(hist["slug"], "buyer");
             assert_eq!(hist["mode"], "paper");
 
-            // POST /api/control/pause immediately fences and pauses the engine run
+            // Pause
             let pause_resp = client
                 .post(format!("{base}/api/control/pause"))
+                .header("content-type", "application/json")
                 .body("{}")
                 .send()
                 .await
                 .unwrap();
             assert_eq!(pause_resp.status(), 200);
-            let latest_after_pause = engine.paper_latest().unwrap().unwrap();
-            assert_eq!(latest_after_pause.control_state, "paused");
+            assert_eq!(
+                engine.paper_latest().unwrap().unwrap().control_state,
+                "paused"
+            );
 
-            // POST /api/control/stop sets stop_signal and fences StopAfterMarket
+            // Resume
+            let resume_resp = client
+                .post(format!("{base}/api/control/resume"))
+                .header("content-type", "application/json")
+                .body("{}")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resume_resp.status(), 200);
+            assert_ne!(
+                engine.paper_latest().unwrap().unwrap().control_state,
+                "paused"
+            );
+
+            // Stop After Market
             let stop_resp = client
                 .post(format!("{base}/api/control/stop"))
+                .header("content-type", "application/json")
                 .body("{}")
                 .send()
                 .await

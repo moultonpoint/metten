@@ -13,17 +13,27 @@ function loadDashboardHelpers() {
   return sandbox.globalThis.__mettenDashboard;
 }
 
-test("dashboard fixed-point USD formatters preserve exact 1e-8 precision", () => {
-  const { parseFixed1e8, formatUsd1e8, formatUsdString, formatEngineRaw1e8 } =
+test("dashboard fixed-point USD formatters preserve exact 1e-8 precision and never throw on malformed values", () => {
+  const { safeBigInt, parseFixed1e8, formatUsd1e8, formatUsdString, formatEngineRaw1e8, formatContractCents1e6 } =
     loadDashboardHelpers();
 
   assert.equal(parseFixed1e8("12.34"), 1234000000n);
   assert.equal(parseFixed1e8("-0.0525"), -5250000n);
+  assert.equal(parseFixed1e8("1e-7"), 0n, "scientific notation must not throw BigInt SyntaxError");
+  assert.equal(parseFixed1e8("not-a-number"), 0n);
+  assert.equal(safeBigInt("250000000"), 250000000n);
+  assert.equal(safeBigInt("bad"), null);
+
   assert.equal(formatUsd1e8(1234000000n, true), "+$12.34");
+  assert.equal(formatUsd1e8(123456789000n, true), "+$1,234.56789");
   assert.equal(formatUsd1e8(-5250000n, true), "-$0.0525");
   assert.equal(formatUsdString("100.00", false), "$100.00");
   assert.equal(formatEngineRaw1e8("250000000", true), "+$2.50");
+  assert.equal(formatEngineRaw1e8("corrupt", true), "corrupt");
   assert.equal(formatEngineRaw1e8(null, true), "—");
+  assert.equal(formatContractCents1e6("53000000"), "53¢");
+  assert.equal(formatContractCents1e6("53250000"), "53.25¢");
+  assert.equal(formatContractCents1e6(null), "—");
 });
 
 test("dashboard aggregates arena totals separating settled P&L, pending exposure, attempts and fills", () => {
@@ -72,21 +82,31 @@ test("dashboard aggregates arena totals separating settled P&L, pending exposure
   ];
   assert.equal(filterJournalMarkets(markets, "all").length, 3);
   assert.equal(filterJournalMarkets(markets, "filled").length, 1);
-  assert.equal(filterJournalMarkets(markets, "skipped").length, 2);
+  assert.equal(filterJournalMarkets(markets, "unfilled").length, 2);
 });
 
-test("dashboard assets honor strict CSP, Hallmark token discipline, and accessibility contracts", () => {
-  const tokensCss = fs.readFileSync(path.join(dashboardDir, "tokens.css"), "utf8");
+test("dashboard assets honor strict CSP, CSS token discipline, focus precedence, and replay controls", () => {
   const appCss = fs.readFileSync(path.join(dashboardDir, "app.css"), "utf8");
   const indexHtml = fs.readFileSync(path.join(dashboardDir, "index.html"), "utf8");
 
-  assert.match(tokensCss, /^\/\* Hallmark · genre: modern-minimal · macrostructure: Workbench · theme: Cobalt/);
-  assert.match(tokensCss, /pre-emit critique: P5 H5 E5 S5 R5 V5/);
-
-  // No mid-render raw hex or oklch colors in app.css (token discipline)
+  // Token discipline in app.css
   assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(appCss), false, "app.css must reference CSS tokens, not raw hex");
   assert.equal(/oklch\(/.test(appCss), false, "app.css must reference CSS tokens, not raw oklch()");
   assert.equal(/transition:\s*all\b/.test(appCss), false, "app.css must not use transition: all");
+
+  // [hidden] must override component display rules
+  assert.match(appCss, /\[hidden\]\s*\{\s*display:\s*none\s*!important;/, "[hidden] override required");
+
+  // Keyboard :focus-visible rules must appear AFTER .btn and .code-editor definitions so cascade never erases focus rings
+  assert.ok(
+    appCss.lastIndexOf(".btn:focus-visible") > appCss.indexOf(".btn {"),
+    ".btn:focus-visible must follow .btn base styles",
+  );
+  assert.ok(
+    appCss.lastIndexOf(".code-editor:focus-visible") > appCss.indexOf(".code-editor {"),
+    ".code-editor:focus-visible must follow .code-editor base styles",
+  );
+  assert.match(appCss, /\.file-label:focus-within/, "file upload button requires :focus-within ring");
 
   // Strict CSP compatibility: only the single deferred external script and no inline styles
   const scriptSegments = indexHtml.toLowerCase().split("<script").slice(1);
@@ -100,7 +120,13 @@ test("dashboard assets honor strict CSP, Hallmark token discipline, and accessib
     false,
     "no inline style attributes in index.html",
   );
+
+  // Required interactive controls & accessibility landmarks
   assert.match(indexHtml, /href="#main-content"/, "skip link required");
+  assert.match(indexHtml, /id="btn-replay"/, "Fast Replay button required");
+  assert.match(indexHtml, /id="btn-benchmark-all"/, "Benchmark All button required");
+  assert.match(indexHtml, /id="btn-resume"/, "Resume control required");
   assert.match(indexHtml, /<dialog id="cmd-dialog"/, "native command palette dialog required");
   assert.match(indexHtml, /<dialog id="stop-dialog"/, "native stop confirmation dialog required");
+  assert.match(indexHtml, /<dialog id="overwrite-dialog"/, "native overwrite confirmation dialog required");
 });

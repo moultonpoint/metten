@@ -6,14 +6,32 @@ import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-test('examples/learning.json and examples/learning-tight-cap.json are valid format-2 strategy JSON', () => {
-  for (const name of ['examples/learning.json', 'examples/learning-tight-cap.json']) {
+test('bundled example strategies are valid format-2 strategy JSON', () => {
+  for (const name of [
+    'examples/learning.json',
+    'examples/learning-tight-cap.json',
+    'examples/reversal-2tick.json',
+  ]) {
     const raw = fs.readFileSync(path.join(root, name), 'utf8');
     const parsed = JSON.parse(raw);
     assert.equal(parsed.format, 2);
     assert.equal(typeof parsed.name, 'string');
     assert.ok(Array.isArray(parsed.inputs) && parsed.inputs.length > 0);
     assert.ok(Array.isArray(parsed.purchase_options) && parsed.purchase_options.length > 0);
+  }
+});
+
+test('examples/btc15m-reversal-sample.jsonl contains valid version-1 observed frames', () => {
+  const lines = fs
+    .readFileSync(path.join(root, 'examples/btc15m-reversal-sample.jsonl'), 'utf8')
+    .trim()
+    .split('\n');
+  assert.ok(lines.length >= 20, 'sample tape should span multiple observed frames');
+  for (const line of lines) {
+    const frame = JSON.parse(line);
+    assert.equal(frame.v, 1);
+    assert.equal(typeof frame.now_utc, 'number');
+    assert.ok(Array.isArray(frame.open) && frame.open.length === 4);
   }
 });
 

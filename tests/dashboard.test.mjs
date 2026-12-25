@@ -88,9 +88,18 @@ test("dashboard assets honor strict CSP, Hallmark token discipline, and accessib
   assert.equal(/oklch\(/.test(appCss), false, "app.css must reference CSS tokens, not raw oklch()");
   assert.equal(/transition:\s*all\b/.test(appCss), false, "app.css must not use transition: all");
 
-  // Strict CSP compatibility: no inline script blocks or inline style attributes in index.html
-  assert.equal(/<script[^>]*>[\s\S]+?<\/script>/.test(indexHtml), false, "no inline scripts in index.html");
-  assert.equal(/\sstyle="/.test(indexHtml), false, "no inline style attributes in index.html");
+  // Strict CSP compatibility: only the single deferred external script and no inline styles
+  const scriptSegments = indexHtml.toLowerCase().split("<script").slice(1);
+  assert.equal(scriptSegments.length, 1, "expected exactly one script tag");
+  assert.ok(
+    scriptSegments[0].startsWith(' src="/assets/app.js" defer></script>'),
+    "script tag must load only /assets/app.js with no inline body",
+  );
+  assert.equal(
+    indexHtml.toLowerCase().includes(" style="),
+    false,
+    "no inline style attributes in index.html",
+  );
   assert.match(indexHtml, /href="#main-content"/, "skip link required");
   assert.match(indexHtml, /<dialog id="cmd-dialog"/, "native command palette dialog required");
   assert.match(indexHtml, /<dialog id="stop-dialog"/, "native stop confirmation dialog required");

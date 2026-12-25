@@ -6,11 +6,12 @@
 
 use crate::{
     arena::{self, FrameSink, StrategyEntry},
+    ledger,
     paper::{self, Frame, FrameMarket, FrameValue},
 };
 use metten_engine::{
-    Engine, ValidatedStrategy,
-    paper::{DOLLAR, Request, decode_request},
+    Engine,
+    paper::{MarketReceipt, Request, decode_request},
     strategy::{Decimal, Side, Source},
 };
 use serde::{Deserialize, Serialize};
@@ -846,12 +847,59 @@ pub fn load_recording(path: &Path) -> Result<(Vec<Frame>, RecordingInfo), String
         _ => 0,
     };
 
+    let frames_loaded = frames.len();
     Ok((
-        frames.clone(),
+        frames,
         RecordingInfo {
             path: path.display().to_string(),
             files_read: files.len(),
-            frames_loaded: frames.len(),
+            frames_loaded,
+            skipped_corrupt_lines,
+            first_utc_ms,
+            last_utc_ms,
+            span_ms,
+        },
+    ))
+}
+
+/// Parses an in-memory JSONL observed recording (used for bundled sample replay in the dashboard).
+pub fn parse_recording_str(
+    label: &str,
+    content: &str,
+) -> Result<(Vec<Frame>, RecordingInfo), String> {
+    let mut frames = Vec::new();
+    let mut skipped_corrupt_lines = 0usize;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<RecordedFrame>(trimmed)
+            .map_err(|e| e.to_string())
+            .and_then(RecordedFrame::into_frame)
+        {
+            Ok(frame) => frames.push(frame),
+            Err(_) => skipped_corrupt_lines += 1,
+        }
+    }
+    if frames.is_empty() {
+        return Err(format!(
+            "recording '{label}' contained no valid observed frames"
+        ));
+    }
+    let first_utc_ms = frames.first().map(|f| f.now_utc);
+    let last_utc_ms = frames.last().map(|f| f.now_utc);
+    let span_ms = match (first_utc_ms, last_utc_ms) {
+        (Some(a), Some(b)) if b >= a => (b - a) as u64,
+        _ => 0,
+    };
+    let frames_loaded = frames.len();
+    Ok((
+        frames,
+        RecordingInfo {
+            path: label.to_owned(),
+            files_read: 1,
+            frames_loaded,
             skipped_corrupt_lines,
             first_utc_ms,
             last_utc_ms,
@@ -876,15 +924,25 @@ pub struct ReplayStrategyReport {
     pub max_drawdown_usd: String,
     pub markets_seen: u64,
     pub markets_traded: u64,
+    pub attempts: u64,
     pub full_fills: u64,
     pub partial_fills: u64,
     pub zero_fills: u64,
+    pub unsettled_markets: u64,
     pub filled_contracts: u64,
     pub wins: u64,
     pub losses: u64,
     pub win_rate_pct: Option<String>,
     pub skip_reasons: BTreeMap<String, u64>,
     pub error: Option<String>,
+}
+
+/// Complete replay outcome for one strategy, including its per-market journal rows (used by the
+/// interactive web dashboard replay endpoint).
+#[derive(Clone, Debug, Serialize)]
+pub struct StrategyReplayOutcome {
+    pub report: ReplayStrategyReport,
+    pub markets: Vec<MarketReceipt>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -897,22 +955,142 @@ pub struct ReplayReport {
     pub strategies: Vec<ReplayStrategyReport>,
 }
 
-fn format_usd_1e8(raw: i64) -> String {
-    let sign = if raw < 0 { "-" } else { "" };
-    let abs = i128::from(raw).unsigned_abs();
-    let whole = abs / (DOLLAR as u128);
-    let frac = abs % (DOLLAR as u128);
-    let frac_str = format!("{frac:08}");
-    let trimmed = frac_str.trim_end_matches('0');
-    if trimmed.len() <= 2 {
-        format!("{sign}{whole}.{:02}", frac / 1_000_000)
-    } else {
-        format!("{sign}{whole}.{trimmed}")
-    }
-}
+/// Replays one validated `format: 2` strategy JSON string in-memory (zero temp files or fsync)
+/// over decoded observed frames, returning both the summary report and full market receipts.
+pub fn replay_strategy_json(
+    slug: &str,
+    name: &str,
+    strategy_file: &str,
+    strategy_json: &str,
+    settings_json: &Value,
+    frames: &[Frame],
+) -> ((i64, i64), StrategyReplayOutcome) {
+    let started = Instant::now();
+    let run_result = (|| -> Result<(i64, i64, StrategyReplayOutcome), String> {
+        let engine = Arc::new(Engine::open_ephemeral()?);
+        let save = metten_engine::StrategyRequest::Save {
+            json: strategy_json.to_owned(),
+            reviewed_json: strategy_json.to_owned(),
+        };
+        let version_id: i64 = match engine.strategies(save) {
+            Ok(metten_engine::StrategyResponse::Saved { version }) => version
+                .id
+                .parse()
+                .map_err(|_| "invalid saved strategy version id".to_string())?,
+            Ok(metten_engine::StrategyResponse::RuleErrors { errors, .. }) => {
+                return Err(format!(
+                    "strategy rejected: {}",
+                    ledger::format_first_validation_error(&errors)
+                ));
+            }
+            Ok(_) => return Err("strategy rejected".into()),
+            Err(e) => return Err(format!("strategy rejected: {}", e.message)),
+        };
 
-fn parse_i64(text: &str) -> i64 {
-    text.parse::<i64>().unwrap_or(0)
+        let req_val = json!({
+            "operation": "start",
+            "origin": "observed",
+            "start_uuid": "00000000-0000-4000-8000-000000000001",
+            "version_id": version_id.to_string(),
+            "settings": settings_json,
+        });
+        let settings = match decode_request(&req_val) {
+            Ok(Request::Start { settings, .. }) => settings,
+            Ok(_) => return Err("unexpected decoded request".into()),
+            Err(e) => return Err(format!("settings rejected: {}", e.code)),
+        };
+
+        let (summary, frames_replayed) =
+            paper::replay_observed_frames(&engine, version_id, settings, frames)
+                .map_err(|e| format!("replay could not start or advance: {}", e.code))?;
+
+        let run_id = summary
+            .run_id
+            .parse::<i64>()
+            .map_err(|_| "invalid replay run_id".to_string())?;
+        let mut rows = ledger::collect_engine_markets(&engine, run_id)?;
+        let m = ledger::score_markets(Some(&summary), &rows);
+        // Keep newest-first journal order for UI display, matching Engine::paper_history.
+        rows.sort_by_key(|r| {
+            std::cmp::Reverse((
+                ledger::parse_i64(&r.open_utc_ms),
+                ledger::parse_i64(&r.paper_market_id),
+            ))
+        });
+
+        let report = ReplayStrategyReport {
+            slug: slug.to_owned(),
+            name: name.to_owned(),
+            strategy_file: strategy_file.to_owned(),
+            control_state: m.control_state,
+            frames_replayed,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            starting_balance_usd: ledger::format_usd_1e8(m.starting_balance),
+            ending_cash_usd: ledger::format_usd_1e8(m.cash),
+            settled_net_usd: ledger::format_usd_1e8(m.settled_net_sum),
+            pending_holdings_usd: ledger::format_usd_1e8(m.pending_holdings),
+            total_fees_usd: ledger::format_usd_1e8(m.total_fees),
+            max_drawdown_usd: ledger::format_usd_1e8(m.max_drawdown),
+            markets_seen: m.markets_seen,
+            markets_traded: m.markets_traded,
+            attempts: m.attempts,
+            full_fills: m.full_fills,
+            partial_fills: m.partial_fills,
+            zero_fills: m.zero_fills,
+            unsettled_markets: m.unsettled_markets,
+            filled_contracts: m.filled_contracts,
+            wins: m.wins,
+            losses: m.losses,
+            win_rate_pct: m.win_rate_pct,
+            skip_reasons: m.skip_reasons,
+            error: None,
+        };
+        Ok((
+            m.settled_net_sum,
+            m.max_drawdown,
+            StrategyReplayOutcome {
+                report,
+                markets: rows,
+            },
+        ))
+    })();
+
+    match run_result {
+        Ok((net, dd, outcome)) => ((net, dd), outcome),
+        Err(err) => (
+            (i64::MIN, i64::MAX),
+            StrategyReplayOutcome {
+                report: ReplayStrategyReport {
+                    slug: slug.to_owned(),
+                    name: name.to_owned(),
+                    strategy_file: strategy_file.to_owned(),
+                    control_state: "error".into(),
+                    frames_replayed: 0,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    starting_balance_usd: "0.00".into(),
+                    ending_cash_usd: "0.00".into(),
+                    settled_net_usd: "0.00".into(),
+                    pending_holdings_usd: "0.00".into(),
+                    total_fees_usd: "0.00".into(),
+                    max_drawdown_usd: "0.00".into(),
+                    markets_seen: 0,
+                    markets_traded: 0,
+                    attempts: 0,
+                    full_fills: 0,
+                    partial_fills: 0,
+                    zero_fills: 0,
+                    unsettled_markets: 0,
+                    filled_contracts: 0,
+                    wins: 0,
+                    losses: 0,
+                    win_rate_pct: None,
+                    skip_reasons: BTreeMap::new(),
+                    error: Some(err),
+                },
+                markets: Vec::new(),
+            },
+        ),
+    }
 }
 
 fn replay_one(
@@ -920,236 +1098,54 @@ fn replay_one(
     settings_json: &Value,
     frames: &[Frame],
 ) -> ((i64, i64), ReplayStrategyReport) {
-    let started = Instant::now();
-    let run_result = (|| -> Result<(i64, i64, ReplayStrategyReport), String> {
-        let dir = std::env::temp_dir().join(format!(
-            "metten-replay-{}-{}-{}",
-            std::process::id(),
-            entry.slug,
-            unix_now_ms()
-        ));
-        fs::create_dir_all(&dir).map_err(|e| format!("cannot create replay temp dir: {e}"))?;
-        let db_path = dir.join("replay.sqlite");
-
-        let outcome = (|| -> Result<(i64, i64, ReplayStrategyReport), String> {
-            let engine = Arc::new(Engine::open(&db_path)?);
-            let strategy_text =
-                fs::read_to_string(&entry.path).map_err(|e| format!("strategy unreadable: {e}"))?;
-            let save = metten_engine::StrategyRequest::Save {
-                json: strategy_text.clone(),
-                reviewed_json: strategy_text,
-            };
-            let version_id: i64 = match engine.strategies(save) {
-                Ok(metten_engine::StrategyResponse::Saved { version }) => version
-                    .id
-                    .parse()
-                    .map_err(|_| "invalid saved strategy version id".to_string())?,
-                Ok(metten_engine::StrategyResponse::RuleErrors { errors, .. }) => {
-                    let first = errors.first().map_or("", |e| e.message);
-                    let path = errors.first().map_or("", |e| e.path.as_str());
-                    return Err(format!("strategy rejected: {path}: {first}"));
-                }
-                Ok(_) => return Err("strategy rejected".into()),
-                Err(e) => return Err(format!("strategy rejected: {}", e.message)),
-            };
-
-            let req_val = json!({
-                "operation": "start",
-                "origin": "observed",
-                "start_uuid": "00000000-0000-4000-8000-000000000001",
-                "version_id": version_id.to_string(),
-                "settings": settings_json,
-            });
-            let settings = match decode_request(&req_val) {
-                Ok(Request::Start { settings, .. }) => settings,
-                Ok(_) => return Err("unexpected decoded request".into()),
-                Err(e) => return Err(format!("settings rejected: {}", e.code)),
-            };
-
-            let (summary, frames_replayed) =
-                paper::replay_observed_frames(&engine, version_id, settings, frames)
-                    .map_err(|e| format!("replay could not start or advance: {}", e.code))?;
-
-            let run_id = summary
-                .run_id
-                .parse::<i64>()
-                .map_err(|_| "invalid replay run_id".to_string())?;
-            let mut rows = Vec::new();
-            let mut cursor = None;
-            while let Ok(page) = engine.paper_history(Some(run_id), cursor) {
-                rows.extend(page.markets);
-                cursor = page.next_cursor.and_then(|c| c.parse::<i64>().ok());
-                if cursor.is_none() {
-                    break;
-                }
-            }
-            // Chronological order for exact peak-to-trough drawdown across settled markets.
-            rows.sort_by_key(|r| (parse_i64(&r.open_utc_ms), parse_i64(&r.paper_market_id)));
-
-            let mut markets_seen = 0u64;
-            let mut markets_traded = 0u64;
-            let mut full_fills = 0u64;
-            let mut partial_fills = 0u64;
-            let mut zero_fills = 0u64;
-            let mut filled_contracts = 0u64;
-            let mut wins = 0u64;
-            let mut losses = 0u64;
-            let mut total_fees: i64 = 0;
-            let mut settled_net_sum: i64 = 0;
-            let mut equity: i64 = 0;
-            let mut peak: i64 = 0;
-            let mut max_drawdown: i64 = 0;
-            let mut skip_reasons: BTreeMap<String, u64> = BTreeMap::new();
-
-            for row in &rows {
-                markets_seen += 1;
-                let filled = row
-                    .filled_quantity
-                    .as_deref()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
-                match row.attempt_state.as_deref() {
-                    Some("full") => full_fills += 1,
-                    Some("partial") => partial_fills += 1,
-                    Some("no_fill") => zero_fills += 1,
-                    _ if row.participated && filled == 0 => zero_fills += 1,
-                    _ => {}
-                }
-                if filled > 0 {
-                    markets_traded += 1;
-                    filled_contracts += filled;
-                    if let Some(ref fee_str) = row.fee {
-                        total_fees = total_fees.saturating_add(parse_i64(fee_str));
-                    }
-                    if let Some(ref net_str) = row.settled_net {
-                        let net = parse_i64(net_str);
-                        settled_net_sum = settled_net_sum.saturating_add(net);
-                        equity = equity.saturating_add(net);
-                        if equity > peak {
-                            peak = equity;
-                        }
-                        let dd = peak.saturating_sub(equity);
-                        if dd > max_drawdown {
-                            max_drawdown = dd;
-                        }
-                        if net > 0 {
-                            wins += 1;
-                        } else if net < 0 {
-                            losses += 1;
-                        }
-                    }
-                } else {
-                    *skip_reasons.entry(row.reason.clone()).or_insert(0) += 1;
-                }
-            }
-
-            let decided = wins + losses;
-            let win_rate_pct = (decided > 0).then(|| {
-                let bps = (wins * 10_000) / decided;
-                format!("{}.{:02}", bps / 100, bps % 100)
-            });
-            let starting = parse_i64(&summary.starting_balance);
-            let cash = parse_i64(&summary.cash);
-            let pending = summary
-                .daily_risk
-                .as_ref()
-                .map(|r| parse_i64(&r.pending_holdings))
-                .unwrap_or(0);
-
-            Ok((
-                settled_net_sum,
-                max_drawdown,
+    let strategy_text = match fs::read_to_string(&entry.path) {
+        Ok(text) => text,
+        Err(err) => {
+            return (
+                (i64::MIN, i64::MAX),
                 ReplayStrategyReport {
                     slug: entry.slug.clone(),
                     name: entry.name.clone(),
                     strategy_file: entry.path.display().to_string(),
-                    control_state: summary.control_state,
-                    frames_replayed,
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    starting_balance_usd: format_usd_1e8(starting),
-                    ending_cash_usd: format_usd_1e8(cash),
-                    settled_net_usd: format_usd_1e8(settled_net_sum),
-                    pending_holdings_usd: format_usd_1e8(pending),
-                    total_fees_usd: format_usd_1e8(total_fees),
-                    max_drawdown_usd: format_usd_1e8(max_drawdown),
-                    markets_seen,
-                    markets_traded,
-                    full_fills,
-                    partial_fills,
-                    zero_fills,
-                    filled_contracts,
-                    wins,
-                    losses,
-                    win_rate_pct,
-                    skip_reasons,
-                    error: None,
+                    control_state: "error".into(),
+                    frames_replayed: 0,
+                    elapsed_ms: 0,
+                    starting_balance_usd: "0.00".into(),
+                    ending_cash_usd: "0.00".into(),
+                    settled_net_usd: "0.00".into(),
+                    pending_holdings_usd: "0.00".into(),
+                    total_fees_usd: "0.00".into(),
+                    max_drawdown_usd: "0.00".into(),
+                    markets_seen: 0,
+                    markets_traded: 0,
+                    attempts: 0,
+                    full_fills: 0,
+                    partial_fills: 0,
+                    zero_fills: 0,
+                    unsettled_markets: 0,
+                    filled_contracts: 0,
+                    wins: 0,
+                    losses: 0,
+                    win_rate_pct: None,
+                    skip_reasons: BTreeMap::new(),
+                    error: Some(format!("strategy unreadable: {err}")),
                 },
-            ))
-        })();
-
-        let _ = fs::remove_dir_all(&dir);
-        outcome
-    })();
-
-    match run_result {
-        Ok((net, dd, report)) => ((net, dd), report),
-        Err(err) => (
-            (i64::MIN, i64::MAX),
-            ReplayStrategyReport {
-                slug: entry.slug.clone(),
-                name: entry.name.clone(),
-                strategy_file: entry.path.display().to_string(),
-                control_state: "error".into(),
-                frames_replayed: 0,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                starting_balance_usd: "0.00".into(),
-                ending_cash_usd: "0.00".into(),
-                settled_net_usd: "0.00".into(),
-                pending_holdings_usd: "0.00".into(),
-                total_fees_usd: "0.00".into(),
-                max_drawdown_usd: "0.00".into(),
-                markets_seen: 0,
-                markets_traded: 0,
-                full_fills: 0,
-                partial_fills: 0,
-                zero_fills: 0,
-                filled_contracts: 0,
-                wins: 0,
-                losses: 0,
-                win_rate_pct: None,
-                skip_reasons: BTreeMap::new(),
-                error: Some(err),
-            },
-        ),
-    }
-}
-
-fn single_strategy_entry(path: &Path) -> Result<StrategyEntry, String> {
-    let text = fs::read_to_string(path)
-        .map_err(|e| format!("cannot read strategy {}: {e}", path.display()))?;
-    let parsed = ValidatedStrategy::parse(&text).map_err(|errors| {
-        let first = errors
-            .first()
-            .map(|e| format!("{}: {} ({})", e.path, e.message, e.code))
-            .unwrap_or_else(|| "invalid strategy".into());
-        format!("strategy {} rejected: {first}", path.display())
-    })?;
-    let slug = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("strategy")
-        .to_ascii_lowercase();
-    Ok(StrategyEntry {
-        slug,
-        name: parsed.name().to_owned(),
-        path: path.to_path_buf(),
-        sources: Vec::new(),
-        streams: [false; 6],
-    })
+            );
+        }
+    };
+    let (key, outcome) = replay_strategy_json(
+        &entry.slug,
+        &entry.name,
+        &entry.path.display().to_string(),
+        &strategy_text,
+        settings_json,
+        frames,
+    );
+    (key, outcome.report)
 }
 
 /// Deterministically replays one strategy JSON file OR a whole directory of strategy JSON files
-/// over a recorded JSONL file or rolling recordings directory at full CPU speed.
+/// over a recorded JSONL file or rolling recordings directory in parallel at full CPU speed.
 pub fn replay_path(
     strategy_or_dir: &Path,
     settings_path: &Path,
@@ -1169,7 +1165,7 @@ pub fn replay_path(
     let entries = if strategy_or_dir.is_dir() {
         arena::discover_strategies(strategy_or_dir, settings_path)?
     } else if strategy_or_dir.is_file() {
-        vec![single_strategy_entry(strategy_or_dir)?]
+        vec![ledger::load_strategy_entry(strategy_or_dir)?]
     } else {
         return Err(format!(
             "strategy path does not exist: {}",
@@ -1178,10 +1174,23 @@ pub fn replay_path(
     };
 
     let (frames, recording) = load_recording(recording_path)?;
-    let mut ranked: Vec<((i64, i64), ReplayStrategyReport)> = entries
-        .iter()
-        .map(|entry| replay_one(entry, &settings_json, &frames))
-        .collect();
+    let mut ranked: Vec<((i64, i64), ReplayStrategyReport)> = if entries.len() <= 1 {
+        entries
+            .iter()
+            .map(|entry| replay_one(entry, &settings_json, &frames))
+            .collect()
+    } else {
+        thread::scope(|scope| {
+            let handles: Vec<_> = entries
+                .iter()
+                .map(|entry| scope.spawn(|| replay_one(entry, &settings_json, &frames)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("replay worker thread panicked"))
+                .collect()
+        })
+    };
     ranked.sort_by(|a, b| {
         b.0.0
             .cmp(&a.0.0)

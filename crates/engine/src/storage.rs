@@ -1,12 +1,13 @@
 mod risk;
 
 use crate::{Record, Status, WriterSettings};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::{fs::File, path::Path, time::Duration};
 
 pub(crate) struct Recorder {
     connection: Connection,
-    _lock: WorkspaceLock,
+    _lock: Option<WorkspaceLock>,
+    ephemeral: bool,
     /// Whether any market may hold a deferred final result: unknown at opening, set when one is
     /// deferred, cleared once none remains, so most inputs skip the scan for them.
     deferred: std::cell::Cell<bool>,
@@ -126,6 +127,107 @@ impl Recorder {
         {
             return Err("Required recording settings are unavailable on this workspace. Use a local Mac disk.".into());
         }
+        Self::init_schema(&connection)?;
+        Ok((
+            Self {
+                connection,
+                _lock: Some(lock),
+                ephemeral: false,
+                deferred: std::cell::Cell::new(true),
+                journal: None,
+                #[cfg(test)]
+                fail_next_paper_latest: std::cell::Cell::new(false),
+            },
+            settings,
+        ))
+    }
+
+    /// Opens a throwaway in-memory SQLite recorder for fast deterministic replay only.
+    /// Never used for persistent paper or live workspaces.
+    pub(crate) fn open_ephemeral(uri: &str) -> Result<(Self, WriterSettings), String> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_SHARED_CACHE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let connection = Connection::open_with_flags(uri, flags).map_err(|e| e.to_string())?;
+        connection
+            .busy_timeout(Duration::from_secs(2))
+            .map_err(|e| e.to_string())?;
+        connection.set_prepared_statement_cache_capacity(64);
+        connection
+            .set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG,
+                true,
+            )
+            .map_err(|e| e.to_string())?;
+        connection
+            .execute_batch(
+                "PRAGMA synchronous=OFF; PRAGMA fullfsync=OFF; PRAGMA checkpoint_fullfsync=OFF; PRAGMA foreign_keys=ON;",
+            )
+            .map_err(|e| e.to_string())?;
+        let settings = WriterSettings {
+            journal_mode: connection
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?,
+            synchronous: connection
+                .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?,
+            fullfsync: connection
+                .query_row("PRAGMA fullfsync", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?,
+            checkpoint_fullfsync: connection
+                .query_row("PRAGMA checkpoint_fullfsync", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?,
+            sqlite_version: rusqlite::version().into(),
+        };
+        Self::init_schema(&connection)?;
+        Ok((
+            Self {
+                connection,
+                _lock: None,
+                ephemeral: true,
+                deferred: std::cell::Cell::new(true),
+                journal: None,
+                #[cfg(test)]
+                fail_next_paper_latest: std::cell::Cell::new(false),
+            },
+            settings,
+        ))
+    }
+
+    /// Opens an existing workspace strictly read-only with no workspace lock, recovery, or writes.
+    pub(crate) fn open_readonly(path: &Path) -> Result<Self, String> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let connection = Connection::open_with_flags(path, flags).map_err(|e| e.to_string())?;
+        connection
+            .busy_timeout(Duration::from_millis(250))
+            .map_err(|e| e.to_string())?;
+        connection
+            .execute_batch("PRAGMA query_only=ON;")
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            connection,
+            _lock: None,
+            ephemeral: false,
+            deferred: std::cell::Cell::new(false),
+            journal: None,
+            #[cfg(test)]
+            fail_next_paper_latest: std::cell::Cell::new(false),
+        })
+    }
+
+    pub(crate) fn has_paper_tables(&self) -> Result<bool, String> {
+        self.connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_runs')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    fn init_schema(connection: &Connection) -> Result<(), String> {
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
@@ -233,17 +335,7 @@ impl Recorder {
         connection
             .execute_batch("COMMIT")
             .map_err(|_| "Workspace migration not confirmed. Reopen Metten.".to_string())?;
-        Ok((
-            Self {
-                connection,
-                _lock: lock,
-                deferred: std::cell::Cell::new(true),
-                journal: None,
-                #[cfg(test)]
-                fail_next_paper_latest: std::cell::Cell::new(false),
-            },
-            settings,
-        ))
+        Ok(())
     }
 
     pub(crate) fn save_strategy(
@@ -676,6 +768,22 @@ impl PaperVenue {
             .busy_timeout(Duration::from_secs(2))
             .and_then(|()| {
                 connection.execute_batch("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;")
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self { connection })
+    }
+
+    pub(crate) fn open_ephemeral(uri: &str) -> Result<Self, String> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_SHARED_CACHE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let connection = Connection::open_with_flags(uri, flags).map_err(|e| e.to_string())?;
+        connection
+            .busy_timeout(Duration::from_secs(2))
+            .and_then(|()| {
+                connection.execute_batch("PRAGMA synchronous=OFF; PRAGMA fullfsync=OFF;")
             })
             .map_err(|e| e.to_string())?;
         Ok(Self { connection })
@@ -1723,6 +1831,9 @@ impl Recorder {
         &mut self,
         write: impl FnOnce(&mut Self) -> Result<(), crate::paper::Failure>,
     ) -> Result<(), crate::paper::Failure> {
+        if self.ephemeral {
+            return write(self);
+        }
         self.connection
             .execute_batch("PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=NORMAL")
             .map_err(paper_storage)?;
@@ -2339,7 +2450,7 @@ mod paper_transaction_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workspace.sqlite");
         let (recorder, _) = Recorder::open(&path).unwrap();
-        let inherited = recorder._lock.0.try_clone().unwrap();
+        let inherited = recorder._lock.as_ref().unwrap().0.try_clone().unwrap();
         assert!(Recorder::open(&path).is_err());
         drop(recorder);
 

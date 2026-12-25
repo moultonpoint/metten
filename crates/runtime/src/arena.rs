@@ -2,21 +2,21 @@
 //! each with its own isolated SQLite workspace, virtual balance, daily limits, and scorecard.
 
 use crate::{
-    SourceFeed,
+    SourceFeed, ledger,
     paper::{self, Frame, NativePaper, Observe, Wanted},
     providers::{self, IntakeWake, PaperReader},
 };
 use metten_engine::{
     Engine, ValidatedStrategy,
-    paper::{Control, DOLLAR, Failure, Request},
-    sources as engine_sources, strategy,
+    paper::{Control, MarketReceipt, RunSummary},
+    strategy,
 };
 use serde::Serialize;
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     fs::{File, OpenOptions},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -24,6 +24,8 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+
+pub use crate::ledger::{StrategyDocSummary, StrategyEntry};
 
 /// Maximum queued frames per subscriber before that slow subscriber is fenced with a loss flag,
 /// protecting the shared hub and faster peers from unbounded memory growth or head-of-line stalls.
@@ -49,6 +51,10 @@ struct HubState {
     latest: Option<Frame>,
     reader: Option<Arc<PaperReader>>,
     frame_sink: Option<FrameSink>,
+    /// Closed markets observed while recording (`(ticker, close_utc_ms)`) so `read_one_result`
+    /// fetches final outcomes for EVERY market on the tape, not just markets traded by active
+    /// strategies.
+    recording_wanted: VecDeque<Wanted>,
 }
 
 /// Fans out a single upstream `Observe` source to multiple independent paper runners.
@@ -80,6 +86,7 @@ impl FeedHub {
                 latest: None,
                 reader: None,
                 frame_sink,
+                recording_wanted: VecDeque::new(),
             }),
             hub_wake: Arc::new(IntakeWake::default()),
             stop: AtomicBool::new(false),
@@ -215,6 +222,37 @@ impl FeedHub {
                         state.reader = Some(reader);
                     }
                     if !payload.deferred {
+                        if state.frame_sink.is_some() {
+                            const MARKET_DURATION_MS: i64 = 900_000;
+                            for m in payload
+                                .markets
+                                .iter()
+                                .chain(payload.metadata.iter().map(|(_, m)| m))
+                            {
+                                let close_utc = m.open_utc.saturating_add(MARKET_DURATION_MS);
+                                if payload.now_utc >= close_utc {
+                                    let key = (m.ticker.clone(), close_utc);
+                                    let already_settled = payload
+                                        .results
+                                        .iter()
+                                        .any(|(t, _, c, _)| t == &key.0 && *c == key.1);
+                                    if !already_settled && !state.recording_wanted.contains(&key) {
+                                        if state.recording_wanted.len() >= 64 {
+                                            state.recording_wanted.pop_front();
+                                        }
+                                        state.recording_wanted.push_back(key);
+                                    }
+                                }
+                            }
+                            if !payload.results.is_empty() {
+                                state.recording_wanted.retain(|(t, c)| {
+                                    !payload
+                                        .results
+                                        .iter()
+                                        .any(|(rt, _, rc, _)| rt == t && rc == c)
+                                });
+                            }
+                        }
                         state.latest = Some(payload.clone_payload());
                         for sub in &mut state.subscribers {
                             if !sub.active {
@@ -283,6 +321,14 @@ impl FeedHub {
                 }
             }
         }
+        for item in &state.recording_wanted {
+            if merged.len() >= 64 {
+                return merged;
+            }
+            if !merged.contains(item) {
+                merged.push(item.clone());
+            }
+        }
         merged
     }
 }
@@ -331,125 +377,14 @@ impl WorkspaceLock {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct StrategyEntry {
-    pub slug: String,
-    pub name: String,
-    pub path: PathBuf,
-    pub sources: Vec<strategy::Source>,
-    pub streams: [bool; 6],
-}
-
-fn sanitize_slug(stem: &str) -> String {
-    let mut out = String::new();
-    for ch in stem.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-        } else if (ch == '-' || ch == '_' || ch == ' ') && !out.ends_with('-') {
-            out.push('-');
-        }
-    }
-    let trimmed = out.trim_matches('-').to_string();
-    if trimmed.is_empty() {
-        "strategy".into()
-    } else {
-        trimmed.chars().take(48).collect()
-    }
-}
-
-fn streams_for_strategy(parsed: &ValidatedStrategy) -> (Vec<strategy::Source>, [bool; 6]) {
-    let mut sources = vec![strategy::Source::Kalshi];
-    let mut streams = [false; 6];
-    // Execution book and metadata lifecycle are always required for observed paper runs.
-    streams[engine_sources::Stream::Book as usize] = true;
-    streams[engine_sources::Stream::Metadata as usize] = true;
-    for req in parsed.source_requirements() {
-        if !sources.contains(&req.source) {
-            sources.push(req.source);
-        }
-        let stream = match (req.source, req.field.as_str()) {
-            (strategy::Source::Kalshi, _) if req.instrument == "current_market" => {
-                engine_sources::Stream::Metadata
-            }
-            (strategy::Source::Kalshi, "last_trade") => engine_sources::Stream::Trades,
-            (strategy::Source::Kalshi, _) => engine_sources::Stream::Book,
-            (strategy::Source::Brti, _) => engine_sources::Stream::Brti,
-            (strategy::Source::Coinbase, _) => engine_sources::Stream::Coinbase,
-            (strategy::Source::Kraken, _) => engine_sources::Stream::Kraken,
-        };
-        streams[stream as usize] = true;
-    }
-    (sources, streams)
-}
-
 /// Discovers and validates all `format: 2` strategy JSON files inside `dir`, skipping the settings
 /// file and any non-strategy JSON helpers (such as `*-settings*.json` or `*-scenario*.json`).
+/// Invalid strategy files are logged and skipped instead of aborting valid strategies in the
+/// folder; returns `Err` only if zero valid strategies are found.
 pub fn discover_strategies(dir: &Path, settings_path: &Path) -> Result<Vec<StrategyEntry>, String> {
-    let settings_canon = std::fs::canonicalize(settings_path).ok();
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map_err(|e| format!("cannot read strategies directory {}: {e}", dir.display()))?
-        .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|path| {
-            path.is_file()
-                && path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-        })
-        .collect();
-    paths.sort();
-
-    let mut used_slugs = BTreeSet::new();
-    let mut entries = Vec::new();
-    for path in paths {
-        if settings_canon
-            .as_ref()
-            .is_some_and(|s| std::fs::canonicalize(&path).ok().as_ref() == Some(s))
-        {
-            continue;
-        }
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if file_name.contains("settings") || file_name.contains("scenario") {
-            continue;
-        }
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| format!("cannot read strategy {}: {e}", path.display()))?;
-        let parsed = ValidatedStrategy::parse(&text).map_err(|errors| {
-            let first = errors
-                .first()
-                .map(|e| format!("{}: {} ({})", e.path, e.message, e.code))
-                .unwrap_or_else(|| "invalid strategy".into());
-            format!("strategy {} rejected: {first}", path.display())
-        })?;
-        let base_slug = sanitize_slug(
-            path.file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("strategy"),
-        );
-        let mut slug = base_slug.clone();
-        let mut suffix = 2usize;
-        while !used_slugs.insert(slug.clone()) {
-            slug = format!("{base_slug}-{suffix}");
-            suffix += 1;
-        }
-        let (sources, streams) = streams_for_strategy(&parsed);
-        entries.push(StrategyEntry {
-            slug,
-            name: parsed.name().to_owned(),
-            path,
-            sources,
-            streams,
-        });
-    }
-    if entries.is_empty() {
-        return Err(format!(
-            "no valid strategy JSON files found in {}",
-            dir.display()
-        ));
+    let (entries, warnings) = ledger::discover_strategies_with_warnings(dir, Some(settings_path))?;
+    for warning in warnings {
+        eprintln!("warning: {warning}");
     }
     Ok(entries)
 }
@@ -466,12 +401,14 @@ pub struct StrategyScore {
     pub settled_net_usd: String,
     pub pending_holdings_usd: String,
     pub total_fees_usd: String,
+    pub max_drawdown_usd: String,
     pub markets_seen: u64,
     pub markets_traded: u64,
     pub attempts: u64,
     pub full_fills: u64,
     pub partial_fills: u64,
     pub zero_fills: u64,
+    pub unsettled_markets: u64,
     pub filled_contracts: u64,
     pub wins: u64,
     pub losses: u64,
@@ -481,21 +418,12 @@ pub struct StrategyScore {
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub struct StrategyDocSummary {
-    pub slug: String,
-    pub name: String,
-    pub sources: Vec<String>,
-    pub explanation: String,
-    pub json: String,
-}
-
-#[derive(Clone, Debug, Serialize)]
 pub struct StrategyHistoryResponse {
     pub slug: String,
     pub name: String,
     pub mode: &'static str,
-    pub run: Option<metten_engine::paper::RunSummary>,
-    pub markets: Vec<metten_engine::paper::MarketReceipt>,
+    pub run: Option<RunSummary>,
+    pub markets: Vec<MarketReceipt>,
     pub next_cursor: Option<String>,
 }
 
@@ -506,140 +434,100 @@ pub struct ArenaScorecard {
     pub strategies: Vec<StrategyScore>,
 }
 
-pub(crate) fn format_usd_1e8(raw: i64) -> String {
-    let sign = if raw < 0 { "-" } else { "" };
-    let abs = i128::from(raw).unsigned_abs();
-    let whole = abs / (DOLLAR as u128);
-    let frac = abs % (DOLLAR as u128);
-    let frac_str = format!("{frac:08}");
-    let trimmed = frac_str.trim_end_matches('0');
-    if trimmed.len() <= 2 {
-        format!("{sign}{whole}.{:02}", frac / 1_000_000)
-    } else {
-        format!("{sign}{whole}.{trimmed}")
-    }
-}
-
-fn parse_i64(text: &str) -> i64 {
-    text.parse::<i64>().unwrap_or(0)
-}
-
-pub fn score_engine(
+pub fn score_from_parts(
     entry: &StrategyEntry,
-    engine: &Engine,
+    run: Option<&RunSummary>,
+    rows: &[MarketReceipt],
     error: Option<String>,
 ) -> (i64, StrategyScore) {
-    let latest = engine.paper_latest().ok().flatten();
-    let mut markets_seen = 0u64;
-    let mut markets_traded = 0u64;
-    let mut attempts = 0u64;
-    let mut full_fills = 0u64;
-    let mut partial_fills = 0u64;
-    let mut zero_fills = 0u64;
-    let mut filled_contracts = 0u64;
-    let mut wins = 0u64;
-    let mut losses = 0u64;
-    let mut total_fees: i64 = 0;
-    let mut settled_net_sum: i64 = 0;
-    let mut skip_reasons: BTreeMap<String, u64> = BTreeMap::new();
-
-    if let Some(ref run) = latest
-        && let Ok(run_id) = run.run_id.parse::<i64>()
-    {
-        let mut cursor = None;
-        while let Ok(page) = engine.paper_history(Some(run_id), cursor) {
-            for row in &page.markets {
-                markets_seen += 1;
-                let row_attempts = row.attempt_count.parse::<u64>().unwrap_or(0);
-                attempts = attempts.saturating_add(row_attempts);
-                let filled = row
-                    .filled_quantity
-                    .as_deref()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
-                match row.attempt_state.as_deref() {
-                    Some("full") => full_fills += 1,
-                    Some("partial") => partial_fills += 1,
-                    Some("no_fill") => zero_fills += 1,
-                    _ if row.participated && filled == 0 => zero_fills += 1,
-                    _ => {}
-                }
-                if filled > 0 {
-                    markets_traded += 1;
-                    filled_contracts += filled;
-                    if let Some(ref fee_str) = row.fee {
-                        total_fees = total_fees.saturating_add(parse_i64(fee_str));
-                    }
-                    if let Some(ref net_str) = row.settled_net {
-                        let net = parse_i64(net_str);
-                        settled_net_sum = settled_net_sum.saturating_add(net);
-                        if net > 0 {
-                            wins += 1;
-                        } else if net < 0 {
-                            losses += 1;
-                        }
-                    }
-                } else {
-                    *skip_reasons.entry(row.reason.clone()).or_insert(0) += 1;
-                }
-            }
-            cursor = page.next_cursor.and_then(|c| c.parse::<i64>().ok());
-            if cursor.is_none() {
-                break;
-            }
-        }
-    }
-
-    let (control_state, cash, starting, pending) = match latest {
-        Some(run) => (
-            run.control_state,
-            parse_i64(&run.cash),
-            parse_i64(&run.starting_balance),
-            run.daily_risk
-                .map(|r| parse_i64(&r.pending_holdings))
-                .unwrap_or(0),
-        ),
-        None => ("starting".into(), 0, 0, 0),
-    };
-    let decided = wins + losses;
-    let win_rate_pct = (decided > 0).then(|| {
-        let bps = (wins * 10_000) / decided;
-        format!("{}.{:02}", bps / 100, bps % 100)
-    });
+    let m = ledger::score_markets(run, rows);
     let score = StrategyScore {
         slug: entry.slug.clone(),
         name: entry.name.clone(),
         strategy_file: entry.path.display().to_string(),
         mode: "paper",
-        control_state,
-        cash_usd: format_usd_1e8(cash),
-        starting_balance_usd: format_usd_1e8(starting),
-        settled_net_usd: format_usd_1e8(settled_net_sum),
-        pending_holdings_usd: format_usd_1e8(pending),
-        total_fees_usd: format_usd_1e8(total_fees),
-        markets_seen,
-        markets_traded,
-        attempts,
-        full_fills,
-        partial_fills,
-        zero_fills,
-        filled_contracts,
-        wins,
-        losses,
-        win_rate_pct,
-        skip_reasons,
+        control_state: m.control_state,
+        cash_usd: ledger::format_usd_1e8(m.cash),
+        starting_balance_usd: ledger::format_usd_1e8(m.starting_balance),
+        settled_net_usd: ledger::format_usd_1e8(m.settled_net_sum),
+        pending_holdings_usd: ledger::format_usd_1e8(m.pending_holdings),
+        total_fees_usd: ledger::format_usd_1e8(m.total_fees),
+        max_drawdown_usd: ledger::format_usd_1e8(m.max_drawdown),
+        markets_seen: m.markets_seen,
+        markets_traded: m.markets_traded,
+        attempts: m.attempts,
+        full_fills: m.full_fills,
+        partial_fills: m.partial_fills,
+        zero_fills: m.zero_fills,
+        unsettled_markets: m.unsettled_markets,
+        filled_contracts: m.filled_contracts,
+        wins: m.wins,
+        losses: m.losses,
+        win_rate_pct: m.win_rate_pct,
+        skip_reasons: m.skip_reasons,
         error,
     };
-    (settled_net_sum, score)
+    (m.settled_net_sum, score)
+}
+
+pub fn score_engine(
+    entry: &StrategyEntry,
+    engine: &Engine,
+    mut error: Option<String>,
+) -> (i64, StrategyScore) {
+    let latest = match engine.paper_latest() {
+        Ok(run) => run,
+        Err(e) => {
+            error.get_or_insert_with(|| format!("failed to read run state: {}", e.code));
+            None
+        }
+    };
+    let rows = if let Some(ref run) = latest
+        && let Ok(run_id) = run.run_id.parse::<i64>()
+    {
+        match ledger::collect_engine_markets(engine, run_id) {
+            Ok(rows) => rows,
+            Err(err) => {
+                error.get_or_insert(err);
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    score_from_parts(entry, latest.as_ref(), &rows, error)
 }
 
 /// Shared runtime handle for inspecting and controlling a live Strategy Arena (used by CLI and HTTP API).
 pub struct ArenaControl {
     entries: Vec<StrategyEntry>,
+    loaded_catalog: Vec<StrategyDocSummary>,
     engines: Vec<Arc<Engine>>,
     errors: Mutex<Vec<Option<String>>>,
     stop_signal: Arc<AtomicBool>,
     source_snapshot: Option<Arc<dyn Fn() -> Value + Send + Sync>>,
+}
+
+fn build_loaded_catalog(entries: &[StrategyEntry]) -> Vec<StrategyDocSummary> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let json = std::fs::read_to_string(&entry.path).ok()?;
+            let parsed = ValidatedStrategy::parse(&json).ok()?;
+            let sources = parsed
+                .source_requirements()
+                .iter()
+                .map(ledger::format_source_req)
+                .collect();
+            Some(StrategyDocSummary {
+                slug: entry.slug.clone(),
+                name: entry.name.clone(),
+                sources,
+                explanation: parsed.explanation().to_owned(),
+                json,
+            })
+        })
+        .collect()
 }
 
 impl ArenaControl {
@@ -652,8 +540,10 @@ impl ArenaControl {
         source_snapshot: Option<Arc<dyn Fn() -> Value + Send + Sync>>,
     ) -> Self {
         let count = entries.len();
+        let loaded_catalog = build_loaded_catalog(&entries);
         Self {
             entries,
+            loaded_catalog,
             engines,
             errors: Mutex::new(vec![None; count]),
             stop_signal,
@@ -691,6 +581,17 @@ impl ArenaControl {
         }
     }
 
+    pub fn resume_all(&self) {
+        for engine in &self.engines {
+            if let Ok(Some(run)) = engine.paper_latest()
+                && run.control_state == "paused"
+                && let Ok(run_id) = run.run_id.parse::<i64>()
+            {
+                let _ = engine.paper_control(run_id, Control::Resume);
+            }
+        }
+    }
+
     pub fn stop_all(&self) {
         self.stop_signal.store(true, Ordering::SeqCst);
         for engine in &self.engines {
@@ -706,7 +607,7 @@ impl ArenaControl {
         self.source_snapshot
             .as_ref()
             .map(|f| f())
-            .unwrap_or_else(|| serde_json::json!({ "sources": [] }))
+            .unwrap_or_else(|| ledger::disconnected_sources_snapshot(None))
     }
 
     pub fn set_error(&self, idx: usize, err: String) {
@@ -718,25 +619,7 @@ impl ArenaControl {
     }
 
     pub fn strategies_catalog(&self) -> Vec<StrategyDocSummary> {
-        self.entries
-            .iter()
-            .filter_map(|entry| {
-                let json = std::fs::read_to_string(&entry.path).ok()?;
-                let parsed = ValidatedStrategy::parse(&json).ok()?;
-                let sources = parsed
-                    .source_requirements()
-                    .iter()
-                    .map(|r| format!("{:?}.{}.{}", r.source, r.instrument, r.field))
-                    .collect();
-                Some(StrategyDocSummary {
-                    slug: entry.slug.clone(),
-                    name: entry.name.clone(),
-                    sources,
-                    explanation: parsed.explanation().to_owned(),
-                    json,
-                })
-            })
-            .collect()
+        self.loaded_catalog.clone()
     }
 
     pub fn strategy_history(
@@ -790,6 +673,35 @@ pub fn run_arena_with_feed(
     source_snapshot: Option<Arc<dyn Fn() -> Value + Send + Sync>>,
     on_ready: Option<Box<dyn FnOnce(Arc<ArenaControl>) + Send>>,
 ) -> Result<ArenaScorecard, String> {
+    run_arena_inner(
+        workspace,
+        entries,
+        settings_path,
+        upstream,
+        stop_signal,
+        frame_sink,
+        access_refused,
+        source_snapshot,
+        None,
+        on_ready,
+    )
+}
+
+type SourceReconnectFn = Arc<dyn Fn(strategy::Source) -> Result<(), String> + Send + Sync>;
+
+#[allow(clippy::too_many_arguments)]
+fn run_arena_inner(
+    workspace: &Path,
+    entries: Vec<StrategyEntry>,
+    settings_path: &Path,
+    upstream: Observe,
+    stop_signal: Arc<AtomicBool>,
+    frame_sink: Option<FrameSink>,
+    access_refused: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    source_snapshot: Option<Arc<dyn Fn() -> Value + Send + Sync>>,
+    reconnect_source: Option<SourceReconnectFn>,
+    on_ready: Option<Box<dyn FnOnce(Arc<ArenaControl>) + Send>>,
+) -> Result<ArenaScorecard, String> {
     let _lock = WorkspaceLock::acquire(workspace)?;
     let stop_file = workspace.join(ARENA_STOP_FILE);
     if let Err(e) = std::fs::remove_file(&stop_file)
@@ -798,7 +710,11 @@ pub fn run_arena_with_feed(
         return Err(format!("cannot remove {}: {e}", stop_file.display()));
     }
 
-    let mut union_streams = [false; 6];
+    let mut union_streams = if frame_sink.is_some() {
+        [true; 6]
+    } else {
+        [false; 6]
+    };
     for entry in &entries {
         for i in 0..6 {
             union_streams[i] |= entry.streams[i];
@@ -817,13 +733,12 @@ pub fn run_arena_with_feed(
         workspaces.push(dir);
     }
 
-    let control = Arc::new(ArenaControl {
-        entries: entries.clone(),
-        engines: engines.clone(),
-        errors: Mutex::new(vec![None; entries.len()]),
-        stop_signal: stop_signal.clone(),
+    let control = Arc::new(ArenaControl::from_parts(
+        entries.clone(),
+        engines.clone(),
+        stop_signal.clone(),
         source_snapshot,
-    });
+    ));
     if let Some(callback) = on_ready {
         callback(control.clone());
     }
@@ -861,6 +776,7 @@ pub fn run_arena_with_feed(
         let stop = stop_signal.clone();
         let refused = access_refused.clone();
         let control_ref = control.clone();
+        let reconnect = reconnect_source.clone();
         let handle = thread::Builder::new()
             .name(format!("metten-arena-{}", entry.slug))
             .spawn(move || {
@@ -874,29 +790,12 @@ pub fn run_arena_with_feed(
                     &engine_res,
                     &files,
                     &stop,
-                    &mut |_source| Ok(()),
-                    &|| refused(),
-                    &mut |mut req| {
-                        if matches!(&req, Request::Resume { .. }) {
-                            paper::admit_resume(&engine, &mut req);
-                        }
-                        if let Request::Pause { run_id } | Request::StopAfterMarket { run_id } =
-                            &req
-                        {
-                            engine.fence_paper_control(
-                                *run_id,
-                                if matches!(&req, Request::Pause { .. }) {
-                                    Control::Pause
-                                } else {
-                                    Control::StopAfterMarket
-                                },
-                            )?;
-                        }
-                        let mut owner = paper_state
-                            .lock()
-                            .map_err(|_| Failure::new("unconfirmed"))?;
-                        paper::dispatch(engine.clone(), &mut owner, req)
+                    &mut |source| match &reconnect {
+                        Some(cb) => cb(source),
+                        None => Ok(()),
                     },
+                    &|| refused(),
+                    &mut |req| paper::route_request(&engine, &paper_state, req),
                 );
                 let _ = paper::NativePaper::stop_owner(
                     &paper_state,
@@ -908,11 +807,13 @@ pub fn run_arena_with_feed(
                 }
             })
             .map_err(|e| format!("cannot spawn runner for {}: {e}", entry.slug))?;
-        handles.push(handle);
+        handles.push((idx, handle));
     }
 
-    for handle in handles {
-        let _ = handle.join();
+    for (idx, handle) in handles {
+        if handle.join().is_err() {
+            control.set_error(idx, "strategy runner thread panicked".into());
+        }
     }
     watcher_done.store(true, Ordering::SeqCst);
     let _ = watcher.join();
@@ -920,8 +821,11 @@ pub fn run_arena_with_feed(
 
     let scorecard = control.scorecard();
     let scorecard_path = workspace.join("arena-scorecard.json");
-    if let Ok(json) = serde_json::to_string_pretty(&scorecard) {
-        let _ = std::fs::write(scorecard_path, json);
+    let tmp_path = workspace.join(format!("arena-scorecard.{}.tmp", std::process::id()));
+    if let Ok(json) = serde_json::to_string_pretty(&scorecard)
+        && std::fs::write(&tmp_path, json).is_ok()
+    {
+        let _ = std::fs::rename(&tmp_path, &scorecard_path);
     }
     Ok(scorecard)
 }
@@ -931,7 +835,7 @@ pub fn run_live_arena(
     workspace: &Path,
     strategies_dir: &Path,
     settings_path: &Path,
-    feed: &SourceFeed,
+    feed: Arc<SourceFeed>,
     stop_signal: Arc<AtomicBool>,
     frame_sink: Option<FrameSink>,
     on_ready: Option<Box<dyn FnOnce(Arc<ArenaControl>) + Send>>,
@@ -945,13 +849,31 @@ pub fn run_live_arena(
             }
         }
     }
-    for source in required_sources {
-        feed.connect_source(source)?;
+    for source in &required_sources {
+        feed.connect_source(*source)?;
+    }
+    // When recording ticks, connect all remaining public/auxiliary feeds best-effort so future
+    // strategies using BRTI, Coinbase, or Kraken can replay against the captured tape.
+    if frame_sink.is_some() {
+        for extra in [
+            strategy::Source::Brti,
+            strategy::Source::Coinbase,
+            strategy::Source::Kraken,
+        ] {
+            if !required_sources.contains(&extra)
+                && let Err(err) = feed.connect_source(extra)
+            {
+                eprintln!("warning: recording auxiliary feed {extra:?} skipped: {err}");
+            }
+        }
     }
     let upstream = feed.observe();
     let refused = feed.access_refused_fn();
     let snapshot_fn = feed.snapshot_fn();
-    run_arena_with_feed(
+    let reconnect_feed = feed.clone();
+    let reconnect: SourceReconnectFn =
+        Arc::new(move |source| reconnect_feed.connect_source(source));
+    run_arena_inner(
         workspace,
         entries,
         settings_path,
@@ -960,6 +882,7 @@ pub fn run_live_arena(
         frame_sink,
         refused,
         Some(snapshot_fn),
+        Some(reconnect),
         on_ready,
     )
 }
@@ -969,6 +892,7 @@ mod tests {
     use super::*;
     use crate::paper::{FrameMarket, FrameValue};
     use metten_engine::strategy::{Decimal, Side, Source};
+    use std::path::PathBuf;
     use std::sync::atomic::AtomicUsize;
 
     fn temp_workspace(tag: &str) -> PathBuf {

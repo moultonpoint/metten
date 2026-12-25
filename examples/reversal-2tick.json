@@ -1,0 +1,91 @@
+{
+  "format": 2,
+  "name": "Reversal 2-Tick: remembered bid collapse, buy opposite",
+  "inputs": [
+    {
+      "id": "selected_side_bid",
+      "source": "kalshi",
+      "instrument": "current_contract",
+      "field": "bid",
+      "unit": "contract_cents",
+      "side": "selected_side"
+    },
+    {
+      "id": "selected_side_ask",
+      "source": "kalshi",
+      "instrument": "current_contract",
+      "field": "buyable_ask",
+      "unit": "contract_cents",
+      "side": "selected_side"
+    }
+  ],
+  "checkpoints": [
+    {
+      "id": "early_leader",
+      "during": { "start_seconds": 0, "end_seconds": 300 },
+      "remember_side": { "type": "unique_side" },
+      "when": {
+        "type": "compare",
+        "left": { "reference": "selected_side_bid" },
+        "comparison": "at_least",
+        "right": { "value": "65", "unit": "contract_cents" }
+      }
+    },
+    {
+      "id": "reversal_confirmed",
+      "during": { "start_seconds": 0, "end_seconds": 600 },
+      "remember_side": {
+        "type": "checkpoint_side",
+        "checkpoint": "early_leader",
+        "relation": "same"
+      },
+      "when": {
+        "type": "confirmed_updates",
+        "count": 2,
+        "count_input": "selected_side_bid",
+        "condition": {
+          "type": "all",
+          "conditions": [
+            {
+              "type": "after_checkpoint_update",
+              "checkpoint": "early_leader",
+              "count_input": "selected_side_bid"
+            },
+            {
+              "type": "compare",
+              "left": { "reference": "selected_side_bid" },
+              "comparison": "less_than",
+              "right": { "value": "50", "unit": "contract_cents" }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "purchase_options": [
+    {
+      "id": "buy_opposite_reversal",
+      "during": { "start_seconds": 0, "end_seconds": 720 },
+      "side": {
+        "type": "checkpoint_side",
+        "checkpoint": "reversal_confirmed",
+        "relation": "opposite"
+      },
+      "when": {
+        "type": "all",
+        "conditions": [
+          {
+            "type": "checkpoint_reached",
+            "checkpoint": "reversal_confirmed"
+          },
+          {
+            "type": "compare",
+            "left": { "reference": "selected_side_ask" },
+            "comparison": "at_most",
+            "right": { "value": "55", "unit": "contract_cents" }
+          }
+        ]
+      }
+    }
+  ]
+}

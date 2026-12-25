@@ -2721,7 +2721,7 @@ pub struct Evaluator {
     ready_at: Option<u64>,
     checkpoints: std::collections::BTreeMap<String, CheckpointSnapshot>,
     temporal: std::collections::BTreeMap<(String, usize), Temporal>,
-    pending: Option<Pending>,
+    pending: Option<Box<Pending>>,
     stopped: bool,
     failed: bool,
     published: Decision,
@@ -2732,6 +2732,7 @@ pub struct Evaluator {
     samples: std::collections::BTreeMap<(String, usize), ConditionSample>,
     condition_plans: Vec<ConditionPlan>,
     leaf_plans: Vec<LeafPlan>,
+    deadlines_ms: Vec<u64>,
     action_changed: bool,
     wait_for_data_at_open: bool,
     /// Observed paper: every required input was ready at the last evaluation. Rules do not wait
@@ -2741,6 +2742,8 @@ pub struct Evaluator {
     fail_after_mutation: bool,
     #[cfg(test)]
     yield_each_step: bool,
+    #[cfg(test)]
+    disable_quiet_skip: bool,
 }
 impl Evaluator {
     pub fn new(strategy: ValidatedStrategy, context: RunContext) -> Result<Self, RuleError> {
@@ -2762,6 +2765,7 @@ impl Evaluator {
         let condition_plans = condition_plans(&strategy);
         let mut leaf_plans = Vec::new();
         leaf_plans_fn(&strategy.document.purchase_options, &[], &mut leaf_plans);
+        let deadlines_ms = strategy.deadlines();
         let mut evaluator = Self {
             metadata_reservation: 0,
             strategy,
@@ -2797,6 +2801,7 @@ impl Evaluator {
             samples: Default::default(),
             condition_plans,
             leaf_plans,
+            deadlines_ms,
             action_changed: true,
             wait_for_data_at_open: false,
             observed_ready: false,
@@ -2804,6 +2809,8 @@ impl Evaluator {
             fail_after_mutation: false,
             #[cfg(test)]
             yield_each_step: false,
+            #[cfg(test)]
+            disable_quiet_skip: false,
         };
         evaluator.metadata_reservation = evaluator.plan_metadata_bytes();
         if sum_bytes([
@@ -3020,7 +3027,7 @@ impl Evaluator {
             return Err(evidence("resource_limit"));
         }
         self.published.candidate = None;
-        self.pending = Some(Pending {
+        self.pending = Some(Box::new(Pending {
             cleaning: false,
             rejection: None,
             finished: None,
@@ -3060,7 +3067,7 @@ impl Evaluator {
             catalog_raw: self.raw.clone(),
             reserved_series: Vec::new(),
             allocation: AllocationCursor::default(),
-        });
+        }));
         Ok(())
     }
     pub fn process_slice(
@@ -3828,6 +3835,7 @@ impl Evaluator {
             }
             // This is the last work in the slice; the reservation check covers the sweep.
             p.cell_cursor = None;
+            let any_bad_cell = self.raw.iter().any(|r| r.bad_cell);
             for raw in self.raw.iter_mut().inspect(inspect_entry) {
                 self.action_changed |= raw.valid_until == self.frontier.saturating_add(1);
                 raw.covered_previous = !raw.bad_cell
@@ -3844,7 +3852,100 @@ impl Evaluator {
             for series in self.series.iter_mut().inspect(inspect_entry) {
                 series.bad_cell = false;
             }
-            self.frontier += 1;
+            // Provably equivalent quiet-span fast-forward: when no historical series, active
+            // `held_for` timers, bad cells, pending actions, expiries, gaps, coverage edges,
+            // market window edges, or transactions lie inside `(frontier, stop)`, every skipped
+            // millisecond produces identical cell coverage and condition truth.
+            let mut next_frontier = self.frontier + 1;
+            #[cfg(test)]
+            let allow_skip =
+                !self.fail_after_mutation && !self.yield_each_step && !self.disable_quiet_skip;
+            #[cfg(not(test))]
+            let allow_skip = true;
+            if allow_skip
+                && !any_bad_cell
+                && !self.action_changed
+                && self.series.is_empty()
+                && self.ready_at.is_some()
+                && self.frontier > p.initial_frontier
+                && p.batch.coverage.len() <= 32
+                && p.batch.transactions.len() <= 32
+                && self.raw.len() <= 32
+                && self.temporal.values().all(|t| t.since.is_none())
+            {
+                let f = self.frontier;
+                let mut stop = p.batch.target_ms;
+                if let Some(tx) = p.batch.transactions.get(p.transaction_cursor) {
+                    stop = stop.min(tx.at_ms);
+                }
+                for t in &p.batch.transactions {
+                    for change in &t.changes {
+                        if let EvidenceChange::Gap {
+                            start_ms, end_ms, ..
+                        } = change
+                        {
+                            if *start_ms > f {
+                                stop = stop.min(*start_ms);
+                            }
+                            if *end_ms > f {
+                                stop = stop.min(*end_ms);
+                            }
+                        }
+                    }
+                }
+                for fact in &p.batch.coverage {
+                    if fact.start_ms > f {
+                        stop = stop.min(fact.start_ms);
+                    }
+                    if fact.end_ms > f {
+                        stop = stop.min(fact.end_ms);
+                    }
+                }
+                for raw in &self.raw {
+                    if raw.valid_until > f {
+                        let pre = raw.valid_until.saturating_sub(1);
+                        if pre > f {
+                            stop = stop.min(pre);
+                        }
+                        stop = stop.min(raw.valid_until);
+                    }
+                }
+                if let Some(ref m_id) = self.market
+                    && let Some(m) = self.context.markets.iter().find(|m| &m.market_id == m_id)
+                {
+                    if let Ok(close) = u64::try_from(m.close_ms)
+                        && close > f
+                    {
+                        let pre = close.saturating_sub(1);
+                        if pre > f {
+                            stop = stop.min(pre);
+                        }
+                        stop = stop.min(close);
+                    }
+                    for &d_ms in &self.deadlines_ms {
+                        let edge = i128::from(m.open_ms) + i128::from(d_ms);
+                        if edge > i128::from(f)
+                            && let Ok(edge_u64) = u64::try_from(edge)
+                        {
+                            let pre = edge_u64.saturating_sub(1);
+                            if pre > f {
+                                stop = stop.min(pre);
+                            }
+                            stop = stop.min(edge_u64);
+                        }
+                    }
+                }
+                if stop > next_frontier {
+                    let skipped = stop - next_frontier;
+                    for raw in &mut self.raw {
+                        if raw.covered_previous {
+                            raw.covered_cells = raw.covered_cells.saturating_add(skipped);
+                        }
+                    }
+                    next_frontier = stop;
+                }
+            }
+            self.frontier = next_frontier;
             p.gaps_ready = false;
             p.gap_cursor = GapCursor::default();
             p.coverage_ready = false;
@@ -8263,6 +8364,255 @@ mod controlled_failure_tests {
             .code,
             "internal_evaluation_failure"
         );
+    }
+
+    #[test]
+    fn quiet_span_fast_forward_matches_millisecond_oracle_exactly() {
+        let held_strategy = r#"{
+            "format": 2,
+            "name": "Held for with expiry",
+            "inputs": [{
+                "id": "ask",
+                "source": "kalshi",
+                "instrument": "current_contract",
+                "field": "buyable_ask",
+                "unit": "contract_cents",
+                "side": "selected_side"
+            }],
+            "purchase_options": [{
+                "id": "buy_held",
+                "during": { "start_seconds": 10, "end_seconds": 60 },
+                "side": { "type": "fixed", "side": "yes" },
+                "when": {
+                    "type": "held_for",
+                    "duration_seconds": 5,
+                    "condition": {
+                        "type": "compare",
+                        "left": { "reference": "ask" },
+                        "comparison": "at_most",
+                        "right": { "value": "35", "unit": "contract_cents" }
+                    }
+                }
+            }]
+        }"#;
+
+        let make_run = |json: &str, disable_skip: bool| -> (Vec<Decision>, usize) {
+            let strategy = ValidatedStrategy::parse(json).unwrap();
+            let has_bid = strategy
+                .source_requirements()
+                .iter()
+                .any(|r| r.field == "bid");
+            let market = MarketDescriptor {
+                series_id: "btc15m".into(),
+                market_id: "M1".into(),
+                contract_id: "M1-C".into(),
+                open_ms: 1_000,
+                close_ms: 901_000,
+            };
+            let mut bindings = vec![
+                BindingDescriptor {
+                    binding_id: 1,
+                    input_id: strategy
+                        .source_requirements()
+                        .iter()
+                        .find(|r| r.field == "buyable_ask")
+                        .unwrap()
+                        .input_id
+                        .clone(),
+                    scope: BindingScope::Contract {
+                        market_id: "M1".into(),
+                        contract_id: "M1-C".into(),
+                        side: Side::Yes,
+                    },
+                },
+                BindingDescriptor {
+                    binding_id: 2,
+                    input_id: strategy
+                        .source_requirements()
+                        .iter()
+                        .find(|r| r.field == "buyable_ask")
+                        .unwrap()
+                        .input_id
+                        .clone(),
+                    scope: BindingScope::Contract {
+                        market_id: "M1".into(),
+                        contract_id: "M1-C".into(),
+                        side: Side::No,
+                    },
+                },
+            ];
+            if has_bid {
+                bindings.push(BindingDescriptor {
+                    binding_id: 3,
+                    input_id: "selected_side_bid".into(),
+                    scope: BindingScope::Contract {
+                        market_id: "M1".into(),
+                        contract_id: "M1-C".into(),
+                        side: Side::Yes,
+                    },
+                });
+                bindings.push(BindingDescriptor {
+                    binding_id: 4,
+                    input_id: "selected_side_bid".into(),
+                    scope: BindingScope::Contract {
+                        market_id: "M1".into(),
+                        contract_id: "M1-C".into(),
+                        side: Side::No,
+                    },
+                });
+            }
+            let context = RunContext {
+                strategy_version: "v1".into(),
+                run_id: "oracle".into(),
+                go_time: "controlled".into(),
+                series_id: "btc15m".into(),
+                markets: vec![market],
+                bindings,
+            };
+            let mut eval = Evaluator::new(strategy, context).unwrap();
+            eval.disable_quiet_skip = disable_skip;
+            let range = PriceRange {
+                minimum: Decimal::parse("1").unwrap(),
+                maximum: Decimal::parse("99").unwrap(),
+            };
+            let obj = ObjectiveView {
+                market_id: "M1".into(),
+                requested_quantity: 1,
+                confirmed_quantity: 0,
+                locked_side: None,
+                attempt_state: AttemptState::None,
+                safeguards: Safeguards {
+                    allowed: true,
+                    yes: range.clone(),
+                    no: range,
+                },
+            };
+            let cov = |end: u64| -> Vec<CoverageFact> {
+                (1..=if has_bid { 4 } else { 2 })
+                    .map(|id| CoverageFact {
+                        binding_id: id,
+                        start_ms: 0,
+                        end_ms: end,
+                    })
+                    .collect()
+            };
+            let mut tx_num = 1u64;
+            let mut obs = 1u64;
+            let mut next_tx = |at_ms: u64, changes: Vec<EvidenceChange>| {
+                let t = NormalizedTransaction {
+                    number: tx_num,
+                    at_ms,
+                    changes,
+                };
+                tx_num += 1;
+                t
+            };
+            let mut price_changes = |ya: &str, na: &str, yb: &str, nb: &str, until: u64| {
+                let mut ch = vec![
+                    EvidenceChange::Observation {
+                        binding_id: 1,
+                        observation_number: obs,
+                        value: Decimal::parse(ya).unwrap(),
+                    },
+                    EvidenceChange::Validity {
+                        binding_id: 1,
+                        valid_until_ms: until,
+                        reason: None,
+                    },
+                    EvidenceChange::Observation {
+                        binding_id: 2,
+                        observation_number: obs,
+                        value: Decimal::parse(na).unwrap(),
+                    },
+                    EvidenceChange::Validity {
+                        binding_id: 2,
+                        valid_until_ms: until,
+                        reason: None,
+                    },
+                ];
+                if has_bid {
+                    ch.push(EvidenceChange::Observation {
+                        binding_id: 3,
+                        observation_number: obs,
+                        value: Decimal::parse(yb).unwrap(),
+                    });
+                    ch.push(EvidenceChange::Validity {
+                        binding_id: 3,
+                        valid_until_ms: until,
+                        reason: None,
+                    });
+                    ch.push(EvidenceChange::Observation {
+                        binding_id: 4,
+                        observation_number: obs,
+                        value: Decimal::parse(nb).unwrap(),
+                    });
+                    ch.push(EvidenceChange::Validity {
+                        binding_id: 4,
+                        valid_until_ms: until,
+                        reason: None,
+                    });
+                }
+                obs += 1;
+                ch
+            };
+            let txs = vec![
+                next_tx(
+                    1_000,
+                    vec![EvidenceChange::MarketBoundary {
+                        market_id: "M1".into(),
+                    }],
+                ),
+                next_tx(5_000, price_changes("30", "72", "28", "70", 40_000)),
+                // Expiry boundary test around 40_000, fresh quote at 45_000, then reversal ticks
+                next_tx(45_000, price_changes("52", "50", "50", "48", 90_000)),
+                next_tx(62_000, price_changes("28", "74", "52", "46", 125_000)),
+            ];
+            eval.begin(AdvanceBatch {
+                received_through_ms: 70_000,
+                target_ms: 70_000,
+                transactions: txs,
+                coverage: cov(70_000),
+                current_admission: Admission::Allowed,
+            })
+            .unwrap();
+
+            let mut decisions = Vec::new();
+            let mut slices = 0usize;
+            loop {
+                slices += 1;
+                match eval.process_slice_until_actionable(SliceControl::Continue, Some(obj.clone()))
+                {
+                    SliceResult::Pending { .. } => {}
+                    SliceResult::Actionable(d) => decisions.push(d),
+                    SliceResult::Complete(d) => {
+                        decisions.push(d);
+                        break;
+                    }
+                    other => panic!("unexpected slice result: {other:?}"),
+                }
+            }
+            (decisions, slices)
+        };
+
+        for (json, min_ratio) in [
+            (include_str!("../../../examples/learning.json"), 20usize),
+            (
+                include_str!("../../../examples/reversal-2tick.json"),
+                20usize,
+            ),
+            (held_strategy, 2usize),
+        ] {
+            let (oracle_decisions, oracle_slices) = make_run(json, true);
+            let (fast_decisions, fast_slices) = make_run(json, false);
+            assert_eq!(
+                fast_decisions, oracle_decisions,
+                "quiet-span fast-forward must match 1ms oracle bit-for-bit"
+            );
+            assert!(
+                fast_slices * min_ratio < oracle_slices,
+                "expected >{min_ratio}x fewer slices (fast={fast_slices}, oracle={oracle_slices})"
+            );
+        }
     }
 }
 

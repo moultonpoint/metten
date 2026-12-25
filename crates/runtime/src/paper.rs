@@ -270,6 +270,33 @@ pub fn admit_resume(engine: &Engine, request: &mut Request) {
     }
 }
 
+/// Shared paper-request seam used by both `ContainerSession` and parallel Strategy Arena runners:
+/// admits resume generation, fences pause/stop immediately before taking the playback lock, and
+/// dispatches through `NativePaper`.
+pub fn route_request(
+    engine: &Arc<Engine>,
+    paper_state: &Mutex<NativePaper>,
+    mut request: Request,
+) -> Result<Value, Failure> {
+    if matches!(&request, Request::Resume { .. }) {
+        admit_resume(engine, &mut request);
+    }
+    if let Request::Pause { run_id } | Request::StopAfterMarket { run_id } = &request {
+        engine.fence_paper_control(
+            *run_id,
+            if matches!(&request, Request::Pause { .. }) {
+                Control::Pause
+            } else {
+                Control::StopAfterMarket
+            },
+        )?;
+    }
+    let mut owner = paper_state
+        .lock()
+        .map_err(|_| Failure::new("unconfirmed"))?;
+    dispatch(engine.clone(), &mut owner, request)
+}
+
 pub fn dispatch(
     engine: Arc<Engine>,
     state: &mut NativePaper,
@@ -784,16 +811,7 @@ struct Observed {
     reader: Option<Arc<crate::providers::PaperReader>>,
 }
 fn stream(r: &strategy::SourceRequirement) -> usize {
-    (match (r.source, r.field.as_str()) {
-        (strategy::Source::Kalshi, _) if r.instrument == "current_market" => {
-            source::Stream::Metadata
-        }
-        (strategy::Source::Kalshi, "last_trade") => source::Stream::Trades,
-        (strategy::Source::Kalshi, _) => source::Stream::Book,
-        (strategy::Source::Brti, _) => source::Stream::Brti,
-        (strategy::Source::Coinbase, _) => source::Stream::Coinbase,
-        (strategy::Source::Kraken, _) => source::Stream::Kraken,
-    }) as usize
+    crate::ledger::stream_for_requirement(r)
 }
 
 /// Checks Go eligibility against one observed `Frame` using the exact same rules for live observed
@@ -916,8 +934,10 @@ pub(crate) fn replay_observed_frames(
     observed.step(&mut driver, first, &stop)?;
 
     let mut replayed = 1usize;
-    for frame in &frames[go_idx + 1..] {
+    let mut stop_at_idx = frames.len();
+    for (offset, frame) in frames[go_idx + 1..].iter().enumerate() {
         if driver.summary.control_state == "stopped" {
+            stop_at_idx = go_idx + 1 + offset;
             break;
         }
         if frame.deferred {
@@ -925,6 +945,32 @@ pub(crate) fn replay_observed_frames(
         }
         observed.step(&mut driver, frame.clone_payload(), &stop)?;
         replayed += 1;
+    }
+
+    // If the run stopped early (e.g., daily loss limit or profit target) while a filled holding
+    // was still open, settle any matching final results recorded later in the tape.
+    if driver.summary.control_state == "stopped"
+        && stop_at_idx < frames.len()
+        && let Ok(run_id) = positive_id(&driver.summary.run_id)
+    {
+        for frame in &frames[stop_at_idx..] {
+            if frame.deferred || frame.results.is_empty() {
+                continue;
+            }
+            let Ok(pending) = engine.paper_unsettled(run_id, i64::MAX, None) else {
+                break;
+            };
+            if pending.is_empty() {
+                break;
+            }
+            let at = frame.now_utc.saturating_sub(observed.go_utc).max(0) as u64;
+            let entries = settlements(&pending, &frame.results, at, observed.go_utc);
+            if !entries.is_empty()
+                && let Ok(updated) = engine.paper_check_settlement_with(run_id, entries)
+            {
+                driver.summary = updated.summary;
+            }
+        }
     }
 
     Ok((driver.summary, replayed))

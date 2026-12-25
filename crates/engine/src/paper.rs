@@ -183,6 +183,13 @@ pub struct Order {
 /// The execution venue. The engine sends each client order id at most once, only after its
 /// dispatch marker commits, and never relies on the venue to deduplicate a repeat.
 pub trait Venue: Send {
+    /// Whether this venue executes against a real external exchange orderbook where actual fill
+    /// size, price improvement, and exchange-reported fees may differ from the pre-trade local
+    /// book snapshot (while remaining strictly bounded by requested quantity, limit price, and
+    /// committed cash reservation). Defaults to `false` for deterministic paper simulation.
+    fn is_exchange(&self) -> bool {
+        false
+    }
     /// Executes one IOC. `None` means no reply: the order may or may not have been accepted.
     fn submit(&mut self, order: &Order) -> Option<Fill>;
     /// The venue's durable record of one order. `None` covers not found, incomplete or
@@ -453,8 +460,18 @@ pub(crate) fn reconcile(
             continue;
         };
         let mut recorder = lock(store)?;
-        let result = if reported == order {
-            recorder.paper_finish_attempt(run, attempt, Some(fill))
+        let exchange = venue.is_exchange();
+        let identity_matches = if exchange {
+            reported.client_order_id == order.client_order_id
+                && reported.source_market_id == order.source_market_id
+                && reported.side == order.side
+                && reported.quantity == order.quantity
+                && reported.price == order.price
+        } else {
+            reported == order
+        };
+        let result = if identity_matches {
+            recorder.paper_finish_attempt_mode(run, attempt, Some(fill), exchange)
         } else {
             Err(Failure::new("input_conflict"))
         };
@@ -1699,14 +1716,16 @@ impl Run {
                                         self.live_funds = None;
                                         drop(f);
                                         drop(recorder);
+                                        let exchange = venue.is_exchange();
                                         let reply = venue.submit(&order);
                                         recorder = lock(store)?;
                                         match reply {
                                             Some(fill) => {
-                                                let result = recorder.paper_finish_attempt(
+                                                let result = recorder.paper_finish_attempt_mode(
                                                     self.id,
                                                     attempt,
                                                     Some(fill),
+                                                    exchange,
                                                 );
                                                 conflict(&mut recorder, self.id, attempt, result)?
                                             }

@@ -2,12 +2,16 @@
 
 use metten_engine::ValidatedStrategy;
 use metten_runtime::{
-    ContainerSession, paper, provider_credential::FileEnvStore, providers::Environment,
+    ContainerSession, SourceFeed, arena, paper, provider_credential::FileEnvStore,
+    providers::Environment,
 };
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 static SHUTDOWN_SIGNAL: AtomicBool = AtomicBool::new(false);
@@ -36,6 +40,7 @@ fn usage() -> &'static str {
 Usage:\n\
   metten paper-run <strategy.json> <settings.json>\n\
   metten --paper-run <strategy.json> <settings.json>\n\
+  metten arena <strategies-dir> <settings.json>\n\
   metten validate <strategy.json>\n\
   metten check\n\
   metten --paper-check <empty-workspace-dir>\n\
@@ -147,6 +152,58 @@ fn paper_run_command(strategy: PathBuf, settings: PathBuf) -> Result<(), String>
     }
 }
 
+fn arena_command(strategies_dir: PathBuf, settings: PathBuf) -> Result<(), String> {
+    install_signal_handlers();
+    let workspace = workspace_dir();
+    let env = environment()?;
+    let feed = SourceFeed::open(env, FileEnvStore::from_env())?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let bridge_stop = stop.clone();
+    let bridge_done = Arc::new(AtomicBool::new(false));
+    let bridge_done_flag = bridge_done.clone();
+    let signal_bridge = std::thread::spawn(move || {
+        while !bridge_done_flag.load(Ordering::SeqCst) {
+            if SHUTDOWN_SIGNAL.load(Ordering::SeqCst) {
+                bridge_stop.store(true, Ordering::SeqCst);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    });
+    let arena_result = arena::run_live_arena(
+        &workspace,
+        &strategies_dir,
+        &settings,
+        &feed,
+        stop,
+        None,
+        None,
+    );
+    bridge_done.store(true, Ordering::SeqCst);
+    let _ = signal_bridge.join();
+    let shutdown_result = feed.shutdown();
+    match (arena_result, shutdown_result) {
+        (Ok(scorecard), Ok(())) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&scorecard).unwrap_or_default()
+            );
+            Ok(())
+        }
+        (Ok(scorecard), Err(shutdown_err)) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&scorecard).unwrap_or_default()
+            );
+            Err(format!("shutdown failed: {shutdown_err}"))
+        }
+        (Err(arena_err), Ok(())) => Err(arena_err),
+        (Err(arena_err), Err(shutdown_err)) => {
+            Err(format!("{arena_err}; shutdown also failed: {shutdown_err}"))
+        }
+    }
+}
+
 fn self_check_command() -> Result<(), String> {
     let dir = std::env::temp_dir().join(format!(
         "metten-self-check-{}-{}",
@@ -194,6 +251,12 @@ fn main() {
                 paper_run_command(PathBuf::from(strategy), PathBuf::from(settings))
             }
             _ => Err("usage: metten paper-run <strategy.json> <settings.json>".into()),
+        },
+        Some("arena") => match args.as_slice() {
+            [_, strategies_dir, settings] => {
+                arena_command(PathBuf::from(strategies_dir), PathBuf::from(settings))
+            }
+            _ => Err("usage: metten arena <strategies-dir> <settings.json>".into()),
         },
         Some("validate") => match args.as_slice() {
             [_, strategy] => validate_command(Path::new(strategy)),

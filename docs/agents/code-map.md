@@ -13,7 +13,8 @@ Use this map to find a change's entry point, boundaries, and existing tests.
 | Live provider adapters (Kalshi, BRTI, Coinbase, Kraken) & transport | `crates/runtime/src/providers/{kalshi,coinbase,kraken,discovery,signing,transport,source,budget,memory,wire}.rs` | `crates/runtime/src/providers/tests.rs` and inline module tests |
 | Mounted-file/env Kalshi credentials | [crates/runtime/src/provider_credential.rs](../../crates/runtime/src/provider_credential.rs) | Inline tests in `provider_credential.rs` |
 | Observed paper driver, restart loop, controlled check | [crates/runtime/src/paper.rs](../../crates/runtime/src/paper.rs), [crates/runtime/src/lib.rs](../../crates/runtime/src/lib.rs) | Inline tests in `paper.rs`; [scripts/verify-paper.py](../../scripts/verify-paper.py) |
-| Linux container CLI daemon (`paper-run`, `validate`, `check`) | [crates/metten/src/main.rs](../../crates/metten/src/main.rs) | `scripts/verify-paper.py`, [Dockerfile](../../Dockerfile), [docker-compose.yml](../../docker-compose.yml) |
+| Parallel Strategy Arena & shared feed fan-out | [crates/runtime/src/arena.rs](../../crates/runtime/src/arena.rs) | Inline `arena::tests` (fan-out, overflow isolation, parallel accounting, workspace lock) |
+| Linux container CLI daemon (`paper-run`, `arena`, `validate`, `check`) | [crates/metten/src/main.rs](../../crates/metten/src/main.rs) | `scripts/verify-paper.py`, [Dockerfile](../../Dockerfile), [docker-compose.yml](../../docker-compose.yml) |
 | CI & verification helpers | [.github/workflows/checks.yml](../../.github/workflows/checks.yml), [.github/workflows/codeql.yml](../../.github/workflows/codeql.yml), [scripts/check-staged.py](../../scripts/check-staged.py) | `tests/{check-staged.test.py,paper-runner.test.py,examples.test.mjs}` |
 
 ## Key symbols in `crates/engine/src/strategy.rs`

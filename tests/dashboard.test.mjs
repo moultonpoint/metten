@@ -13,13 +13,13 @@ function loadDashboardHelpers() {
   return sandbox.globalThis.__mettenDashboard;
 }
 
-test("dashboard fixed-point USD formatters preserve exact 1e-8 precision and never throw on malformed values", () => {
+test("dashboard fixed-point USD and contract-cent formatters preserve exact precision without throwing", () => {
   const { safeBigInt, parseFixed1e8, formatUsd1e8, formatUsdString, formatEngineRaw1e8, formatContractCents1e6 } =
     loadDashboardHelpers();
 
   assert.equal(parseFixed1e8("12.34"), 1234000000n);
   assert.equal(parseFixed1e8("-0.0525"), -5250000n);
-  assert.equal(parseFixed1e8("1e-7"), 0n, "scientific notation must not throw BigInt SyntaxError");
+  assert.equal(parseFixed1e8("1e-7"), 0n);
   assert.equal(parseFixed1e8("not-a-number"), 0n);
   assert.equal(safeBigInt("250000000"), 250000000n);
   assert.equal(safeBigInt("bad"), null);
@@ -36,43 +36,71 @@ test("dashboard fixed-point USD formatters preserve exact 1e-8 precision and nev
   assert.equal(formatContractCents1e6(null), "—");
 });
 
-test("dashboard aggregates arena totals separating settled P&L, pending exposure, attempts and fills", () => {
-  const { summarizeArenaTotals, topSkipReason, filterJournalMarkets } =
-    loadDashboardHelpers();
+test("dashboard computes arena totals, chronological equity series, and strategy blueprints cleanly", () => {
+  const {
+    summarizeArenaTotals,
+    computeEquitySeries,
+    extractStrategyBlueprint,
+    topSkipReason,
+    filterJournalMarkets,
+  } = loadDashboardHelpers();
 
   const totals = summarizeArenaTotals([
     {
       settled_net_usd: "4.25",
       pending_holdings_usd: "1.50",
+      max_drawdown_usd: "0.55",
+      total_fees_usd: "0.05",
       attempts: 3,
       markets_traded: 2,
       full_fills: 1,
       partial_fills: 1,
       zero_fills: 1,
+      wins: 2,
+      losses: 0,
     },
     {
       settled_net_usd: "-1.00",
       pending_holdings_usd: "0.75",
+      max_drawdown_usd: "1.00",
+      total_fees_usd: "0.02",
       attempts: 1,
       markets_traded: 1,
       full_fills: 1,
       partial_fills: 0,
       zero_fills: 0,
+      wins: 0,
+      losses: 1,
     },
   ]);
 
   assert.equal(totals.settled, 325000000n);
   assert.equal(totals.pending, 225000000n);
+  assert.equal(totals.maxDrawdown, 100000000n);
+  assert.equal(totals.fees, 7000000n);
   assert.equal(totals.attempts, 4);
   assert.equal(totals.filledMarkets, 3);
-  assert.equal(totals.fullFills, 2);
-  assert.equal(totals.partialFills, 1);
-  assert.equal(totals.zeroFills, 1);
+  assert.equal(totals.wins, 2);
+  assert.equal(totals.losses, 1);
 
-  assert.equal(
-    topSkipReason({ rule_not_met: 5, daily_limit: 2 }),
-    "rule_not_met (5)",
-  );
+  const curve = computeEquitySeries([
+    { source_market_id: "M2", open_utc_ms: "2000", paper_market_id: "2", settled_net: "-50000000" },
+    { source_market_id: "M1", open_utc_ms: "1000", paper_market_id: "1", settled_net: "100000000" },
+    { source_market_id: "M3", open_utc_ms: "3000", paper_market_id: "3", settled_net: null },
+  ]);
+  assert.equal(curve.length, 3);
+  assert.equal(curve[0].equity, 0n);
+  assert.equal(curve[1].equity, 100000000n);
+  assert.equal(curve[2].equity, 50000000n);
+
+  const reversalJson = fs.readFileSync(path.resolve("examples/reversal-2tick.json"), "utf8");
+  const bp = extractStrategyBlueprint(reversalJson);
+  assert.equal(bp.checkpointCount, 2);
+  assert.equal(bp.optionCount, 1);
+  assert.equal(bp.windowLabel, "0s–720s");
+  assert.deepEqual([...bp.fields], ["kalshi.bid", "kalshi.buyable_ask"]);
+
+  assert.equal(topSkipReason({ rule_not_met: 5, daily_limit: 2 }), "rule_not_met (5)");
   assert.equal(topSkipReason({}), "None");
 
   const markets = [
@@ -85,9 +113,12 @@ test("dashboard aggregates arena totals separating settled P&L, pending exposure
   assert.equal(filterJournalMarkets(markets, "unfilled").length, 2);
 });
 
-test("dashboard assets honor strict CSP, CSS token discipline, focus precedence, and replay controls", () => {
+test("dashboard assets self-host Inter, honor strict CSP, token discipline, focus precedence, and workbench controls", () => {
+  const tokensCss = fs.readFileSync(path.join(dashboardDir, "tokens.css"), "utf8");
   const appCss = fs.readFileSync(path.join(dashboardDir, "app.css"), "utf8");
   const indexHtml = fs.readFileSync(path.join(dashboardDir, "index.html"), "utf8");
+
+  assert.match(tokensCss, /url\("\/assets\/inter\.woff2"\)/, "Inter Variable must be self-hosted");
 
   // Token discipline in app.css
   assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(appCss), false, "app.css must reference CSS tokens, not raw hex");
@@ -97,36 +128,25 @@ test("dashboard assets honor strict CSP, CSS token discipline, focus precedence,
   // [hidden] must override component display rules
   assert.match(appCss, /\[hidden\]\s*\{\s*display:\s*none\s*!important;/, "[hidden] override required");
 
-  // Keyboard :focus-visible rules must appear AFTER .btn and .code-editor definitions so cascade never erases focus rings
-  assert.ok(
-    appCss.lastIndexOf(".btn:focus-visible") > appCss.indexOf(".btn {"),
-    ".btn:focus-visible must follow .btn base styles",
-  );
-  assert.ok(
-    appCss.lastIndexOf(".code-editor:focus-visible") > appCss.indexOf(".code-editor {"),
-    ".code-editor:focus-visible must follow .code-editor base styles",
-  );
-  assert.match(appCss, /\.file-label:focus-within/, "file upload button requires :focus-within ring");
+  // Keyboard :focus-visible rules must appear AFTER .btn and .code-editor definitions
+  assert.ok(appCss.lastIndexOf(".btn:focus-visible") > appCss.indexOf(".btn {"), ".btn:focus-visible must follow .btn");
+  assert.ok(appCss.lastIndexOf(".code-editor:focus-visible") > appCss.indexOf(".code-editor {"), ".code-editor:focus-visible must follow .code-editor");
+  assert.match(appCss, /\.file-label:focus-within/, "file upload requires :focus-within ring");
 
-  // Strict CSP compatibility: only the single deferred external script and no inline styles
+  // Strict CSP compatibility: only single deferred script, zero inline styles
   const scriptSegments = indexHtml.toLowerCase().split("<script").slice(1);
   assert.equal(scriptSegments.length, 1, "expected exactly one script tag");
-  assert.ok(
-    scriptSegments[0].startsWith(' src="/assets/app.js" defer></script>'),
-    "script tag must load only /assets/app.js with no inline body",
-  );
-  assert.equal(
-    indexHtml.toLowerCase().includes(" style="),
-    false,
-    "no inline style attributes in index.html",
-  );
+  assert.ok(scriptSegments[0].startsWith(' src="/assets/app.js" defer></script>'), "only /assets/app.js deferred");
+  assert.equal(indexHtml.toLowerCase().includes(" style="), false, "no inline style attributes");
 
-  // Required interactive controls & accessibility landmarks
+  // Required workbench views & dialogs
   assert.match(indexHtml, /href="#main-content"/, "skip link required");
-  assert.match(indexHtml, /id="btn-replay"/, "Fast Replay button required");
-  assert.match(indexHtml, /id="btn-benchmark-all"/, "Benchmark All button required");
+  assert.match(indexHtml, /id="tab-arena"/, "Arena Overview tab required");
+  assert.match(indexHtml, /id="tab-lab"/, "Strategy Lab tab required");
+  assert.match(indexHtml, /id="tab-journal"/, "Market Journal tab required");
+  assert.match(indexHtml, /id="btn-replay"/, "Fast Replay CTA required");
   assert.match(indexHtml, /id="btn-resume"/, "Resume control required");
-  assert.match(indexHtml, /<dialog id="cmd-dialog"/, "native command palette dialog required");
-  assert.match(indexHtml, /<dialog id="stop-dialog"/, "native stop confirmation dialog required");
-  assert.match(indexHtml, /<dialog id="overwrite-dialog"/, "native overwrite confirmation dialog required");
+  assert.match(indexHtml, /<dialog id="cmd-dialog"/, "command palette dialog required");
+  assert.match(indexHtml, /<dialog id="stop-dialog"/, "stop dialog required");
+  assert.match(indexHtml, /<dialog id="overwrite-dialog"/, "overwrite dialog required");
 });

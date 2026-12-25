@@ -12,6 +12,7 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
 COPY examples ./examples
 COPY assets/brand/exports/svg ./assets/brand/exports/svg
+COPY assets/fonts ./assets/fonts
 
 RUN cargo build --release --locked -p metten
 

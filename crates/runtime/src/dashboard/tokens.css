@@ -1,79 +1,79 @@
-/* Metten Strategy Arena Dashboard — Cobalt Workbench Design Tokens */
+/* Metten Trading Workbench — Design Tokens (Inter Variable · Cobalt · Ink · Chalk) */
+
+@font-face {
+  font-family: "Inter";
+  src: url("/assets/inter.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
 
 :root {
   color-scheme: light dark;
 
-  /* Cool engineered Cobalt paper & ink (hue ~252–264, never pure #fff / #000) */
-  --color-chalk: #F1EFE8;
-  --color-paper: oklch(98.5% 0.004 252);
-  --color-paper-2: oklch(96.2% 0.006 252);
-  --color-paper-3: oklch(93.4% 0.009 254);
-  --color-rule: oklch(86% 0.011 254);
-  --color-rule-2: oklch(62% 0.015 256);
-  --color-ink: oklch(18.5% 0.018 258);
-  --color-ink-2: oklch(33% 0.016 258);
-  --color-muted: oklch(43% 0.014 256);
+  /* Brand constants */
+  --brand-cobalt: #304FFF;
+  --brand-ink: #15171C;
+  --brand-chalk: #F1EFE8;
 
-  /* Electric Cobalt brand signal (Metten #304FFF in OKLCH) */
-  --color-accent: oklch(53% 0.24 264);
-  --color-accent-hover: oklch(46% 0.245 264);
-  --color-accent-soft: oklch(94.5% 0.032 264);
-  --color-accent-ink: oklch(98.5% 0.004 252);
-  --color-focus: oklch(53% 0.24 264);
-  --color-tap-highlight: oklch(53% 0.24 264 / 0.16);
-  --color-backdrop: oklch(14% 0.02 258 / 0.56);
+  /* Light workspace palette — cohesive daylight studio surfaces */
+  --bg-canvas: oklch(96.8% 0.004 252);
+  --bg-sidebar: oklch(95.2% 0.006 254);
+  --bg-surface: oklch(99.4% 0.002 252);
+  --bg-elevated: oklch(97.6% 0.005 252);
+  --bg-hover: oklch(94.4% 0.008 254);
+  --bg-code: oklch(97.4% 0.005 254);
+  --bg-code-gutter: oklch(94.8% 0.007 254);
 
-  /* Signature dark graphite showcase band (always dark across themes) */
-  --color-graphite: oklch(16.5% 0.016 258);
-  --color-graphite-2: oklch(20.5% 0.018 258);
-  --color-graphite-3: oklch(25% 0.019 258);
-  --color-graphite-rule: oklch(46% 0.016 258);
-  --color-graphite-divider: oklch(31% 0.016 258);
-  --color-graphite-ink: var(--color-chalk);
-  --color-graphite-ink-2: oklch(84% 0.01 255);
-  --color-graphite-muted: oklch(72% 0.012 256);
-  --color-graphite-placeholder: oklch(64% 0.012 256);
-  --color-graphite-focus: oklch(74% 0.19 264);
-  --color-graphite-badge-bg: oklch(24% 0.018 258);
-  --color-graphite-badge-border: oklch(42% 0.016 258);
-  --color-graphite-accent: oklch(73% 0.19 264);
-  --color-graphite-accent-bg: oklch(25% 0.065 264);
-  --color-graphite-accent-border: oklch(46% 0.13 264);
-  --color-graphite-gain: oklch(77% 0.14 154);
-  --color-graphite-gain-bg: oklch(23% 0.045 154);
-  --color-graphite-gain-border: oklch(41% 0.08 154);
-  --color-graphite-warn: oklch(80% 0.13 78);
-  --color-graphite-warn-bg: oklch(25% 0.045 78);
-  --color-graphite-warn-border: oklch(44% 0.08 78);
-  --color-graphite-loss: oklch(76% 0.165 25);
-  --color-graphite-error-border: oklch(46% 0.115 25);
-  --color-graphite-error-bg: oklch(23% 0.048 25);
-  --color-graphite-error-ink: oklch(87% 0.08 25);
+  --border-subtle: oklch(88% 0.009 254);
+  --border-strong: oklch(64% 0.014 256);
 
-  /* Operational status semantics (always paired with icon + text label) */
-  --color-gain: oklch(42% 0.145 154);
-  --color-gain-bg: oklch(94.5% 0.03 154);
-  --color-gain-border: oklch(70% 0.085 154);
-  --color-loss: oklch(47% 0.19 25);
-  --color-loss-bg: oklch(95.5% 0.028 25);
-  --color-loss-border: oklch(71% 0.09 25);
-  --color-warn: oklch(46% 0.135 68);
-  --color-warn-bg: oklch(95.5% 0.035 80);
-  --color-warn-border: oklch(72% 0.09 75);
+  --text-primary: oklch(17.5% 0.015 260);
+  --text-secondary: oklch(34% 0.015 258);
+  --text-muted: oklch(46% 0.014 256);
+  --text-placeholder: oklch(50% 0.012 256);
 
-  /* Typography — local-first geometric sans, Inter body, monospace readouts */
-  --font-display: "Space Grotesk", "Avenir Next", "Segoe UI", ui-sans-serif, sans-serif;
-  --font-body: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", ui-sans-serif, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  /* Accent & focus */
+  --accent: oklch(52% 0.245 264);
+  --accent-hover: oklch(46% 0.245 264);
+  --btn-primary-hover: oklch(44% 0.245 264);
+  --accent-soft: oklch(94.5% 0.032 264);
+  --accent-border: oklch(76% 0.11 264);
+  --accent-ink: oklch(99% 0.003 252);
+  --focus-ring: oklch(52% 0.245 264);
+  --tap-highlight: oklch(52% 0.245 264 / 0.14);
+  --backdrop: oklch(14% 0.02 258 / 0.56);
 
-  /* Major-third type scale */
+  /* Semantic trading states */
+  --gain: oklch(43% 0.15 154);
+  --gain-bg: oklch(95% 0.028 154);
+  --gain-border: oklch(72% 0.085 154);
+  --gain-fill: oklch(52% 0.16 154 / 0.14);
+
+  --loss: oklch(48% 0.19 25);
+  --loss-bg: oklch(95.5% 0.026 25);
+  --loss-border: oklch(73% 0.085 25);
+  --loss-fill: oklch(55% 0.19 25 / 0.13);
+
+  --warn: oklch(47% 0.135 68);
+  --warn-bg: oklch(95.5% 0.035 80);
+  --warn-border: oklch(73% 0.085 75);
+
+  --chart-grid: oklch(89% 0.008 254);
+  --chart-zero: oklch(68% 0.012 256);
+
+  /* Typography — single cohesive Inter family + monospace for code/tickers/nums */
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", ui-sans-serif, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+
+  /* Fixed rem scale for Operate mode (1.15–1.2 tight hierarchy) */
+  --text-2xs: 0.6875rem;
   --text-xs: 0.75rem;
-  --text-sm: 0.875rem;
-  --text-base: 1rem;
-  --text-md: 1.125rem;
-  --text-lg: 1.375rem;
-  --text-xl: 1.75rem;
-  --text-2xl: 2.125rem;
+  --text-sm: 0.8125rem;
+  --text-base: 0.875rem;
+  --text-md: 1rem;
+  --text-lg: 1.1875rem;
+  --text-xl: 1.5rem;
 
   /* 4pt spacing scale */
   --space-1: 4px;
@@ -82,94 +82,108 @@
   --space-4: 16px;
   --space-5: 20px;
   --space-6: 24px;
-  --space-7: 28px;
   --space-8: 32px;
-  --space-10: 40px;
-  --space-12: 48px;
 
-  /* Tight ruler-drawn Cobalt radii */
-  --radius-sm: 4px;
-  --radius-md: 6px;
-  --radius-lg: 10px;
+  /* Crisp institutional radii */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
 
-  /* Motion — explicit named easings only, zero bounce */
+  /* Motion — fast, functional state transitions only */
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
-  --ease-in: cubic-bezier(0.7, 0, 0.84, 0);
-  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
   --dur-fast: 140ms;
-  --dur-base: 220ms;
+  --dur-base: 200ms;
 
-  --shadow-subtle: 0 1px 2px oklch(19% 0.018 258 / 0.06);
-  --shadow-dialog: 0 20px 50px oklch(14% 0.02 258 / 0.28);
+  --shadow-tab: 0 1px 2px oklch(12% 0.02 260 / 0.12);
+  --shadow-dialog: 0 24px 56px oklch(12% 0.02 260 / 0.32);
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --color-paper: oklch(14.5% 0.014 258);
-    --color-paper-2: oklch(18% 0.016 258);
-    --color-paper-3: oklch(21.5% 0.017 258);
-    --color-rule: oklch(28% 0.015 258);
-    --color-rule-2: oklch(50% 0.016 258);
-    --color-ink: var(--color-chalk);
-    --color-ink-2: oklch(82% 0.01 255);
-    --color-muted: oklch(68% 0.012 256);
+    --bg-canvas: oklch(12.8% 0.013 260);
+    --bg-sidebar: oklch(14.8% 0.014 260);
+    --bg-surface: oklch(16.6% 0.015 260);
+    --bg-elevated: oklch(20.2% 0.017 260);
+    --bg-hover: oklch(23.5% 0.018 260);
+    --bg-code: oklch(13.5% 0.013 260);
+    --bg-code-gutter: oklch(15.2% 0.014 260);
 
-    --color-accent: oklch(66% 0.205 264);
-    --color-accent-hover: oklch(72% 0.195 264);
-    --color-accent-soft: oklch(23% 0.055 264);
-    --color-accent-ink: oklch(14.5% 0.014 258);
-    --color-focus: oklch(74% 0.19 264);
+    --border-subtle: oklch(25.5% 0.015 260);
+    --border-strong: oklch(46% 0.016 258);
 
-    --color-graphite: oklch(11.5% 0.013 258);
-    --color-graphite-2: oklch(15.5% 0.015 258);
-    --color-graphite-3: oklch(20% 0.017 258);
-    --color-graphite-rule: oklch(46% 0.016 258);
-    --color-graphite-divider: oklch(27% 0.015 258);
+    --text-primary: var(--brand-chalk);
+    --text-secondary: oklch(83% 0.01 256);
+    --text-muted: oklch(69% 0.012 256);
+    --text-placeholder: oklch(61% 0.012 256);
 
-    --color-gain: oklch(74% 0.145 154);
-    --color-gain-bg: oklch(22% 0.042 154);
-    --color-gain-border: oklch(40% 0.08 154);
-    --color-loss: oklch(72% 0.165 25);
-    --color-loss-bg: oklch(23% 0.048 25);
-    --color-loss-border: oklch(42% 0.09 25);
-    --color-warn: oklch(78% 0.13 78);
-    --color-warn-bg: oklch(24% 0.045 78);
-    --color-warn-border: oklch(44% 0.085 78);
+    --accent: oklch(63% 0.215 264);
+    --accent-hover: oklch(69% 0.205 264);
+    --accent-soft: oklch(24% 0.065 264);
+    --accent-border: oklch(44% 0.13 264);
+    --accent-ink: oklch(98.5% 0.004 252);
+    --focus-ring: oklch(72% 0.195 264);
+
+    --gain: oklch(75% 0.145 154);
+    --gain-bg: oklch(22.5% 0.045 154);
+    --gain-border: oklch(39% 0.08 154);
+    --gain-fill: oklch(70% 0.15 154 / 0.16);
+
+    --loss: oklch(73% 0.17 25);
+    --loss-bg: oklch(23% 0.048 25);
+    --loss-border: oklch(42% 0.09 25);
+    --loss-fill: oklch(70% 0.17 25 / 0.16);
+
+    --warn: oklch(79% 0.13 78);
+    --warn-bg: oklch(24% 0.045 78);
+    --warn-border: oklch(43% 0.085 78);
+
+    --chart-grid: oklch(24% 0.014 260);
+    --chart-zero: oklch(44% 0.015 258);
   }
 }
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --color-paper: oklch(14.5% 0.014 258);
-  --color-paper-2: oklch(18% 0.016 258);
-  --color-paper-3: oklch(21.5% 0.017 258);
-  --color-rule: oklch(28% 0.015 258);
-  --color-rule-2: oklch(50% 0.016 258);
-  --color-ink: var(--color-chalk);
-  --color-ink-2: oklch(82% 0.01 255);
-  --color-muted: oklch(68% 0.012 256);
+  --bg-canvas: oklch(12.8% 0.013 260);
+  --bg-sidebar: oklch(14.8% 0.014 260);
+  --bg-surface: oklch(16.6% 0.015 260);
+  --bg-elevated: oklch(20.2% 0.017 260);
+  --bg-hover: oklch(23.5% 0.018 260);
+  --bg-code: oklch(13.5% 0.013 260);
+  --bg-code-gutter: oklch(15.2% 0.014 260);
 
-  --color-accent: oklch(66% 0.205 264);
-  --color-accent-hover: oklch(72% 0.195 264);
-  --color-accent-soft: oklch(23% 0.055 264);
-  --color-accent-ink: oklch(14.5% 0.014 258);
-  --color-focus: oklch(74% 0.19 264);
+  --border-subtle: oklch(25.5% 0.015 260);
+  --border-strong: oklch(46% 0.016 258);
 
-  --color-graphite: oklch(11.5% 0.013 258);
-  --color-graphite-2: oklch(15.5% 0.015 258);
-  --color-graphite-3: oklch(20% 0.017 258);
-  --color-graphite-rule: oklch(46% 0.016 258);
-  --color-graphite-divider: oklch(27% 0.015 258);
+  --text-primary: var(--brand-chalk);
+  --text-secondary: oklch(83% 0.01 256);
+  --text-muted: oklch(69% 0.012 256);
+  --text-placeholder: oklch(61% 0.012 256);
 
-  --color-gain: oklch(74% 0.145 154);
-  --color-gain-bg: oklch(22% 0.042 154);
-  --color-gain-border: oklch(40% 0.08 154);
-  --color-loss: oklch(72% 0.165 25);
-  --color-loss-bg: oklch(23% 0.048 25);
-  --color-loss-border: oklch(42% 0.09 25);
-  --color-warn: oklch(78% 0.13 78);
-  --color-warn-bg: oklch(24% 0.045 78);
-  --color-warn-border: oklch(44% 0.085 78);
+  --accent: oklch(63% 0.215 264);
+  --accent-hover: oklch(69% 0.205 264);
+  --accent-soft: oklch(24% 0.065 264);
+  --accent-border: oklch(44% 0.13 264);
+  --accent-ink: oklch(98.5% 0.004 252);
+  --focus-ring: oklch(72% 0.195 264);
+
+  --gain: oklch(75% 0.145 154);
+  --gain-bg: oklch(22.5% 0.045 154);
+  --gain-border: oklch(39% 0.08 154);
+  --gain-fill: oklch(70% 0.15 154 / 0.16);
+
+  --loss: oklch(73% 0.17 25);
+  --loss-bg: oklch(23% 0.048 25);
+  --loss-border: oklch(42% 0.09 25);
+  --loss-fill: oklch(70% 0.17 25 / 0.16);
+
+  --warn: oklch(79% 0.13 78);
+  --warn-bg: oklch(24% 0.045 78);
+  --warn-border: oklch(43% 0.085 78);
+
+  --chart-grid: oklch(24% 0.014 260);
+  --chart-zero: oklch(44% 0.015 258);
 }
 
 :root[data-theme="light"] {

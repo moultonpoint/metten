@@ -8,7 +8,7 @@
 Metten is an open-source, container-first Rust trading engine for running validated JSON strategies on Kalshi markets. Strategy rules stay cleanly separated from market-data feeds, order execution, accounting, and crash recovery.
 
 > [!NOTE]
-> **Early development:** Metten runs validated JSON strategies in observed paper mode (single-strategy `paper-run` or parallel multi-strategy `arena` off one shared live Kalshi/BRTI/Coinbase/Kraken feed) inside a Linux container. Tick replay (#114), the live web dashboard (#115), and live real-money order execution (#12) are next on the roadmap. Paper results never prove live fills or profitability.
+> **Early development:** Metten runs validated JSON strategies in observed paper mode (single-strategy `paper-run` or parallel multi-strategy `arena` off one shared live Kalshi/BRTI/Coinbase/Kraken feed), records rolling observed tick streams (`--record`), and replays strategies deterministically at full CPU speed (`replay`) inside a Linux container. The live web dashboard (#115) and live real-money order execution (#12) are next on the roadmap. Paper and replay results never prove live fills or profitability.
 
 [Write a strategy](docs/strategies/authoring.md) · [Agent authoring](docs/strategies/agent-authoring.md) · [Strategy reference](docs/strategies/reference.md) · [Roadmap](docs/implementation-plan.md) · [Issues](https://github.com/moultonpoint/metten/issues)
 
@@ -53,11 +53,14 @@ KALSHI_KEY_ID="your-kalshi-key-id" \
 KALSHI_PRIVATE_KEY_PATH=./secrets/kalshi.pem \
 cargo run --release --locked -p metten -- paper-run examples/learning.json examples/paper-settings.example.json
 
-# Parallel Strategy Arena (all strategy JSON files in a folder on ONE shared live feed):
+# Parallel Strategy Arena with rolling observed tick capture:
 METTEN_WORKSPACE=./data \
 KALSHI_KEY_ID="your-kalshi-key-id" \
 KALSHI_PRIVATE_KEY_PATH=./secrets/kalshi.pem \
-cargo run --release --locked -p metten -- arena examples examples/paper-settings.example.json
+cargo run --release --locked -p metten -- arena --record examples examples/paper-settings.example.json
+
+# Deterministically replay one strategy or a folder of strategies over recorded ticks:
+cargo run --release --locked -p metten -- replay examples examples/paper-settings.example.json ./data/recordings
 ```
 
 ## Architecture
@@ -66,7 +69,7 @@ See [ADR 0003](docs/adr/0003-linux-container-runtime.md) and the [code map](docs
 
 - [`crates/engine/`](crates/engine/) — pure Rust strategy parser/evaluator (`metten_rules_2`), fixed-point accounting (`10^-8 USD`), daily risk limits, SQLite WAL persistence, and duplicate-order recovery. Zero network or OS-specific dependencies.
 - [`crates/runtime/`](crates/runtime/) — portable Tokio market-data adapters (Kalshi WS/REST, BRTI, Coinbase, Kraken), mounted-file/environment credential loader, and observed/controlled paper driver.
-- [`crates/metten/`](crates/metten/) — Linux container CLI daemon (`paper-run`, `validate`, `check`) with graceful `SIGTERM`/`SIGINT` shutdown.
+- [`crates/metten/`](crates/metten/) — Linux container CLI daemon (`paper-run`, `arena`, `replay`, `validate`, `check`) with graceful `SIGTERM`/`SIGINT` shutdown.
 - [`Dockerfile`](Dockerfile) & [`docker-compose.yml`](docker-compose.yml) — multi-stage non-root Linux container packaging.
 - [`examples/`](examples/) — learning strategy JSON and paper settings template.
 - [`docs/`](docs/README.md) — ADRs, implementation plan, and strategy authoring guides.

@@ -5,6 +5,7 @@ pub mod arena;
 pub mod paper;
 pub mod provider_credential;
 pub mod providers;
+pub mod replay;
 
 use metten_engine::{Engine, paper as engine_paper, strategy};
 use serde_json::Value;
@@ -279,6 +280,15 @@ impl ContainerSession {
         environment: providers::Environment,
         store: provider_credential::FileEnvStore,
     ) -> Result<Self, String> {
+        Self::open_with_sink(workspace, environment, store, None)
+    }
+
+    pub fn open_with_sink(
+        workspace: &Path,
+        environment: providers::Environment,
+        store: provider_credential::FileEnvStore,
+        sink: Option<arena::FrameSink>,
+    ) -> Result<Self, String> {
         std::fs::create_dir_all(workspace).map_err(|e| {
             format!(
                 "Cannot open workspace {}: check disk space and folder permissions ({e})",
@@ -288,7 +298,20 @@ impl ContainerSession {
         let engine = Arc::new(Engine::open(workspace.join("session.sqlite"))?);
         let feed = SourceFeed::open(environment, store)?;
         let mut native_paper = paper::NativePaper::default();
-        native_paper.observe = Some(feed.observe());
+        let base_observe = feed.observe();
+        native_paper.observe = Some(match sink {
+            Some(sink) => Arc::new(move |wanted| {
+                let frame = base_observe(wanted);
+                if wanted.is_some()
+                    && let Some(ref f) = frame
+                    && !f.deferred
+                {
+                    sink(f);
+                }
+                frame
+            }),
+            None => base_observe,
+        });
         let paper_stop = native_paper.stop_signal();
         Ok(Self {
             engine,

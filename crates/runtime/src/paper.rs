@@ -300,51 +300,9 @@ pub fn dispatch(
                         .as_ref()
                         .and_then(|observe| observe(None))
                         .unwrap_or_default();
-                    for r in rules(&engine, version_id)?.source_requirements() {
-                        let code = match r.source {
-                            strategy::Source::Kalshi => "kalshi_disconnected",
-                            strategy::Source::Brti => "brti_disconnected",
-                            strategy::Source::Coinbase => "coinbase_disconnected",
-                            strategy::Source::Kraken => "kraken_disconnected",
-                        };
-                        // The opening reference arrives with each market's metadata, after Go.
-                        let data = r.instrument == "current_market"
-                            || (frame.heard(stream(&r), i64::MIN)
-                                && match r.side {
-                                    Some(strategy::SourceSide::Selected) => {
-                                        [strategy::Side::Yes, strategy::Side::No].into_iter().all(
-                                            |side| {
-                                                frame
-                                                    .seeds
-                                                    .iter()
-                                                    .flat_map(|(_, _, values)| values)
-                                                    .any(|value| {
-                                                        value.source == r.source
-                                                            && value.field == r.field
-                                                            && value.side == Some(side)
-                                                    })
-                                            },
-                                        )
-                                    }
-                                    side => {
-                                        frame.seeds.iter().flat_map(|(_, _, values)| values).any(
-                                            |value| {
-                                                value.source == r.source
-                                                    && value.field == r.field
-                                                    && value.side
-                                                        == match side {
-                                                            Some(strategy::SourceSide::Fixed(
-                                                                side,
-                                                            )) => Some(side),
-                                                            _ => None,
-                                                        }
-                                            },
-                                        )
-                                    }
-                                });
-                        if !frame.open[r.source as usize] || !data {
-                            return Err(Failure::new(code));
-                        }
+                    let reqs = rules(&engine, version_id)?.source_requirements();
+                    if let Some(code) = missing_go_source(&frame, &reqs) {
+                        return Err(Failure::new(code));
                     }
                     utc = frame.read_utc;
                     go = Some(frame);
@@ -718,7 +676,7 @@ impl Frame {
             .is_some_and(|h| h > after_utc && h <= self.read_utc && self.read_utc - h < HEARD_MS)
     }
 }
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrameMarket {
     pub ticker: String,
     pub contract: String,
@@ -727,7 +685,7 @@ pub struct FrameMarket {
     /// Kalshi `floor_strike` (decision 9).
     pub opening: Option<strategy::Decimal>,
 }
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct FrameValue {
     pub source: strategy::Source,
     pub field: &'static str,
@@ -836,6 +794,140 @@ fn stream(r: &strategy::SourceRequirement) -> usize {
         (strategy::Source::Coinbase, _) => source::Stream::Coinbase,
         (strategy::Source::Kraken, _) => source::Stream::Kraken,
     }) as usize
+}
+
+/// Checks Go eligibility against one observed `Frame` using the exact same rules for live observed
+/// runs and deterministic frame replays. Returns the first missing source error code, if any.
+pub(crate) fn missing_go_source(
+    frame: &Frame,
+    reqs: &[strategy::SourceRequirement],
+) -> Option<&'static str> {
+    for r in reqs {
+        let code = match r.source {
+            strategy::Source::Kalshi => "kalshi_disconnected",
+            strategy::Source::Brti => "brti_disconnected",
+            strategy::Source::Coinbase => "coinbase_disconnected",
+            strategy::Source::Kraken => "kraken_disconnected",
+        };
+        // The opening reference arrives with each market's metadata, after Go.
+        let data =
+            r.instrument == "current_market"
+                || (frame.heard(stream(r), i64::MIN)
+                    && match r.side {
+                        Some(strategy::SourceSide::Selected) => {
+                            [strategy::Side::Yes, strategy::Side::No]
+                                .into_iter()
+                                .all(|side| {
+                                    frame.seeds.iter().flat_map(|(_, _, values)| values).any(
+                                        |value| {
+                                            value.source == r.source
+                                                && value.field == r.field
+                                                && value.side == Some(side)
+                                        },
+                                    )
+                                })
+                        }
+                        side => frame
+                            .seeds
+                            .iter()
+                            .flat_map(|(_, _, values)| values)
+                            .any(|value| {
+                                value.source == r.source
+                                    && value.field == r.field
+                                    && value.side
+                                        == match side {
+                                            Some(strategy::SourceSide::Fixed(side)) => Some(side),
+                                            _ => None,
+                                        }
+                            }),
+                    });
+        if !frame.open[r.source as usize] || !data {
+            return Some(code);
+        }
+    }
+    None
+}
+
+/// Synchronously replays a slice of recorded observed frames through the exact same `Observed`
+/// and `Driver` machinery used by live observed paper runs, with zero wall-clock sleeps.
+pub(crate) fn replay_observed_frames(
+    engine: &Arc<Engine>,
+    version_id: i64,
+    settings: Settings,
+    frames: &[Frame],
+) -> Result<(RunSummary, usize), Failure> {
+    let reqs = rules(engine, version_id)?.source_requirements();
+    let mut last_missing: Option<&'static str> = None;
+    let mut go_idx = None;
+    for (idx, frame) in frames.iter().enumerate() {
+        if frame.deferred {
+            continue;
+        }
+        match missing_go_source(frame, &reqs) {
+            None => {
+                go_idx = Some(idx);
+                break;
+            }
+            Some(code) => last_missing = Some(code),
+        }
+    }
+    let Some(go_idx) = go_idx else {
+        return Err(Failure::new(last_missing.unwrap_or("sources_unavailable")));
+    };
+
+    let go_frame = &frames[go_idx];
+    let start = Start {
+        start_uuid: "00000000-0000-4000-8000-000000000001".into(),
+        strategy_version_id: version_id,
+        auto_transition: false,
+        settings,
+        scenario_revision: OBSERVED_REVISION.into(),
+        markets: Vec::new(),
+        settlement_manifest: Vec::new(),
+        go_utc_ms: go_frame.read_utc,
+        continues: None,
+    };
+    let reply = engine.paper_start(start)?;
+    let context = reply
+        .context
+        .ok_or_else(|| Failure::new("stopped_context"))?;
+    let mut observed = Observed::new(engine, &reply.summary)?;
+    let mut driver = Driver::new(
+        engine.clone(),
+        context,
+        reply.bindings.clone(),
+        reply.summary.clone(),
+        Scenario::default(),
+    );
+    let stop = AtomicBool::new(false);
+
+    let mut go = go_frame.clone_state_snapshot();
+    go.now_utc = observed.go_utc;
+    go.changes.clear();
+    go.confirmations.clear();
+    go.seeds.clear();
+    go.metadata.clear();
+    go.results.clear();
+    go.reader = None;
+    go.charge = None;
+    observed.step(&mut driver, go, &stop)?;
+
+    let first = go_frame.clone_state_snapshot();
+    observed.step(&mut driver, first, &stop)?;
+
+    let mut replayed = 1usize;
+    for frame in &frames[go_idx + 1..] {
+        if driver.summary.control_state == "stopped" {
+            break;
+        }
+        if frame.deferred {
+            continue;
+        }
+        observed.step(&mut driver, frame.clone_payload(), &stop)?;
+        replayed += 1;
+    }
+
+    Ok((driver.summary, replayed))
 }
 fn market_of(binding: &strategy::BindingDescriptor) -> Option<&str> {
     match &binding.scope {

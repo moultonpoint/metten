@@ -3,7 +3,7 @@
 use metten_engine::ValidatedStrategy;
 use metten_runtime::{
     ContainerSession, SourceFeed, arena, paper, provider_credential::FileEnvStore,
-    providers::Environment,
+    providers::Environment, replay,
 };
 use std::{
     ffi::OsString,
@@ -38,9 +38,10 @@ fn usage() -> &'static str {
     "Metten container runtime\n\
 \n\
 Usage:\n\
-  metten paper-run <strategy.json> <settings.json>\n\
-  metten --paper-run <strategy.json> <settings.json>\n\
-  metten arena <strategies-dir> <settings.json>\n\
+  metten paper-run [--record] <strategy.json> <settings.json>\n\
+  metten --paper-run [--record] <strategy.json> <settings.json>\n\
+  metten arena [--record] <strategies-dir> <settings.json>\n\
+  metten replay <strategy.json|strategies-dir> <settings.json> <recording.jsonl|dir>\n\
   metten validate <strategy.json>\n\
   metten check\n\
   metten --paper-check <empty-workspace-dir>\n\
@@ -49,8 +50,37 @@ Usage:\n\
 Environment:\n\
   METTEN_WORKSPACE              SQLite workspace directory (default: /data if present, else ./data)\n\
   METTEN_ENVIRONMENT            Kalshi environment: production (default) or demo\n\
+  METTEN_RECORD_TICKS           Set to 1/true to record observed ticks into <workspace>/recordings\n\
+  METTEN_RECORD_DIR             Override recordings directory\n\
+  METTEN_RECORD_MAX_MIB         Rolling recording size cap in MiB (default: 512)\n\
+  METTEN_RECORD_MAX_AGE_DAYS    Rolling recording age cap in days (default: 14)\n\
   KALSHI_KEY_ID                 Kalshi API key ID\n\
   KALSHI_PRIVATE_KEY_PATH       Path to Kalshi PEM private key (default: /run/secrets/kalshi.pem)\n"
+}
+
+fn env_truthy(var: &str) -> bool {
+    matches!(
+        std::env::var(var)
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+fn split_record_flag(args: &[OsString]) -> (bool, Vec<PathBuf>) {
+    let mut record = env_truthy("METTEN_RECORD_TICKS");
+    let mut positionals = Vec::new();
+    for arg in args {
+        if arg.to_str() == Some("--record") {
+            record = true;
+        } else {
+            positionals.push(PathBuf::from(arg));
+        }
+    }
+    (record, positionals)
 }
 
 fn workspace_dir() -> PathBuf {
@@ -119,11 +149,25 @@ fn validate_command(path: &Path) -> Result<(), String> {
     }
 }
 
-fn paper_run_command(strategy: PathBuf, settings: PathBuf) -> Result<(), String> {
+fn paper_run_command(strategy: PathBuf, settings: PathBuf, record: bool) -> Result<(), String> {
     install_signal_handlers();
     let workspace = workspace_dir();
     let env = environment()?;
-    let session = ContainerSession::open(&workspace, env, FileEnvStore::from_env())?;
+    let recorder = if record {
+        let cfg = replay::RecorderConfig::for_workspace(&workspace);
+        eprintln!(
+            "tick recorder enabled: {} (cap {} MiB, max age {} days)",
+            cfg.dir.display(),
+            cfg.max_total_bytes / (1024 * 1024),
+            cfg.max_age.as_secs() / (24 * 60 * 60)
+        );
+        Some(replay::TickRecorder::start(cfg)?)
+    } else {
+        None
+    };
+    let sink = recorder.as_ref().map(|r| r.frame_sink());
+    let session =
+        ContainerSession::open_with_sink(&workspace, env, FileEnvStore::from_env(), sink)?;
     let engine_result = Ok(session.engine().clone());
     let files = [strategy, settings];
     let run_result = paper::paper_run_with_stop(
@@ -136,6 +180,13 @@ fn paper_run_command(strategy: PathBuf, settings: PathBuf) -> Result<(), String>
         &mut |request| session.paper_request(request),
     );
     let shutdown_result = session.shutdown();
+    if let Some(rec) = recorder {
+        let stats = rec.flush_and_stop();
+        eprintln!(
+            "tick recorder stopped: {} frames written, {} dropped, {} bytes, {} pruned",
+            stats.frames_written, stats.frames_dropped, stats.bytes_written, stats.segments_pruned
+        );
+    }
     match (run_result, shutdown_result) {
         (Ok(report), Ok(())) => {
             println!("{report}");
@@ -152,10 +203,23 @@ fn paper_run_command(strategy: PathBuf, settings: PathBuf) -> Result<(), String>
     }
 }
 
-fn arena_command(strategies_dir: PathBuf, settings: PathBuf) -> Result<(), String> {
+fn arena_command(strategies_dir: PathBuf, settings: PathBuf, record: bool) -> Result<(), String> {
     install_signal_handlers();
     let workspace = workspace_dir();
     let env = environment()?;
+    let recorder = if record {
+        let cfg = replay::RecorderConfig::for_workspace(&workspace);
+        eprintln!(
+            "tick recorder enabled: {} (cap {} MiB, max age {} days)",
+            cfg.dir.display(),
+            cfg.max_total_bytes / (1024 * 1024),
+            cfg.max_age.as_secs() / (24 * 60 * 60)
+        );
+        Some(replay::TickRecorder::start(cfg)?)
+    } else {
+        None
+    };
+    let sink = recorder.as_ref().map(|r| r.frame_sink());
     let feed = SourceFeed::open(env, FileEnvStore::from_env())?;
     let stop = Arc::new(AtomicBool::new(false));
     let bridge_stop = stop.clone();
@@ -176,12 +240,19 @@ fn arena_command(strategies_dir: PathBuf, settings: PathBuf) -> Result<(), Strin
         &settings,
         &feed,
         stop,
-        None,
+        sink,
         None,
     );
     bridge_done.store(true, Ordering::SeqCst);
     let _ = signal_bridge.join();
     let shutdown_result = feed.shutdown();
+    if let Some(rec) = recorder {
+        let stats = rec.flush_and_stop();
+        eprintln!(
+            "tick recorder stopped: {} frames written, {} dropped, {} bytes, {} pruned",
+            stats.frames_written, stats.frames_dropped, stats.bytes_written, stats.segments_pruned
+        );
+    }
     match (arena_result, shutdown_result) {
         (Ok(scorecard), Ok(())) => {
             println!(
@@ -202,6 +273,19 @@ fn arena_command(strategies_dir: PathBuf, settings: PathBuf) -> Result<(), Strin
             Err(format!("{arena_err}; shutdown also failed: {shutdown_err}"))
         }
     }
+}
+
+fn replay_command(
+    strategy_or_dir: PathBuf,
+    settings: PathBuf,
+    recording: PathBuf,
+) -> Result<(), String> {
+    let report = replay::replay_path(&strategy_or_dir, &settings, &recording)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).unwrap_or_default()
+    );
+    Ok(())
 }
 
 fn self_check_command() -> Result<(), String> {
@@ -246,17 +330,34 @@ fn main() {
             println!("metten {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Some("paper-run" | "--paper-run") => match args.as_slice() {
-            [_, strategy, settings] => {
-                paper_run_command(PathBuf::from(strategy), PathBuf::from(settings))
+        Some("paper-run" | "--paper-run") => {
+            let (record, pos) = split_record_flag(&args[1..]);
+            match pos.as_slice() {
+                [strategy, settings] => {
+                    paper_run_command(strategy.clone(), settings.clone(), record)
+                }
+                _ => Err("usage: metten paper-run [--record] <strategy.json> <settings.json>".into()),
             }
-            _ => Err("usage: metten paper-run <strategy.json> <settings.json>".into()),
-        },
-        Some("arena") => match args.as_slice() {
-            [_, strategies_dir, settings] => {
-                arena_command(PathBuf::from(strategies_dir), PathBuf::from(settings))
+        }
+        Some("arena") => {
+            let (record, pos) = split_record_flag(&args[1..]);
+            match pos.as_slice() {
+                [strategies_dir, settings] => {
+                    arena_command(strategies_dir.clone(), settings.clone(), record)
+                }
+                _ => Err("usage: metten arena [--record] <strategies-dir> <settings.json>".into()),
             }
-            _ => Err("usage: metten arena <strategies-dir> <settings.json>".into()),
+        }
+        Some("replay") => match args.as_slice() {
+            [_, strategy_or_dir, settings, recording] => replay_command(
+                PathBuf::from(strategy_or_dir),
+                PathBuf::from(settings),
+                PathBuf::from(recording),
+            ),
+            _ => Err(
+                "usage: metten replay <strategy.json|strategies-dir> <settings.json> <recording.jsonl|dir>"
+                    .into(),
+            ),
         },
         Some("validate") => match args.as_slice() {
             [_, strategy] => validate_command(Path::new(strategy)),

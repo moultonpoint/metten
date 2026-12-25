@@ -1,0 +1,12 @@
+.git
+target
+node_modules
+dist
+data
+secrets
+private-security
+.claude
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log

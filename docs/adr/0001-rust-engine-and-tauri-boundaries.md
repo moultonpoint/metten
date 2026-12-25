@@ -1,5 +1,6 @@
 ---
-status: accepted
+status: superseded
+superseded_by: 0003-linux-container-runtime
 ---
 
 # Separate the Rust trading engine from the Tauri interface and strategy rules

@@ -24,38 +24,21 @@ Choose **Observed Kalshi market data · real time** under Market data, then Go. 
 
 Each holding settles only from its market's final Kalshi result, read after close through the read-only Get Market route. A result counts only once Kalshi reports the market finalized with a yes or no result, for the same close time the run recorded. Until then the holding stays pending, with no timeout. A void or unknown result also stays pending. A result that contradicts one already recorded, or one waiting while a purchase is checked, pays nothing: the run stops as unresolved with `report_conflict`. A holding still open at quit settles on a later **Check remaining outcomes** while Kalshi is connected: the check asks for up to 64 results, waits up to eight seconds for them and settles those that have arrived; one still missing stays pending, and a later check asks for the next 64. A result already read settles even if Kalshi's live data has dropped since; with none read and Kalshi down, the check says so instead. It never replays a decision.
 
-### Without the window
+### Container CLI (`metten paper-run`)
 
-`Metten.app/Contents/MacOS/metten --paper-run strategy.json settings.json` does the same with no window: it saves the strategy, connects the sources it reads with the stored Kalshi key, and presses Go once their data has arrived. `settings.json` holds Go's settings, for example `{"quantity":"1","minimum_price":"0","maximum_price":"100","starting_balance":"100","maximum_loss":"10","profit_target":null,"resume_next_day":false}`. Once the run starts it prints the full path of its stop file; `touch` that file (`stop-after-market` in the workspace folder) to stop the run after the current market. If that market holds a purchase, the command then asks Kalshi for its final result the way **Check remaining outcomes** does, for up to five minutes, before it prints the engine's summary and history as JSON and quits; if the result is not out by then, it prints them with the holding pending and exits non-zero, with a last line saying whether it was waiting on a Kalshi connection or on Kalshi publishing the result. A stop file left from an earlier run is removed at start. A holding still pending from the previous run blocks every new run, so after connecting the sources the command first waits for that run's result the same way, for up to 20 minutes, since that run's market may still be open: once it settles it prints which run's holding settled and carries on; if it is still pending it exits non-zero naming the run and what it was waiting on, and starts nothing. Touching the stop file during that wait also ends it: the command exits non-zero saying so and starts nothing. Results are read by Kalshi's connection, so while Kalshi is down during either wait the command connects it again, at most every 30 seconds. Any other refusal to start because an earlier run is unfinished (unresolved, a purchase still being checked, or an older unsettled holding) exits at once and points to Metten's window. Each feed drop prints one `paper feed lost at <UTC time>:` line with its reason; a lost connection names the adapter's failure code: after `Transport` or `Deadline` it retries by itself at least once a minute; after any other code it stays down until connected again, which the command does only while it waits for a result or for a restarted run's data. After `subscription ended` or `subscription refused (code 10)` (Kalshi's own transient errors, seen during its weekly closure) the run drops the Kalshi connection and connects again five seconds later by itself; a market already open when its data returns is logged as `not entered`. After `market data stopped`, any other `subscription refused` or `stream failed` the connection stays up and results are still read, but the named streams stay blocked until Kalshi is disconnected and connected again in Metten's window; a full queue also says how many records arrived and how long the reads were apart. A drop in data no rule reads (for example Kalshi trades for a strategy that reads only the ask) is still logged but does not interrupt the run. A bad file, a missing key, a source that refuses to connect or refuses access, or a second copy on the same workspace exits at once with a non-zero status and one line saying why. A source whose data has not arrived is waited for; if no usable data arrives from the same source for 60 seconds (it may be disconnected, or connected but quiet), the command exits non-zero naming it.
-
-If the engine stops a run the command did not ask to stop (an engine error, or a feed loss that arrived while the engine was still recording an earlier input), the command prints one `paper run <id> stopped by the engine: <reason>; starting a new run` line, waits for that run's holding the same way, for up to 20 minutes, and presses Go again. Touching the stop file during that wait ends the command normally with that run's report and no new run. The new run's Go waits up to 20 minutes for a source whose data has not come back, connecting it again at most every 30 seconds. The new run starts with the money the stopped run ended with, and continues its daily account: on the same UTC day it keeps that day's paper results and daily stop. Every other run, including the first run of each new command, has its own daily account, so an earlier command's daily stop never blocks the next one. It never buys a market an earlier run bought: a new run cannot start until every earlier holding has settled, by which time that market has closed. A run that ends unresolved, that you stopped or quit, or whose day a daily limit has ended (with `resume_next_day` false, even when an error stopped it first) is never restarted. After three restarts within an hour the next such stop ends the command non-zero, saying so. Standard output stays one JSON document for the whole command: the last run's `summary` and `history`, with each run before it, in the same shape, in `earlier_runs` (empty when nothing restarted).
-
-While the command runs, and while any paper run is active in the window, Metten keeps the Mac from sleeping when idle and out of App Nap. Closing a MacBook's lid still puts it to sleep: leave the lid open, or keep it on power with an external display. A crash of the command itself is not restarted from inside; run it in a loop that starts it again only after a crash, at most three times an hour, never after the command's own exit (0 once stopped as asked, 1 with a reason):
+Run any valid format-2 strategy JSON in observed paper mode with:
 
 ```sh
-crashes=0; since=0
-while true; do
-  Metten.app/Contents/MacOS/metten --paper-run strategy.json settings.json >> paper-runs.jsonl
-  code=$?
-  # 0: stopped as asked; 1: gave up and said why; 126, 127: could not run it
-  case $code in 0|1|126|127) break ;; esac
-  now=$(date +%s)
-  [ $((now - since)) -ge 3600 ] && { crashes=0; since=$now; }
-  crashes=$((crashes + 1))
-  if [ $crashes -gt 3 ]; then
-    echo "metten crashed 4 times within an hour (exit $code); not starting it again" >&2
-    break
-  fi
-  echo "metten crashed (exit $code); starting it again in 10 s" >&2
-  sleep 10
-done
+metten paper-run strategy.json settings.json
 ```
 
-Each start that runs appends one JSON line to `paper-runs.jsonl`; a start that ends before any run started appends nothing, and so does one whose first run fails to report (for example Metten quitting). A run interrupted by a crash is closed when the next start opens the workspace; the new command's run starts its own daily account, from the settings file's balance, so a crash resets that day's paper stop.
+(The legacy `--paper-run` flag is also accepted.) Supply Kalshi credentials via `KALSHI_KEY_ID` and a read-only mounted PEM file at `KALSHI_PRIVATE_KEY_PATH` (default `/run/secrets/kalshi.pem`). `METTEN_WORKSPACE` sets the SQLite directory (default `/data` inside the container, else `./data`). See [docker-compose.yml](../../docker-compose.yml) and [examples/paper-settings.example.json](../../examples/paper-settings.example.json) for a ready-to-run setup with `restart: unless-stopped`.
 
-Reading the stored Kalshi key needs a signed build. Put your signing in the untracked `src-tauri/tauri.macos.conf.json`, which `npm run tauri build` merges automatically: `{"bundle":{"macOS":{"signingIdentity":"<your Apple Development identity>","entitlements":"<path to entitlements>","files":{"embedded.provisionprofile":"<path to provisioning profile>"}}}}`. The entitlements carry the application identifier, team identifier and keychain access group that the profile allows. Keep the identity, entitlements and profile out of the repository.
+Send `SIGTERM`/`SIGINT` (`docker compose stop`) or `touch <workspace>/stop-after-market` to finish the current 15-minute market, settle its holding (waiting up to five minutes), print the final JSON summary and history, and exit cleanly. A stop file left from an earlier run is removed at start. Pending holdings from a previous run settle first (up to 20 minutes). Each feed drop logs one `paper feed lost at <UTC time>:` line with its reason; transient Kalshi subscription drops (`subscription ended` or code 10) automatically reconnect after five seconds, and unknown informational message types on `market_lifecycle_v2` are logged once and ignored as heartbeats while preserving sequence checks.
 
-Feed loss, sequence gaps, reconnects, sleep/wake, missing book quantity and unverified or replaced markets block purchases under the rules below. They never create an observation, fill or settlement. Observed runs are recorded with `observed_kalshi_btc15m_v1` provenance, the only origin that can qualify a version. A paper outcome is not live acceptance and does not prove a fill.
+If the engine stops a run unexpectedly (an engine error, or a feed loss while recording an earlier input), `paper-run` logs the reason, settles any holding, and starts a successor run continuing the same balance and UTC daily account (up to three restarts per rolling hour). Standard output stays one JSON document with `summary`, `history`, and any `earlier_runs`.
+
+Feed loss, sequence gaps, reconnects, missing book quantity and unverified or replaced markets block purchases under the rules below. They never create an observation, fill or settlement. Observed runs are recorded with `observed_kalshi_btc15m_v1` provenance, the only origin that can qualify a version. A paper outcome is not live acceptance and does not prove a fill.
 
 ## Execution and fee assumptions
 
@@ -80,11 +63,11 @@ The main explanation prioritizes unresolved facts, confirmed full, partial and z
 
 ## Workspace and verification limits
 
-The schema 9 migration preserves session, strategy and earlier paper records. Older binaries refuse the migrated workspace. Never point verification at real financial records. The headless check uses a new owned disposable workspace and no Keychain, provider, GUI or network setup:
+The schema 9 migration preserves session, strategy and earlier paper records. Older binaries refuse the migrated workspace. Never point verification at real financial records. The headless check uses a new owned disposable workspace and no credentials, provider, or network setup:
 
 ```sh
-npm run tauri build -- --bundles app
-python3 scripts/verify-paper.py target/release/bundle/macos/Metten.app
+cargo build --release --locked -p metten
+python3 scripts/verify-paper.py target/release/metten
 ```
 
-See [issue-6 evidence](../verification/issue-6.md) for actual commands/results, source identity and remaining risk. The check also loses the first purchase reply, quits with that purchase unresolved and confirms it from the venue record after reopening. No paper check establishes live order acceptance, lookup or deduplication, live fees/fills, production source usability, capacity, physical power-loss guarantees, distribution signing or notarization.
+The check also loses the first purchase reply, quits with that purchase unresolved and confirms it from the venue record after reopening. No paper check establishes live order acceptance, lookup or deduplication, live fees/fills, production source usability, capacity, or physical power-loss guarantees.

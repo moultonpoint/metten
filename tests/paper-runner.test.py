@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import json
 from pathlib import Path
-import plistlib
 import runpy
 import shutil
 import tempfile
@@ -11,20 +10,16 @@ RUNNER = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/verif
 
 
 class PaperRunner(unittest.TestCase):
-    def bundle(self, code):
+    def binary(self, code):
         directory = tempfile.TemporaryDirectory(prefix="metten-paper-runner-test-")
         self.addCleanup(directory.cleanup)
-        app = Path(directory.name) / "Test.app"
-        binary = app / "Contents/MacOS/ActualExecutable"
-        binary.parent.mkdir(parents=True)
-        with (app / "Contents/Info.plist").open("wb") as stream:
-            plistlib.dump({"CFBundleExecutable": "ActualExecutable"}, stream)
+        binary = Path(directory.name) / "metten"
         binary.write_text("#!/usr/bin/env python3\n# metten-paper-check-v1\n" + code)
         binary.chmod(0o700)
-        return app
+        return binary
 
-    def test_metadata_executable_success_and_sqlite_receipts_then_cleanup(self):
-        app = self.bundle('''import json, sqlite3, sys
+    def test_executable_success_and_sqlite_receipts_then_cleanup(self):
+        binary = self.binary('''import json, sqlite3, sys
 from pathlib import Path
 workspace=Path(sys.argv[2])
 db=sqlite3.connect(workspace/'session.sqlite')
@@ -32,21 +27,21 @@ db.executescript("PRAGMA user_version=9; CREATE TABLE run_risk(run_id INTEGER,sc
 db.close()
 print(json.dumps(dict(protocol='metten-paper-check-v1',kind='paper_check',origin='synthetic_controlled',workspace=str(workspace))))
 ''')
-        result = RUNNER["run"](app)
+        result = RUNNER["run"](binary)
         self.assertEqual(result.code, 0, result.output)
         self.assertFalse(Path(json.loads(result.output)["workspace"]).exists())
         self.assertIsNone(result.process)
 
     def test_failed_child_exits_without_leaving_owned_resources(self):
-        app = self.bundle("import sys\nprint('controlled failure')\nsys.exit(3)\n")
-        result = RUNNER["run"](app)
+        binary = self.binary("import sys\nprint('controlled failure')\nsys.exit(3)\n")
+        result = RUNNER["run"](binary)
         self.assertEqual(result.code, 1)
         self.assertIn("exit 3", result.output)
         self.assertIsNone(result.workspace)
 
     def test_timeout_sends_stop_and_waits_for_cooperative_exit(self):
-        app = self.bundle("import sys\nassert sys.stdin.readline() == 'STOP\\n'\nprint('cooperatively stopped')\n")
-        result = RUNNER["run"](app, timeout=0.1, grace=2)
+        binary = self.binary("import sys\nassert sys.stdin.readline() == 'STOP\\n'\nprint('cooperatively stopped')\n")
+        result = RUNNER["run"](binary, timeout=0.1, grace=2)
         self.assertEqual(result.code, 1)
         self.assertIn("timed out", result.output)
         self.assertIn("cooperatively stopped", result.output)
@@ -54,7 +49,7 @@ print(json.dumps(dict(protocol='metten-paper-check-v1',kind='paper_check',origin
         self.assertIsNone(result.workspace)
 
     def test_unconfirmed_exit_preserves_open_database_until_actual_exit(self):
-        app = self.bundle('''import sqlite3, sys, time
+        binary = self.binary('''import sqlite3, sys, time
 from pathlib import Path
 workspace=Path(sys.argv[2]); gate=Path(__file__).parent/'release'
 db=sqlite3.connect(workspace/'session.sqlite'); db.execute('CREATE TABLE held(x)'); db.commit()
@@ -62,7 +57,7 @@ start=time.monotonic()
 while not gate.exists() and time.monotonic()-start<10: time.sleep(.01)
 db.close()
 ''')
-        result = RUNNER["run"](app, timeout=1, grace=0.2)
+        result = RUNNER["run"](binary, timeout=1, grace=0.2)
         try:
             self.assertEqual(result.code, 1)
             self.assertIsNotNone(result.process)
@@ -71,7 +66,7 @@ db.close()
             self.assertTrue((result.workspace / "session.sqlite").is_file())
             self.assertIn("Preserved", result.output)
         finally:
-            (app / "Contents/MacOS/release").touch()
+            (binary.parent / "release").touch()
             if result.process is not None:
                 result.process.wait(timeout=5)
                 result.process.stdin.close()
@@ -79,30 +74,29 @@ db.close()
             if result.workspace is not None:
                 shutil.rmtree(result.workspace)
 
-    def test_unsupported_bundle_is_refused_before_launch(self):
-        app = self.bundle("raise RuntimeError('must not launch')\n")
-        binary = app / "Contents/MacOS/ActualExecutable"
+    def test_unsupported_binary_is_refused_before_launch(self):
+        binary = self.binary("raise RuntimeError('must not launch')\n")
         binary.write_text("#!/usr/bin/env python3\nraise RuntimeError('must not launch')\n")
         with self.assertRaisesRegex(ValueError, "protocol marker"):
-            RUNNER["run"](app)
+            RUNNER["run"](binary)
 
     def test_missing_owned_directory_is_reported_after_confirmed_exit(self):
-        app = self.bundle("import shutil, sys\nshutil.rmtree(sys.argv[2])\nprint('{}')\n")
-        result = RUNNER["run"](app)
+        binary = self.binary("import shutil, sys\nshutil.rmtree(sys.argv[2])\nprint('{}')\n")
+        result = RUNNER["run"](binary)
         self.assertEqual(result.code, 1)
         self.assertIn("Paper runner failed", result.output)
         self.assertIsNone(result.process)
 
     def test_noisy_child_has_bounded_output(self):
-        app = self.bundle("print('x' * 100000)\n")
-        result = RUNNER["run"](app)
+        binary = self.binary("print('x' * 100000)\n")
+        result = RUNNER["run"](binary)
         self.assertEqual(result.code, 1)
         self.assertIn("exceeded its bound", result.output)
         self.assertLess(len(result.output), RUNNER["OUTPUT_LIMIT"] + 200)
 
     def test_stop_to_a_closed_stdin_is_not_resent_at_cleanup(self):
-        app = self.bundle("import os, time\nos.close(0)\nprint('x' * 100000, flush=True)\ntime.sleep(0.5)\n")
-        result = RUNNER["run"](app)
+        binary = self.binary("import os, time\nos.close(0)\nprint('x' * 100000, flush=True)\ntime.sleep(0.5)\n")
+        result = RUNNER["run"](binary)
         self.assertEqual(result.code, 1)
         self.assertIn("exceeded its bound", result.output)
         self.assertIsNone(result.process)

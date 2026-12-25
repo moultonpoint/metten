@@ -5,89 +5,71 @@
 </picture>
 </h1>
 
-Metten is an open-source Mac app in development for running supported Kalshi strategies locally. It is designed around a shared engine that keeps strategy rules separate from purchasing, accounting, and recovery.
+Metten is an open-source, container-first Rust trading engine for running validated JSON strategies on Kalshi markets. Strategy rules stay cleanly separated from market-data feeds, order execution, accounting, and crash recovery.
 
 > [!NOTE]
-> **Early development:** Metten currently offers a read-only Sources prototype, a non-trading test session with saved history, and local JSON strategy preview and immutable versions. A controlled paper learning example now connects saved rules to finite simulated purchases, exact fees, settlement and market history. It uses synthetic inputs and an accelerated clock. Live trading and a public release are not available.
+> **Early development:** Metten currently runs validated JSON strategies in observed paper mode on live Kalshi BTC 15-minute data (plus controlled synthetic checks) inside a Linux container. Live real-money order execution (#12), parallel multi-strategy runs (#13), tick replay (#114), and the web dashboard (#115) are next on the roadmap. Paper results never prove live fills or profitability.
 
-[Controlled paper walkthrough](docs/strategies/paper.md) · [Write a strategy](docs/strategies/authoring.md) · [Agent authoring](docs/strategies/agent-authoring.md) · [Get started](#run-the-non-trading-foundation) · [Contributing](CONTRIBUTING.md) · [Product specification](METTEN_DESIGN_DRAFT_2026-11-12.md) · [Issues](https://github.com/moultonpoint/metten/issues)
+[Write a strategy](docs/strategies/authoring.md) · [Agent authoring](docs/strategies/agent-authoring.md) · [Strategy reference](docs/strategies/reference.md) · [Roadmap](docs/implementation-plan.md) · [Issues](https://github.com/moultonpoint/metten/issues)
 
-## What we're building
+## Quick start (Docker)
 
-The first version targets Bitcoin 15-minute markets, with independent paper runs and one live run. Strategies will use validated JSON rules, while the engine handles execution and safeguards. Paper is the default; real-money validation requires separate explicit authorization. Paper results do not prove live execution or future performance.
-
-Metten is intended to keep credentials in local-only Mac Keychain and nonsecret structured data in SQLite, without a Metten account or telemetry. These are product requirements, not fully verified guarantees. See the [product specification](METTEN_DESIGN_DRAFT_2026-11-12.md) and [architecture decision](docs/adr/0001-rust-engine-and-tauri-boundaries.md) for details.
-
-## Explore and contribute
-
-Browse the [implementation plan](docs/implementation-plan.md) and [open issues](https://github.com/moultonpoint/metten/issues) to see what's planned and what is ready. The [project vocabulary](GLOSSARY.md) explains the terms used throughout the documentation.
-
-See the [contribution guide](CONTRIBUTING.md) for setup, checks, and contribution boundaries. To report a vulnerability privately, use the [security policy](SECURITY.md).
-
-## Repository map
-
-- [`src/`](src/) — application interface.
-- [`src-tauri/`](src-tauri/) — native Mac integration.
-- [`crates/engine/`](crates/engine/) — shared engine and its tests.
-- [`tests/`](tests/) — interface and integration checks.
-- [`docs/`](docs/) — architecture decisions, implementation plan, and verification records.
-- [`scripts/`](scripts/) — development and verification tools.
-- [`assets/brand/`](assets/brand/README.md) — logo artwork and usage guidance.
-
-## Run the non-trading foundation
-
-Install Node.js 24 or later, the pinned Rust toolchain from `rust-toolchain.toml`, and Apple's Xcode Command Line Tools. Then:
+Build the container and verify the engine with zero credentials:
 
 ```sh
-npm ci
-npm run tauri dev
+docker build -t metten:local .
+docker run --rm metten:local validate /examples/learning.json
+docker run --rm metten:local check
 ```
 
-Sources exposes named read-only connections for Kalshi, BRTI, Coinbase and Kraken. Ordinary setup uses production market data. To connect Kalshi, enter its API key ID and PEM private key in Sources and save them to protected, local-only Mac Keychain, then press Connect for the source you want. Saving a key or reopening the app does not connect automatically. BRTI shares the Kalshi credential; authentication alone does not prove BRTI access. Received prices do not establish verified freshness, complete history or strategy usability; inspect each source's status and the [source profiles and limits](docs/sources/README.md).
+Run a strategy in observed paper mode with Docker Compose (using your own Kalshi API key ID and read-only PEM secret file):
 
-The Paper workspace runs the saved learning strategy with fixed settings, synthetic finite books and a 20× clock. It stays separate from Sources and makes no provider requests. Follow the [paper guide](docs/strategies/paper.md) for controls, fees, receipts and reopening.
+```sh
+mkdir -p secrets
+# Place your Kalshi RSA or Ed25519 PEM private key at ./secrets/kalshi.pem (chmod 0400)
+KALSHI_KEY_ID="your-kalshi-key-id" docker compose up --build
+```
 
-The separate controlled session still uses a manual test clock: start, advance and pause it. Now and History display committed SQLite records; reopening retains history and starts stopped. This session is not paper trading and has no orders or financial accounting.
+Stop cleanly after the current 15-minute market with `docker compose stop` (`SIGTERM`) or by touching `/data/stop-after-market`.
 
-Build a local Mac application with `npm run tauri build -- --bundles app`; open `target/release/bundle/macos/Metten.app`. This local bundle is not a signed/notarized public release.
+## Quick start (local Rust)
 
-The default workspace is the operating system's application-data directory for `com.metten.foundation`. For isolated checks, launch the bundle's `Contents/MacOS/metten` executable with `METTEN_TEST_WORKSPACE` set to a fresh temporary directory. Never point checks at another application's workspace. No workspace path is accepted from the screen.
+Requires Rust `1.100.0` (pinned in `rust-toolchain.toml`):
 
 ```sh
 cargo test --workspace --locked
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-npm run check
-npm run build
+cargo run --locked -p metten -- validate examples/learning.json
+cargo run --locked -p metten -- check
 ```
 
-See [the issue #2 verification record](docs/verification/issue-2.md) for exact local evidence and limitations.
+Run observed paper mode directly:
+
+```sh
+METTEN_WORKSPACE=./data \
+KALSHI_KEY_ID="your-kalshi-key-id" \
+KALSHI_PRIVATE_KEY_PATH=./secrets/kalshi.pem \
+cargo run --release --locked -p metten -- paper-run examples/learning.json examples/paper-settings.example.json
+```
+
+## Architecture
+
+See [ADR 0003](docs/adr/0003-linux-container-runtime.md) and the [code map](docs/agents/code-map.md):
+
+- [`crates/engine/`](crates/engine/) — pure Rust strategy parser/evaluator (`metten_rules_2`), fixed-point accounting (`10^-8 USD`), daily risk limits, SQLite WAL persistence, and duplicate-order recovery. Zero network or OS-specific dependencies.
+- [`crates/runtime/`](crates/runtime/) — portable Tokio market-data adapters (Kalshi WS/REST, BRTI, Coinbase, Kraken), mounted-file/environment credential loader, and observed/controlled paper driver.
+- [`crates/metten/`](crates/metten/) — Linux container CLI daemon (`paper-run`, `validate`, `check`) with graceful `SIGTERM`/`SIGINT` shutdown.
+- [`Dockerfile`](Dockerfile) & [`docker-compose.yml`](docker-compose.yml) — multi-stage non-root Linux container packaging.
+- [`examples/`](examples/) — learning strategy JSON and paper settings template.
+- [`docs/`](docs/README.md) — ADRs, implementation plan, and strategy authoring guides.
+
+## Security & credentials
+
+- Secrets are supplied at runtime via read-only mounted files (`KALSHI_PRIVATE_KEY_PATH`, default `/run/secrets/kalshi.pem`) and `KALSHI_KEY_ID` — never committed to Git, stored in SQLite, or written to logs.
+- Paper is the default. Live trading requires separate implementation (#12), security verification (#17), and explicit owner authorization (#19).
+- To report a vulnerability privately, see [SECURITY.md](SECURITY.md).
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
-
-Brand artwork and font provenance are documented in the [brand guide](assets/brand/README.md); those rights are not established by the software license.
-
-## Implementation documentation and drift checks
-
-The [EGM coverage map](docs/egm/README.md) links code-grounded component contracts through completed issue #4 and includes a repeatable drift-report request. These contracts cover the non-trading session, dummy credential integration and local strategy rules/version workflow; the product specification and accepted ADRs remain authoritative for intended behavior.
-
-### Interface
-
-- [Rust crates](crates/README.md) own controlled session state, rule validation/evaluation and immutable version recording; [native desktop integration](src-tauri/README.md) selects storage, validates requests and hosts the isolated credential proof; [the interface](src/README.md) displays native state and requests actions.
-- [Tests](tests/README.md), [native verification tooling](scripts/README.md), [CI](.github/workflows/checks.yml), [assets](assets/README.md), and [documentation](docs/README.md) explain supporting boundaries and evidence.
-- `package.json` defines `dev`, `check`, `build` and `tauri`. Development uses loopback port 5173 with `--strictPort`; checking performs TypeScript validation and JavaScript tests; building runs TypeScript and Vite. `tsconfig.json` checks `src` with strict ES2022/DOM settings and emits no TypeScript output.
-- `Cargo.toml` groups `crates/engine` and `src-tauri` with resolver 2. `rust-toolchain.toml` pins Rust 1.100.0 with rustfmt/clippy. `Cargo.lock` and `package-lock.json` record resolved dependencies; use locked Cargo checks and `npm ci` for reproducible installation.
-
-### Invariants
-
-The screen does not own saved truth. Accepted requests are not confirmed writes; errors preserve last confirmed history. The current foundation has no trading operation. Ordinary source setup supports protected Kalshi credentials; isolated verification uses separate dummy credentials. The [issue #4 evidence](docs/verification/issue-4.md#current-evidence-index) records bounded local strategy checks. The controlled rule evaluator is separate from session Start/Pause; read-only source receipt does not enable paper/live execution or establish release readiness. The [issue #5 evidence](docs/verification/issue-5.md#current-evidence-index) records bounded Kalshi production receipt and controlled source checks; ordinary production Keychain/GUI operation and BRTI access remain unverified.
-
-### Side Effects
-
-Application execution can create a local workspace, SQLite history and lock files. Explicit Sources actions can store or change provider credentials in Mac Keychain and connect directly to named providers for read-only market data. The isolated native verifier can create and remove owned disposable Keychains and workspaces. Build/install/check commands can download dependencies and create generated files, binaries and test resources. See the owning component contract before running them. `.gitignore` excludes private planning/research, credentials, runtime databases, dependency directories and build/schema output; no such records belong in drift reports.
-
-### Verification
-
-Use the existing relevant checks above and in CONTRIBUTING.md for implementation changes. Documentation-only drift checks inspect source, inventory, references and links; they do not require launching the application or repeating unchanged packaged evidence. The [initial report](docs/egm/2026-11-13_DRIFT_REPORT.md) records this baseline's findings and limits.
+Licensed under the [MIT License](LICENSE). Brand artwork and font provenance are documented in [assets/brand/README.md](assets/brand/README.md).

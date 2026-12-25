@@ -41,10 +41,38 @@ impl Key {
     }
     pub fn sign(&self, route: &Route, timestamp_ms: u64) -> Result<String, Failure> {
         let bytes = presign(route, timestamp_ms)?;
+        self.sign_raw(&bytes)
+    }
+
+    /// Signs a request strictly within the closed Kalshi V2 IOC order/reconciliation manifest.
+    pub fn sign_order_route(
+        &self,
+        method: &str,
+        path_with_query: &str,
+        timestamp_ms: u64,
+    ) -> Result<String, Failure> {
+        let path = path_with_query
+            .split('?')
+            .next()
+            .ok_or(Failure::InvalidRequest)?;
+        let allowed = matches!(
+            (method, path),
+            ("POST", "/trade-api/v2/portfolio/events/orders")
+                | ("GET", "/trade-api/v2/portfolio/orders")
+                | ("GET", "/trade-api/v2/portfolio/fills")
+        );
+        if !allowed {
+            return Err(Failure::InvalidRequest);
+        }
+        let message = format!("{timestamp_ms}{method}{path}");
+        self.sign_raw(&message)
+    }
+
+    fn sign_raw(&self, message: &str) -> Result<String, Failure> {
         Ok(STANDARD.encode(match self {
-            Self::Ed25519(key) => key.sign(bytes.as_bytes()).to_bytes().to_vec(),
+            Self::Ed25519(key) => key.sign(message.as_bytes()).to_bytes().to_vec(),
             Self::Rsa(key) => key
-                .try_sign_with_rng(&mut rsa::rand_core::OsRng, bytes.as_bytes())
+                .try_sign_with_rng(&mut rsa::rand_core::OsRng, message.as_bytes())
                 .map_err(|_| Failure::Signing)?
                 .to_vec(),
         }))

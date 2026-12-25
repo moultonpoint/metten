@@ -1493,6 +1493,16 @@ impl Recorder {
         attempt: i64,
         outcome: Option<crate::paper::Fill>,
     ) -> Result<(), crate::paper::Failure> {
+        self.paper_finish_attempt_mode(run, attempt, outcome, false)
+    }
+
+    pub(crate) fn paper_finish_attempt_mode(
+        &mut self,
+        run: i64,
+        attempt: i64,
+        outcome: Option<crate::paper::Fill>,
+        exchange: bool,
+    ) -> Result<(), crate::paper::Failure> {
         use crate::paper::{Failure, Fill};
         let tx = self.paper_tx()?;
         let (state,quantity,price,reservation,available):(String,i64,i64,i64,i64)=tx.query_row("SELECT state,quantity,price,reserved,available_millionths FROM paper_attempts WHERE run_id=?1 AND attempt_id=?2",params![run,attempt],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).map_err(paper_storage)?;
@@ -1502,7 +1512,7 @@ impl Recorder {
             Some(Fill::Zero {
                 available_millionths,
             }) => {
-                if available_millionths != available as u64 || fillable != 0 {
+                if !exchange && (available_millionths != available as u64 || fillable != 0) {
                     return Err(Failure::new("input_conflict"));
                 }
                 ("zero", 0, 0, 0, 0)
@@ -1517,27 +1527,52 @@ impl Recorder {
                     charge: c,
                 },
             ) => {
-                let ask = crate::strategy::Decimal::parse(&crate::paper::contract_cents(price))
-                    .map_err(|_| Failure::new("storage"))?;
-                if q == 0
-                    || q as i64 != fillable
-                    || matches!(outcome, Some(Fill::Full { .. })) != (fillable == quantity)
-                    || c != crate::paper::charge(q, ask)?
-                    || c.debit > reservation
-                {
-                    return Err(Failure::new("input_conflict"));
+                if exchange {
+                    let is_full = matches!(outcome, Some(Fill::Full { .. }));
+                    let max_cost = i128::from(q)
+                        .checked_mul(i128::from(price))
+                        .ok_or_else(|| Failure::new("range"))?;
+                    if q == 0
+                        || (q as i64) > quantity
+                        || is_full != (q as i64 == quantity)
+                        || c.cost < 0
+                        || c.fee < 0
+                        || c.cost.checked_add(c.fee) != Some(c.debit)
+                        || i128::from(c.cost) > max_cost
+                        || c.debit > reservation
+                    {
+                        return Err(Failure::new("input_conflict"));
+                    }
+                    (
+                        if is_full { "full" } else { "partial" },
+                        q as i64,
+                        c.cost,
+                        c.fee,
+                        c.debit,
+                    )
+                } else {
+                    let ask = crate::strategy::Decimal::parse(&crate::paper::contract_cents(price))
+                        .map_err(|_| Failure::new("storage"))?;
+                    if q == 0
+                        || q as i64 != fillable
+                        || matches!(outcome, Some(Fill::Full { .. })) != (fillable == quantity)
+                        || c != crate::paper::charge(q, ask)?
+                        || c.debit > reservation
+                    {
+                        return Err(Failure::new("input_conflict"));
+                    }
+                    (
+                        if fillable == quantity {
+                            "full"
+                        } else {
+                            "partial"
+                        },
+                        q as i64,
+                        c.cost,
+                        c.fee,
+                        c.debit,
+                    )
                 }
-                (
-                    if fillable == quantity {
-                        "full"
-                    } else {
-                        "partial"
-                    },
-                    q as i64,
-                    c.cost,
-                    c.fee,
-                    c.debit,
-                )
             }
         };
         if !["intent", "dispatched", "unknown"].contains(&state.as_str()) {

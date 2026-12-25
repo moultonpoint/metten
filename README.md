@@ -8,7 +8,7 @@
 Metten is an open-source, container-first Rust trading engine for running validated JSON strategies on Kalshi markets. Strategy rules stay cleanly separated from market-data feeds, order execution, accounting, and crash recovery.
 
 > [!NOTE]
-> **Early development:** Metten runs validated JSON strategies in observed paper mode (single-strategy `paper-run` or parallel multi-strategy `arena` off one shared live Kalshi/BRTI/Coinbase/Kraken feed), records rolling observed tick streams (`--record`), replays strategies deterministically (`replay`), and serves a live Strategy Arena HTTP API & web dashboard (`--dashboard` / `dashboard`) inside a Linux container. Live real-money order execution (#12) is next on the roadmap. Paper and replay results never prove live fills or profitability.
+> **Early development:** Metten runs validated JSON strategies in observed paper mode (single-strategy `paper-run` or parallel multi-strategy `arena` off one shared live Kalshi/BRTI/Coinbase/Kraken feed), records rolling observed tick streams (`--record`), replays strategies deterministically (`replay`), serves a live Strategy Arena HTTP API & web dashboard (`--dashboard` / `dashboard`), and includes the fixture-verified Kalshi V2 IOC order adapter (`kalshi_orders`, default-disabled behind `LiveSafetyCaps`). Live real-money execution stays gated behind security verification (#17) and explicit owner acceptance (#19). Paper, replay, and local fixture results never prove live fills or profitability.
 
 [Write a strategy](docs/strategies/authoring.md) · [Agent authoring](docs/strategies/agent-authoring.md) · [Strategy reference](docs/strategies/reference.md) · [Roadmap](docs/implementation-plan.md) · [Issues](https://github.com/moultonpoint/metten/issues)
 

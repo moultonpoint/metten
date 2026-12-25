@@ -3,6 +3,7 @@ pub mod budget;
 mod coinbase;
 mod discovery;
 mod kalshi;
+pub mod kalshi_orders;
 mod kraken;
 pub mod memory;
 pub mod signing;

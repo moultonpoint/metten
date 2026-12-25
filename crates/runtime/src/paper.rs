@@ -660,6 +660,50 @@ pub struct Frame {
     pub(crate) wake: Option<Arc<crate::providers::IntakeWake>>,
 }
 impl Frame {
+    /// Clones frame data without transferring upstream memory-pool permits or reader ownership.
+    pub fn clone_payload(&self) -> Self {
+        Self {
+            read_utc: self.read_utc,
+            now_utc: self.now_utc,
+            deferred: self.deferred,
+            open: self.open,
+            heard_utc: self.heard_utc,
+            epochs: self.epochs,
+            lost: self.lost,
+            markets: self.markets.clone(),
+            changes: self.changes.clone(),
+            confirmations: self.confirmations.clone(),
+            metadata: self.metadata.clone(),
+            seeds: self.seeds.clone(),
+            results: self.results.clone(),
+            rotated: self.rotated,
+            charge: None,
+            reader: None,
+            wake: None,
+        }
+    }
+    /// Clones current state for a quiet heartbeat or Go peek without re-delivering edge events.
+    pub fn clone_state_snapshot(&self) -> Self {
+        Self {
+            read_utc: self.read_utc,
+            now_utc: self.now_utc,
+            deferred: self.deferred,
+            open: self.open,
+            heard_utc: self.heard_utc,
+            epochs: self.epochs,
+            lost: [false; 6],
+            markets: self.markets.clone(),
+            changes: Vec::new(),
+            confirmations: Vec::new(),
+            metadata: Vec::new(),
+            seeds: self.seeds.clone(),
+            results: self.results.clone(),
+            rotated: self.rotated,
+            charge: None,
+            reader: None,
+            wake: None,
+        }
+    }
     fn unavailable(last_utc: i64, elapsed: Duration) -> Self {
         Self {
             now_utc: last_utc

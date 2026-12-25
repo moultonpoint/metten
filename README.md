@@ -8,7 +8,7 @@
 Metten is an open-source, container-first Rust trading engine for running validated JSON strategies on Kalshi markets. Strategy rules stay cleanly separated from market-data feeds, order execution, accounting, and crash recovery.
 
 > [!NOTE]
-> **Early development:** Metten currently runs validated JSON strategies in observed paper mode on live Kalshi BTC 15-minute data (plus controlled synthetic checks) inside a Linux container. Live real-money order execution (#12), parallel multi-strategy runs (#13), tick replay (#114), and the web dashboard (#115) are next on the roadmap. Paper results never prove live fills or profitability.
+> **Early development:** Metten runs validated JSON strategies in observed paper mode (single-strategy `paper-run` or parallel multi-strategy `arena` off one shared live Kalshi/BRTI/Coinbase/Kraken feed) inside a Linux container. Tick replay (#114), the live web dashboard (#115), and live real-money order execution (#12) are next on the roadmap. Paper results never prove live fills or profitability.
 
 [Write a strategy](docs/strategies/authoring.md) · [Agent authoring](docs/strategies/agent-authoring.md) · [Strategy reference](docs/strategies/reference.md) · [Roadmap](docs/implementation-plan.md) · [Issues](https://github.com/moultonpoint/metten/issues)
 
@@ -44,13 +44,20 @@ cargo run --locked -p metten -- validate examples/learning.json
 cargo run --locked -p metten -- check
 ```
 
-Run observed paper mode directly:
+Run observed paper mode directly (single strategy or parallel Strategy Arena):
 
 ```sh
+# Single strategy:
 METTEN_WORKSPACE=./data \
 KALSHI_KEY_ID="your-kalshi-key-id" \
 KALSHI_PRIVATE_KEY_PATH=./secrets/kalshi.pem \
 cargo run --release --locked -p metten -- paper-run examples/learning.json examples/paper-settings.example.json
+
+# Parallel Strategy Arena (all strategy JSON files in a folder on ONE shared live feed):
+METTEN_WORKSPACE=./data \
+KALSHI_KEY_ID="your-kalshi-key-id" \
+KALSHI_PRIVATE_KEY_PATH=./secrets/kalshi.pem \
+cargo run --release --locked -p metten -- arena examples examples/paper-settings.example.json
 ```
 
 ## Architecture

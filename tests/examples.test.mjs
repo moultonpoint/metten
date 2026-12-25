@@ -6,13 +6,15 @@ import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-test('examples/learning.json is valid format-2 strategy JSON', () => {
-  const raw = fs.readFileSync(path.join(root, 'examples/learning.json'), 'utf8');
-  const parsed = JSON.parse(raw);
-  assert.equal(parsed.format, 2);
-  assert.equal(typeof parsed.name, 'string');
-  assert.ok(Array.isArray(parsed.inputs) && parsed.inputs.length > 0);
-  assert.ok(Array.isArray(parsed.purchase_options) && parsed.purchase_options.length > 0);
+test('examples/learning.json and examples/learning-tight-cap.json are valid format-2 strategy JSON', () => {
+  for (const name of ['examples/learning.json', 'examples/learning-tight-cap.json']) {
+    const raw = fs.readFileSync(path.join(root, name), 'utf8');
+    const parsed = JSON.parse(raw);
+    assert.equal(parsed.format, 2);
+    assert.equal(typeof parsed.name, 'string');
+    assert.ok(Array.isArray(parsed.inputs) && parsed.inputs.length > 0);
+    assert.ok(Array.isArray(parsed.purchase_options) && parsed.purchase_options.length > 0);
+  }
 });
 
 test('examples/paper-settings.example.json has required numeric string fields', () => {

@@ -16,9 +16,14 @@ services:
       - ./examples:/strategies:ro
       - ${KALSHI_LOCAL_PEM_PATH:-./secrets/kalshi.pem}:/run/secrets/kalshi.pem:ro
     command:
-      - paper-run
-      - /strategies/learning.json
+      # Run all strategy JSON files in /strategies in parallel on one shared live feed:
+      - arena
+      - /strategies
       - /strategies/paper-settings.example.json
+      # Or run a single strategy file:
+      # - paper-run
+      # - /strategies/learning.json
+      # - /strategies/paper-settings.example.json
 
 volumes:
   metten-data:

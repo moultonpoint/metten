@@ -33,6 +33,7 @@ const INDEX_HTML: &str = include_str!("dashboard/index.html");
 const TOKENS_CSS: &str = include_str!("dashboard/tokens.css");
 const APP_CSS: &str = include_str!("dashboard/app.css");
 const APP_JS: &str = include_str!("dashboard/app.js");
+const INTER_WOFF2: &[u8] = include_bytes!("../../../assets/fonts/InterVariable.woff2");
 const SAMPLE_RECORDING_JSONL: &str = include_str!("../../../examples/btc15m-reversal-sample.jsonl");
 const DEFAULT_REPLAY_SETTINGS_JSON: &str =
     include_str!("../../../examples/paper-settings.example.json");
@@ -41,7 +42,7 @@ const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0
 const SAMPLE_RECORDING_ID: &str = "sample:btc15m-reversal";
 const WORKSPACE_RECORDING_ID: &str = "workspace:all";
 const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
-const CSP_HEADER: &str = "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+const CSP_HEADER: &str = "default-src 'self'; style-src 'self'; font-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 const DISCLAIMER: &str = "Paper and replay outcomes never prove live exchange acceptance or fills.";
 
 fn now_utc_ms() -> i64 {
@@ -407,6 +408,31 @@ fn text_response(
         .unwrap()
 }
 
+fn binary_response(
+    status: StatusCode,
+    content_type: &str,
+    cache_control: &str,
+    body: &'static [u8],
+    head_only: bool,
+) -> Response<Full<Bytes>> {
+    let payload = if head_only {
+        Bytes::new()
+    } else {
+        Bytes::from_static(body)
+    };
+    Response::builder()
+        .status(status)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::X_FRAME_OPTIONS, "DENY")
+        .header(header::REFERRER_POLICY, "no-referrer")
+        .header(header::CACHE_CONTROL, cache_control)
+        .header(header::CONTENT_SECURITY_POLICY, CSP_HEADER)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, body.len())
+        .body(Full::new(payload))
+        .unwrap()
+}
+
 fn json_response(status: StatusCode, value: &Value, head_only: bool) -> Response<Full<Bytes>> {
     let bytes = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
     let len = bytes.len();
@@ -694,6 +720,18 @@ async fn handle_request(
                 return method_not_allowed("GET, HEAD");
             }
             text_response(StatusCode::OK, "image/svg+xml", FAVICON_SVG, is_head)
+        }
+        "/assets/inter.woff2" => {
+            if !is_read {
+                return method_not_allowed("GET, HEAD");
+            }
+            binary_response(
+                StatusCode::OK,
+                "font/woff2",
+                "public, max-age=31536000, immutable",
+                INTER_WOFF2,
+                is_head,
+            )
         }
         "/healthz" => {
             if !is_read {
@@ -1304,6 +1342,7 @@ mod tests {
                 ("/assets/app.css", "text/css"),
                 ("/assets/app.js", "application/javascript"),
                 ("/assets/favicon.svg", "image/svg+xml"),
+                ("/assets/inter.woff2", "font/woff2"),
                 ("/healthz", "application/json"),
                 ("/api/recordings", "application/json"),
             ] {

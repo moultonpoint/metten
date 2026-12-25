@@ -1,16 +1,7 @@
 version: 2
 updates:
-  - package-ecosystem: npm
-    directory: /
-    schedule:
-      interval: weekly
-    groups:
-      npm-minor-patch:
-        applies-to: version-updates
-        patterns: ["*"]
-        update-types: [minor, patch]
   - package-ecosystem: cargo
-    # The root workspace includes crates/engine, src-tauri and Cargo.lock.
+    # The root workspace includes crates/engine, crates/runtime, crates/metten, and Cargo.lock.
     directory: /
     schedule:
       interval: weekly
@@ -19,6 +10,10 @@ updates:
         applies-to: version-updates
         patterns: ["*"]
         update-types: [minor, patch]
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
   - package-ecosystem: github-actions
     directory: /
     schedule:

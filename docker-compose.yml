@@ -1,0 +1,24 @@
+services:
+  metten:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: metten:local
+    restart: unless-stopped
+    stop_grace_period: 60s
+    environment:
+      METTEN_WORKSPACE: /data
+      METTEN_ENVIRONMENT: ${METTEN_ENVIRONMENT:-production}
+      KALSHI_KEY_ID: ${KALSHI_KEY_ID:-}
+      KALSHI_PRIVATE_KEY_PATH: /run/secrets/kalshi.pem
+    volumes:
+      - metten-data:/data
+      - ./examples:/strategies:ro
+      - ${KALSHI_LOCAL_PEM_PATH:-./secrets/kalshi.pem}:/run/secrets/kalshi.pem:ro
+    command:
+      - paper-run
+      - /strategies/learning.json
+      - /strategies/paper-settings.example.json
+
+volumes:
+  metten-data:

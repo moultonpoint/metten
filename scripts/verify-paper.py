@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Run the built app's synthetic-only check without launching a window."""
+"""Run the built metten binary's controlled synthetic paper check in an isolated workspace."""
 import json
 import os
 from pathlib import Path
-import plistlib
 import selectors
 import shutil
 import sqlite3
@@ -25,15 +24,10 @@ class Result:
     process: subprocess.Popen | None = None
 
 
-def executable(app):
-    contents = Path(app).resolve() / "Contents"
-    with (contents / "Info.plist").open("rb") as stream:
-        name = plistlib.load(stream).get("CFBundleExecutable")
-    if not isinstance(name, str) or not name or Path(name).name != name:
-        raise ValueError("Invalid bundle executable")
-    binary = (contents / "MacOS" / name).resolve()
-    if binary.parent != (contents / "MacOS").resolve() or not binary.is_file() or not os.access(binary, os.X_OK):
-        raise ValueError("Bundle executable unavailable")
+def executable(target):
+    binary = Path(target).resolve()
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise ValueError("Executable unavailable")
     found = False
     with binary.open("rb") as stream:
         overlap = b""
@@ -43,7 +37,7 @@ def executable(app):
                 break
             overlap = chunk[-len(PROTOCOL):]
     if not found:
-        raise ValueError("This bundle has no headless paper-check protocol marker")
+        raise ValueError("This binary has no headless paper-check protocol marker")
     return binary
 
 
@@ -66,8 +60,8 @@ def check_database(workspace):
             raise ValueError("Paper venue orders did not reconcile")
 
 
-def run(app, timeout=30, grace=5):
-    binary = executable(app)
+def run(target, timeout=30, grace=5):
+    binary = executable(target)
     workspace = Path(tempfile.mkdtemp(prefix="metten-paper-check-")).resolve()
     identity = workspace.stat()
     process = None
@@ -75,11 +69,22 @@ def run(app, timeout=30, grace=5):
     reason = ""
     selector = selectors.DefaultSelector()
     try:
-        environment = {key: value for key, value in os.environ.items() if key not in {"METTEN_TEST_WORKSPACE", "METTEN_VERIFY_FD", "METTEN_SOURCES_CHECK"}}
+        environment = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in {"METTEN_WORKSPACE", "METTEN_TEST_WORKSPACE", "METTEN_VERIFY_FD", "METTEN_SOURCES_CHECK"}
+        }
         environment["RUST_BACKTRACE"] = "0"
         # Unbuffered: a STOP the child can no longer read fails at once instead of staying
         # buffered for close() to resend (BrokenPipeError at cleanup).
-        process = subprocess.Popen([str(binary), "--paper-check", str(workspace)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment, bufsize=0)
+        process = subprocess.Popen(
+            [str(binary), "--paper-check", str(workspace)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=environment,
+            bufsize=0,
+        )
         os.set_blocking(process.stdout.fileno(), False)
         selector.register(process.stdout, selectors.EVENT_READ)
         deadline = time.monotonic() + timeout
@@ -153,7 +158,7 @@ def run(app, timeout=30, grace=5):
 
 if __name__ == "__main__":
     if len(sys.argv) != 2:
-        sys.exit("Usage: python3 scripts/verify-paper.py <built-Metten.app>")
+        sys.exit("Usage: python3 scripts/verify-paper.py <built-metten-binary>")
     try:
         outcome = run(sys.argv[1])
     except (OSError, ValueError) as error:

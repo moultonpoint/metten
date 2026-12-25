@@ -3,29 +3,33 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
+  # Job ID kept as `mac-foundation` to match main's branch-protection status check context;
+  # now runs natively on Linux and verifies the Docker container build.
   mac-foundation:
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
-          cache: npm
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff877f7e4c32 # master
         with:
           toolchain: 1.100.0
           components: rustfmt, clippy
-      - run: npm ci
-      - run: npm run lint
-      - run: python3 tests/credential-runner.test.py
-      - run: python3 tests/paper-runner.test.py
-      - run: python3 tests/check-staged.test.py
-      - run: npm run check
-      - run: npm run build
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
       - run: cargo fmt --all --check
       - run: cargo test --workspace --locked
       - name: Controlled full-hour history acceptance
         run: cargo test -p metten-engine --release --locked --test strategy -- --ignored --nocapture
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: npm run tauri build -- --bundles app
-      - run: python3 scripts/verify-paper.py target/release/bundle/macos/Metten.app
+      - run: cargo build --release --locked -p metten
+      - run: python3 scripts/verify-paper.py target/release/metten
+      - run: python3 tests/check-staged.test.py
+      - run: python3 tests/paper-runner.test.py
+      - run: node --test tests/examples.test.mjs
+      - name: Build and smoke-test Linux container
+        run: |
+          docker build -t metten:ci .
+          docker run --rm metten:ci --version
+          docker run --rm metten:ci validate /examples/learning.json
+          docker run --rm metten:ci check

@@ -1,0 +1,9 @@
+{
+  "quantity": "1",
+  "minimum_price": "1",
+  "maximum_price": "99",
+  "starting_balance": "100",
+  "maximum_loss": "25",
+  "profit_target": null,
+  "resume_next_day": true
+}

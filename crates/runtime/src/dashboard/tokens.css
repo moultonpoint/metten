@@ -1,0 +1,163 @@
+/* Hallmark · genre: modern-minimal · macrostructure: Workbench · theme: Cobalt · enrichment: none · nav: N13 · footer: Ft2 · contrast: pass (40–41) · slop: pass (42–45) · honest: pass (46) · chrome: pass (47) · tokens: pass (48) · responsive: pass (49) · icons: pass (30) · mobile: pass (34, 49, 50–57) */
+/* Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V5 */
+
+:root {
+  color-scheme: light dark;
+
+  /* Cool engineered Cobalt paper & ink (hue ~252–264, never pure #fff / #000) */
+  --color-paper: oklch(98.5% 0.004 252);
+  --color-paper-2: oklch(96.2% 0.006 252);
+  --color-paper-3: oklch(93.4% 0.009 254);
+  --color-rule: oklch(88% 0.01 254);
+  --color-rule-2: oklch(78% 0.013 255);
+  --color-ink: oklch(18.5% 0.018 258);
+  --color-ink-2: oklch(34% 0.016 258);
+  --color-muted: oklch(44% 0.014 256);
+
+  /* Electric Cobalt brand signal (Metten #304FFF in OKLCH) */
+  --color-accent: oklch(53% 0.24 264);
+  --color-accent-hover: oklch(46% 0.245 264);
+  --color-accent-soft: oklch(94.5% 0.032 264);
+  --color-accent-ink: oklch(98.5% 0.004 252);
+  --color-focus: oklch(53% 0.24 264);
+  --color-tap-highlight: oklch(53% 0.24 264 / 0.16);
+  --color-backdrop: oklch(14% 0.02 258 / 0.56);
+
+  /* Signature dark graphite showcase band (light -> dark -> light rhythm) */
+  --color-graphite: oklch(17.5% 0.016 258);
+  --color-graphite-2: oklch(21.5% 0.018 258);
+  --color-graphite-3: oklch(25.5% 0.019 258);
+  --color-graphite-rule: oklch(32% 0.016 258);
+  --color-graphite-ink: oklch(95% 0.006 252);
+  --color-graphite-ink-2: oklch(82% 0.01 255);
+  --color-graphite-muted: oklch(68% 0.012 256);
+  --color-graphite-accent: oklch(68% 0.2 264);
+  --color-graphite-gain: oklch(75% 0.14 154);
+  --color-graphite-loss: oklch(74% 0.17 25);
+  --color-graphite-error-border: oklch(42% 0.11 25);
+  --color-graphite-error-bg: oklch(22% 0.045 25);
+  --color-graphite-error-ink: oklch(86% 0.08 25);
+
+  /* Operational status semantics (always paired with icon + text label) */
+  --color-gain: oklch(44% 0.145 154);
+  --color-gain-bg: oklch(94.5% 0.03 154);
+  --color-gain-border: oklch(82% 0.07 154);
+  --color-loss: oklch(48% 0.19 25);
+  --color-loss-bg: oklch(95% 0.028 25);
+  --color-loss-border: oklch(82% 0.08 25);
+  --color-warn: oklch(48% 0.135 68);
+  --color-warn-bg: oklch(95.5% 0.035 80);
+  --color-warn-border: oklch(83% 0.08 75);
+
+  /* Typography — Space Grotesk display, Inter body (Metten brand), JetBrains Mono readouts */
+  --font-display: "Space Grotesk", "Avenir Next", "Segoe UI", ui-sans-serif, sans-serif;
+  --font-body: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", ui-sans-serif, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Major-third type scale */
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+  --text-base: 1rem;
+  --text-md: 1.125rem;
+  --text-lg: 1.375rem;
+  --text-xl: 1.75rem;
+  --text-2xl: 2.125rem;
+
+  /* 4pt spacing scale */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-7: 28px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+
+  /* Tight ruler-drawn Cobalt radii */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
+
+  /* Motion — explicit named easings only, zero bounce */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in: cubic-bezier(0.7, 0, 0.84, 0);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --dur-fast: 140ms;
+  --dur-base: 220ms;
+
+  --shadow-subtle: 0 1px 2px oklch(19% 0.018 258 / 0.06);
+  --shadow-dialog: 0 20px 50px oklch(14% 0.02 258 / 0.28);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --color-paper: oklch(14.5% 0.014 258);
+    --color-paper-2: oklch(18% 0.016 258);
+    --color-paper-3: oklch(21.5% 0.017 258);
+    --color-rule: oklch(28% 0.015 258);
+    --color-rule-2: oklch(37% 0.016 258);
+    --color-ink: oklch(94.5% 0.006 252);
+    --color-ink-2: oklch(81% 0.01 255);
+    --color-muted: oklch(66% 0.012 256);
+
+    --color-accent: oklch(65% 0.205 264);
+    --color-accent-hover: oklch(71% 0.195 264);
+    --color-accent-soft: oklch(23% 0.055 264);
+    --color-accent-ink: oklch(14.5% 0.014 258);
+    --color-focus: oklch(72% 0.19 264);
+
+    --color-graphite: oklch(12% 0.013 258);
+    --color-graphite-2: oklch(16% 0.015 258);
+    --color-graphite-3: oklch(20% 0.017 258);
+    --color-graphite-rule: oklch(27% 0.015 258);
+
+    --color-gain: oklch(73% 0.145 154);
+    --color-gain-bg: oklch(22% 0.042 154);
+    --color-gain-border: oklch(36% 0.075 154);
+    --color-loss: oklch(71% 0.165 25);
+    --color-loss-bg: oklch(23% 0.048 25);
+    --color-loss-border: oklch(39% 0.085 25);
+    --color-warn: oklch(77% 0.13 78);
+    --color-warn-bg: oklch(24% 0.045 78);
+    --color-warn-border: oklch(40% 0.08 78);
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --color-paper: oklch(14.5% 0.014 258);
+  --color-paper-2: oklch(18% 0.016 258);
+  --color-paper-3: oklch(21.5% 0.017 258);
+  --color-rule: oklch(28% 0.015 258);
+  --color-rule-2: oklch(37% 0.016 258);
+  --color-ink: oklch(94.5% 0.006 252);
+  --color-ink-2: oklch(81% 0.01 255);
+  --color-muted: oklch(66% 0.012 256);
+
+  --color-accent: oklch(65% 0.205 264);
+  --color-accent-hover: oklch(71% 0.195 264);
+  --color-accent-soft: oklch(23% 0.055 264);
+  --color-accent-ink: oklch(14.5% 0.014 258);
+  --color-focus: oklch(72% 0.19 264);
+
+  --color-graphite: oklch(12% 0.013 258);
+  --color-graphite-2: oklch(16% 0.015 258);
+  --color-graphite-3: oklch(20% 0.017 258);
+  --color-graphite-rule: oklch(27% 0.015 258);
+
+  --color-gain: oklch(73% 0.145 154);
+  --color-gain-bg: oklch(22% 0.042 154);
+  --color-gain-border: oklch(36% 0.075 154);
+  --color-loss: oklch(71% 0.165 25);
+  --color-loss-bg: oklch(23% 0.048 25);
+  --color-loss-border: oklch(39% 0.085 25);
+  --color-warn: oklch(77% 0.13 78);
+  --color-warn-bg: oklch(24% 0.045 78);
+  --color-warn-border: oklch(40% 0.08 78);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}

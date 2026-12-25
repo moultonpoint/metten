@@ -18,6 +18,11 @@ base64 = "0.23.1"
 libc = "0.2.191"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["raw_value"] }
+http = "=1.5.0"
+http-body-util = "=0.1.5"
+hyper = { version = "=1.12.0", features = ["http1", "server"] }
+hyper-util = { version = "=0.1.21", features = ["tokio"] }
+bytes = "=1.12.1"
 
 [dev-dependencies]
 tokio = { version = "=1.54.1", features = ["test-util", "rt-multi-thread"] }

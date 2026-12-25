@@ -8,7 +8,7 @@
 Metten is an open-source, container-first Rust trading engine for running validated JSON strategies on Kalshi markets. Strategy rules stay cleanly separated from market-data feeds, order execution, accounting, and crash recovery.
 
 > [!NOTE]
-> **Early development:** Metten runs validated JSON strategies in observed paper mode (single-strategy `paper-run` or parallel multi-strategy `arena` off one shared live Kalshi/BRTI/Coinbase/Kraken feed), records rolling observed tick streams (`--record`), and replays strategies deterministically at full CPU speed (`replay`) inside a Linux container. The live web dashboard (#115) and live real-money order execution (#12) are next on the roadmap. Paper and replay results never prove live fills or profitability.
+> **Early development:** Metten runs validated JSON strategies in observed paper mode (single-strategy `paper-run` or parallel multi-strategy `arena` off one shared live Kalshi/BRTI/Coinbase/Kraken feed), records rolling observed tick streams (`--record`), replays strategies deterministically (`replay`), and serves a live Strategy Arena HTTP API & web dashboard (`--dashboard` / `dashboard`) inside a Linux container. Live real-money order execution (#12) is next on the roadmap. Paper and replay results never prove live fills or profitability.
 
 [Write a strategy](docs/strategies/authoring.md) · [Agent authoring](docs/strategies/agent-authoring.md) · [Strategy reference](docs/strategies/reference.md) · [Roadmap](docs/implementation-plan.md) · [Issues](https://github.com/moultonpoint/metten/issues)
 
@@ -30,7 +30,14 @@ mkdir -p secrets
 KALSHI_KEY_ID="your-kalshi-key-id" docker compose up --build
 ```
 
-Stop cleanly after the current 15-minute market with `docker compose stop` (`SIGTERM`) or by touching `/data/stop-after-market`.
+Stop cleanly after the current 15-minute market with `docker compose stop` (`SIGTERM`), from the web dashboard (`http://127.0.0.1:8080`), or by touching `/data/stop-after-market`.
+
+Run the standalone Strategy Arena web dashboard & JSON validator with zero credentials:
+
+```sh
+docker run --rm -p 127.0.0.1:8080:8080 metten:local dashboard --bind 0.0.0.0:8080
+# Open http://127.0.0.1:8080
+```
 
 ## Quick start (local Rust)
 
@@ -69,7 +76,7 @@ See [ADR 0003](docs/adr/0003-linux-container-runtime.md) and the [code map](docs
 
 - [`crates/engine/`](crates/engine/) — pure Rust strategy parser/evaluator (`metten_rules_2`), fixed-point accounting (`10^-8 USD`), daily risk limits, SQLite WAL persistence, and duplicate-order recovery. Zero network or OS-specific dependencies.
 - [`crates/runtime/`](crates/runtime/) — portable Tokio market-data adapters (Kalshi WS/REST, BRTI, Coinbase, Kraken), mounted-file/environment credential loader, and observed/controlled paper driver.
-- [`crates/metten/`](crates/metten/) — Linux container CLI daemon (`paper-run`, `arena`, `replay`, `validate`, `check`) with graceful `SIGTERM`/`SIGINT` shutdown.
+- [`crates/metten/`](crates/metten/) — Linux container CLI daemon (`paper-run`, `arena`, `dashboard`, `replay`, `validate`, `check`) with graceful `SIGTERM`/`SIGINT` shutdown.
 - [`Dockerfile`](Dockerfile) & [`docker-compose.yml`](docker-compose.yml) — multi-stage non-root Linux container packaging.
 - [`examples/`](examples/) — learning strategy JSON and paper settings template.
 - [`docs/`](docs/README.md) — ADRs, implementation plan, and strategy authoring guides.

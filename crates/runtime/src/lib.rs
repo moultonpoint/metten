@@ -2,6 +2,7 @@
 //! single-strategy observed paper execution, and parallel multi-strategy Strategy Arena.
 
 pub mod arena;
+pub mod http;
 pub mod paper;
 pub mod provider_credential;
 pub mod providers;

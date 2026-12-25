@@ -9,11 +9,14 @@ services:
     environment:
       METTEN_WORKSPACE: /data
       METTEN_ENVIRONMENT: ${METTEN_ENVIRONMENT:-production}
+      METTEN_HTTP_BIND: 0.0.0.0:8080
       METTEN_RECORD_TICKS: ${METTEN_RECORD_TICKS:-0}
       METTEN_RECORD_MAX_MIB: ${METTEN_RECORD_MAX_MIB:-512}
       METTEN_RECORD_MAX_AGE_DAYS: ${METTEN_RECORD_MAX_AGE_DAYS:-14}
       KALSHI_KEY_ID: ${KALSHI_KEY_ID:-}
       KALSHI_PRIVATE_KEY_PATH: /run/secrets/kalshi.pem
+    ports:
+      - "127.0.0.1:${METTEN_DASHBOARD_PORT:-8080}:8080"
     volumes:
       - metten-data:/data
       - ./examples:/strategies:ro

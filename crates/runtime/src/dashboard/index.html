@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f8fafc" id="theme-color-meta">
+  <title>Metten — Strategy Arena</title>
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/tokens.css">
+  <link rel="stylesheet" href="/assets/app.css">
+  <script src="/assets/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <div class="brand-group">
+        <a class="brand-link" href="#arena" aria-label="Metten Strategy Arena home" translate="no">
+          <svg class="brand-lockup" viewBox="-32 -32 1060.29 234" width="144" height="32" role="img" aria-label="Metten">
+            <g>
+              <path fill="currentColor" d="M95.35 0H181.83C198.83 0 210.65 10.35 210.65 28.09V36.22C210.65 53.22 198.83 63.57 182.57 63.57H152.26C143.39 63.57 140.43 60.61 136 55.43C130.83 49.52 124.91 48.04 116.04 48.04H63.57C59.87 48.04 58.39 45.83 60.61 41.39L76.13 11.83C80.57 3.7 85.74 0 95.35 0Z"/>
+              <path fill="#304FFF" d="M30.3 53.96H116.04C133.04 53.96 144.13 67.26 138.22 82.78L124.91 107.17C122.7 112.35 118.26 114.57 110.87 114.57H30.3C13.3 114.57 0 102 0 84.26C0 67.26 13.3 53.96 30.3 53.96Z" transform="translate(0 0.74)"/>
+              <path fill="currentColor" d="M68.74 121.96H114.57C127.13 121.96 133.78 119 138.22 110.87C141.17 101.26 147.83 97.57 156.7 97.57H181.83C198.83 97.57 210.65 110.87 210.65 127.87V141.91C210.65 158.91 198.83 170 181.83 170H68.74C53.96 170 42.87 158.91 42.87 145.61C42.87 132.3 53.96 121.96 68.74 121.96Z"/>
+            </g>
+            <g>
+              <path fill="currentColor" d="M297.79 152.1H256.65V39.02H295.15V56.18H297.13Q301.75 46.94 310.88 41.88Q320.01 36.82 331.89 36.82Q357.85 36.82 367.31 56.18H369.29Q380.95 36.82 406.25 36.82Q426.93 36.82 436.72 48.7Q446.51 60.58 446.51 79.72V152.1H405.15V88.3Q405.15 78.84 402.07 75.54Q398.99 72.24 389.09 72.24Q379.19 72.24 375.67 75.43Q372.15 78.62 372.15 87.64V152.1H330.79V88.3Q330.79 78.84 327.71 75.54Q324.63 72.24 314.73 72.24Q304.83 72.24 301.31 75.43Q297.79 78.62 297.79 87.64Z"/>
+              <path fill="currentColor" d="M513.17 154.3Q485.67 154.3 470.71 139.12Q455.75 123.94 455.75 96.66Q455.75 68.5 471.04 52.66Q486.33 36.82 514.49 36.82Q541.11 36.82 555.19 50.9Q569.27 64.98 569.27 88.3Q569.27 95.12 567.51 105.02H494.25Q494.69 114.04 498.54 117.01Q502.39 119.98 513.83 119.98Q521.09 119.98 524.06 118.33Q527.03 116.68 527.03 112.94V112.5H567.95V115.14Q567.95 132.52 552.99 143.41Q538.03 154.3 513.17 154.3ZM512.29 69.38Q502.83 69.38 498.76 72.46Q494.69 75.54 494.25 82.58H529.89Q529.45 69.38 512.29 69.38Z"/>
+              <path fill="currentColor" d="M631.31 154.3Q608.21 154.3 597.32 144.73Q586.43 135.16 586.43 114.7V72.9H571.47V39.02H587.75L595.01 15.7H627.79V39.02H657.71V72.9H627.79V108.54Q627.79 113.6 630.21 115.36Q632.63 117.12 639.67 117.12H657.71V151.66Q646.27 154.3 631.31 154.3Z"/>
+              <path fill="currentColor" d="M723.27 154.3Q700.17 154.3 689.28 144.73Q678.39 135.16 678.39 114.7V72.9H663.43V39.02H679.71L686.97 15.7H719.75V39.02H749.67V72.9H719.75V108.54Q719.75 113.6 722.17 115.36Q724.59 117.12 731.63 117.12H749.67V151.66Q738.23 154.3 723.27 154.3Z"/>
+              <path fill="currentColor" d="M813.25 154.3Q785.75 154.3 770.79 139.12Q755.83 123.94 755.83 96.66Q755.83 68.5 771.12 52.66Q786.41 36.82 814.57 36.82Q841.19 36.82 855.27 50.9Q869.35 64.98 869.35 88.3Q869.35 95.12 867.59 105.02H794.33Q794.77 114.04 798.62 117.01Q802.47 119.98 813.91 119.98Q821.17 119.98 824.14 118.33Q827.11 116.68 827.11 112.94V112.5H868.03V115.14Q868.03 132.52 853.07 143.41Q838.11 154.3 813.25 154.3ZM812.37 69.38Q802.91 69.38 798.84 72.46Q794.77 75.54 794.33 82.58H829.97Q829.53 69.38 812.37 69.38Z"/>
+              <path fill="currentColor" d="M919.73 152.1H878.59V39.02H917.09V56.18H919.07Q923.69 46.72 933.48 41.77Q943.27 36.82 956.03 36.82Q976.71 36.82 986.5 48.7Q996.29 60.58 996.29 79.72V152.1H954.93V88.3Q954.93 78.84 951.52 75.54Q948.11 72.24 937.55 72.24Q927.21 72.24 923.47 75.43Q919.73 78.62 919.73 87.64Z"/>
+            </g>
+          </svg>
+        </a>
+
+        <nav class="nav-links" aria-label="Dashboard sections">
+          <a class="nav-link" href="#arena" aria-current="location">Arena</a>
+          <a class="nav-link" href="#journal">Journal</a>
+          <a class="nav-link" href="#inspector">Strategy Inspector</a>
+        </nav>
+      </div>
+
+      <div class="topbar-actions">
+        <button type="button" class="btn btn--compact btn--kbd" id="btn-cmd" aria-label="Open command palette">
+          <svg class="ico ico--sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+          <span>Command</span>
+          <span class="kbd-chip" translate="no">⌘&nbsp;K</span>
+        </button>
+
+        <button type="button" class="btn btn--compact btn--icon" id="btn-theme" aria-label="Toggle light or dark theme" title="Toggle theme">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+        </button>
+
+        <button type="button" class="btn btn--compact btn--warn" id="btn-pause" disabled>
+          <svg class="ico ico--sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
+          <span>Pause All</span>
+        </button>
+
+        <button type="button" class="btn btn--compact btn--danger" id="btn-stop" disabled>
+          <svg class="ico ico--sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>
+          <span>Stop After Market</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content" class="main-content">
+    <div class="shell">
+      <div id="status-banner" class="status-banner" role="status" aria-live="polite" hidden>
+        <span id="status-banner-text"></span>
+        <button type="button" class="btn btn--compact" id="btn-dismiss-banner">Dismiss</button>
+      </div>
+
+      <div class="workspace-head">
+        <div>
+          <h1 class="workspace-title">Strategy Arena</h1>
+          <p class="workspace-sub" id="workspace-subtitle">Parallel strategies sharing one observed feed, isolated SQLite ledgers, and deterministic rules.</p>
+        </div>
+        <div class="head-meta">
+          <span class="badge badge--paper" id="badge-mode">
+            <svg class="ico ico--sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/></svg>
+            <span id="badge-mode-text">Paper Mode</span>
+          </span>
+          <span class="badge" id="badge-runtime">Connecting…</span>
+          <span class="badge" id="badge-recorder" hidden>Recording</span>
+        </div>
+      </div>
+
+      <section class="kpi-band" aria-label="Arena totals">
+        <div class="kpi-cell">
+          <span class="kpi-label">Settled Net (Paper)</span>
+          <span class="kpi-value" id="kpi-settled">$0.00</span>
+          <span class="kpi-note" id="kpi-settled-note">Realized across closed markets</span>
+        </div>
+        <div class="kpi-cell">
+          <span class="kpi-label">Pending Exposure</span>
+          <span class="kpi-value" id="kpi-pending">$0.00</span>
+          <span class="kpi-note" id="kpi-pending-note">Unsettled open holdings</span>
+        </div>
+        <div class="kpi-cell">
+          <span class="kpi-label">Confirmed Fills / Attempts</span>
+          <span class="kpi-value" id="kpi-fills">0 / 0</span>
+          <span class="kpi-note" id="kpi-fills-note">0 full · 0 partial · 0 zero-fill</span>
+        </div>
+        <div class="kpi-cell">
+          <span class="kpi-label">Active Market &amp; Feeds</span>
+          <span class="kpi-value" id="kpi-feeds">0 / 4</span>
+          <span class="kpi-note" id="kpi-feeds-note" translate="no">Waiting for active market…</span>
+        </div>
+      </section>
+
+      <div class="feed-strip" aria-label="Live feed health and current market">
+        <div class="feed-sources" id="feed-sources">
+          <span class="source-pill" data-state="idle">Kalshi: Loading…</span>
+          <span class="source-pill" data-state="idle">BRTI: Loading…</span>
+          <span class="source-pill" data-state="idle">Coinbase: Loading…</span>
+          <span class="source-pill" data-state="idle">Kraken: Loading…</span>
+        </div>
+        <div class="market-pill" id="active-market-pill">
+          <span id="active-market-ticker" translate="no">No active market</span>
+          <progress class="window-progress" id="window-progress" max="100" value="0" aria-label="Current 15-minute window progress"></progress>
+          <span id="active-market-clock">--:--</span>
+        </div>
+      </div>
+
+      <section id="arena" class="panel-section" aria-labelledby="heading-arena">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title" id="heading-arena">Leaderboard</h2>
+            <p class="section-desc">Ranked by settled net P&amp;L. Settled profit, open exposure, order attempts, and confirmed fills remain separate.</p>
+          </div>
+          <button type="button" class="btn btn--compact" id="btn-refresh">
+            <svg class="ico ico--sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+            <span>Refresh</span>
+          </button>
+        </div>
+
+        <div class="table-frame">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col">Strategy</th>
+                <th scope="col" class="num">Settled P&amp;L</th>
+                <th scope="col" class="num">Pending</th>
+                <th scope="col" class="num">Cash</th>
+                <th scope="col" class="num">Fills / Attempts</th>
+                <th scope="col" class="num">Win Rate</th>
+                <th scope="col" class="num">Fees</th>
+                <th scope="col">Top Skip Reason</th>
+                <th scope="col">Journal</th>
+              </tr>
+            </thead>
+            <tbody id="arena-tbody">
+              <tr>
+                <td colspan="9" class="empty-cell">Loading strategy arena…</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="journal" class="panel-section" aria-labelledby="heading-journal">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title" id="heading-journal">Market Journal</h2>
+            <p class="section-desc" id="journal-subtitle">Select a strategy to inspect per-market attempts, fills, fees, settlements, and skip reasons.</p>
+          </div>
+
+          <div class="toolbar">
+            <div class="field-group">
+              <label class="field-label" for="journal-strategy-select">Strategy</label>
+              <select class="control-select" id="journal-strategy-select" name="strategy">
+                <option value="">No strategies loaded</option>
+              </select>
+            </div>
+
+            <div class="field-group">
+              <span class="field-label" id="filter-label">Filter Markets</span>
+              <div class="filter-group" role="group" aria-labelledby="filter-label">
+                <button type="button" class="filter-btn" data-filter="all" aria-pressed="true">All</button>
+                <button type="button" class="filter-btn" data-filter="filled" aria-pressed="false">Filled</button>
+                <button type="button" class="filter-btn" data-filter="skipped" aria-pressed="false">Skipped</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="skip-bar" id="skip-bar" aria-label="Skip reason counts"></div>
+
+        <div class="table-frame">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col">Market</th>
+                <th scope="col">Opened</th>
+                <th scope="col">Outcome / Reason</th>
+                <th scope="col">Side</th>
+                <th scope="col" class="num">Price</th>
+                <th scope="col" class="num">Attempt</th>
+                <th scope="col" class="num">Filled</th>
+                <th scope="col" class="num">Fee</th>
+                <th scope="col" class="num">Settled Net</th>
+              </tr>
+            </thead>
+            <tbody id="journal-tbody">
+              <tr>
+                <td colspan="9" class="empty-cell">Select a strategy above to view recorded markets.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="journal-footer">
+          <span class="kpi-note" id="journal-count">0 markets shown</span>
+          <button type="button" class="btn btn--compact" id="btn-load-more" hidden>Load Earlier Markets</button>
+        </div>
+      </section>
+    </div>
+
+    <section id="inspector" class="graphite-band" aria-labelledby="heading-inspector">
+      <div class="shell">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title" id="heading-inspector">Strategy Inspector</h2>
+            <p class="section-desc">Validate any <code translate="no">metten_rules_2</code> JSON against the Rust engine and read its deterministic plain-English rule explanation.</p>
+          </div>
+        </div>
+
+        <div class="inspector-grid">
+          <div>
+            <div class="inspector-controls">
+              <div class="field-group">
+                <label class="field-label" for="inspector-preset">Load Active Strategy</label>
+                <select class="control-select" id="inspector-preset" name="preset">
+                  <option value="">Choose a loaded strategy…</option>
+                </select>
+              </div>
+
+              <label class="btn file-label">
+                <svg class="ico ico--sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                <span>Upload JSON</span>
+                <input type="file" id="inspector-file" accept=".json,application/json" class="sr-only">
+              </label>
+
+              <div class="field-group">
+                <label class="field-label" for="inspector-slug">Save Slug (Optional)</label>
+                <input type="text" class="control-input" id="inspector-slug" name="slug" autocomplete="off" spellcheck="false" placeholder="momentum-v2…">
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="inspector-json">Strategy JSON (<code translate="no">format: 2</code>)</label>
+              <textarea id="inspector-json" class="code-editor" name="strategy_json" spellcheck="false" autocomplete="off" aria-describedby="inspector-help" placeholder="{&quot;format&quot;: 2, &quot;name&quot;: &quot;…&quot;}"></textarea>
+            </div>
+            <div id="inspector-help" class="field-help" role="status" aria-live="polite">Paste or upload a strategy file, then validate against the Rust engine.</div>
+
+            <div class="inspector-controls mt-3">
+              <button type="button" class="btn btn--primary" id="btn-validate">
+                <svg class="ico ico--sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+                <span>Validate Strategy</span>
+              </button>
+              <button type="button" class="btn" id="btn-save-strategy">
+                <svg class="ico ico--sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+                <span>Save to Strategies Folder</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="readout-card" aria-live="polite">
+            <div class="readout-bar">
+              <span translate="no">POST /api/strategies/validate</span>
+              <span class="badge" id="readout-status">Idle</span>
+            </div>
+            <div class="readout-body" id="readout-body">
+              <h3 class="readout-title">No strategy validated yet</h3>
+              <p class="section-desc">Choose a strategy on the left or paste JSON to inspect its required sources, memory budget, and exact purchase rules.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="shell footer-inner">
+      <span id="footer-disclaimer">Metten container runtime · Paper and replay results never prove live fills.</span>
+      <span id="footer-updated">Waiting for first poll…</span>
+      <div class="footer-links">
+        <a href="/healthz" translate="no">/healthz</a>
+        <a href="/api/status" translate="no">/api/status</a>
+        <a href="/api/strategies" translate="no">/api/strategies</a>
+      </div>
+    </div>
+  </footer>
+
+  <dialog id="cmd-dialog" class="modal" aria-label="Command palette">
+    <input type="search" id="cmd-input" class="cmd-search" autocomplete="off" spellcheck="false" placeholder="Jump to section, strategy, or control…">
+    <ul id="cmd-list" class="cmd-list" role="listbox" aria-label="Commands"></ul>
+  </dialog>
+
+  <dialog id="stop-dialog" class="modal" aria-labelledby="stop-dialog-title">
+    <div class="modal-head">
+      <h2 class="modal-title" id="stop-dialog-title">Stop Arena After Current Market?</h2>
+    </div>
+    <div class="modal-body">
+      <p class="m-0">Fencing stop-after-market blocks new purchases on every active strategy immediately and lets any open 15-minute holding finish cleanly before the container exits.</p>
+    </div>
+    <div class="modal-actions">
+      <button type="button" class="btn btn--compact" id="btn-stop-cancel">Cancel</button>
+      <button type="button" class="btn btn--compact btn--danger" id="btn-stop-confirm">Confirm Stop After Market</button>
+    </div>
+  </dialog>
+</body>
+</html>

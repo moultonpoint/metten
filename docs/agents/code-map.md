@@ -15,7 +15,8 @@ Use this map to find a change's entry point, boundaries, and existing tests.
 | Observed paper driver, restart loop, controlled check | [crates/runtime/src/paper.rs](../../crates/runtime/src/paper.rs), [crates/runtime/src/lib.rs](../../crates/runtime/src/lib.rs) | Inline tests in `paper.rs`; [scripts/verify-paper.py](../../scripts/verify-paper.py) |
 | Parallel Strategy Arena & shared feed fan-out | [crates/runtime/src/arena.rs](../../crates/runtime/src/arena.rs) | Inline `arena::tests` (fan-out, overflow isolation, parallel accounting, workspace lock) |
 | Observed tick recorder & fast deterministic replay | [crates/runtime/src/replay.rs](../../crates/runtime/src/replay.rs) | Inline `replay::tests` (exact decimal roundtrip, disk/age pruning, live-vs-replay parity) |
-| Linux container CLI daemon (`paper-run`, `arena`, `replay`, `validate`, `check`) | [crates/metten/src/main.rs](../../crates/metten/src/main.rs) | `scripts/verify-paper.py`, [Dockerfile](../../Dockerfile), [docker-compose.yml](../../docker-compose.yml) |
+| Container HTTP API & Strategy Arena web dashboard | [crates/runtime/src/http.rs](../../crates/runtime/src/http.rs), `crates/runtime/src/dashboard/` | Inline `http::tests` (endpoints, validation, pause/stop fencing, secret-free guarantee); [tests/dashboard.test.mjs](../../tests/dashboard.test.mjs) |
+| Linux container CLI daemon (`paper-run`, `arena`, `dashboard`, `replay`, `validate`, `check`) | [crates/metten/src/main.rs](../../crates/metten/src/main.rs) | `scripts/verify-paper.py`, [Dockerfile](../../Dockerfile), [docker-compose.yml](../../docker-compose.yml) |
 | CI & verification helpers | [.github/workflows/checks.yml](../../.github/workflows/checks.yml), [.github/workflows/codeql.yml](../../.github/workflows/codeql.yml), [scripts/check-staged.py](../../scripts/check-staged.py) | `tests/{check-staged.test.py,paper-runner.test.py,examples.test.mjs}` |
 
 ## Key symbols in `crates/engine/src/strategy.rs`

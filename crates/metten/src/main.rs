@@ -2,11 +2,12 @@
 
 use metten_engine::ValidatedStrategy;
 use metten_runtime::{
-    ContainerSession, SourceFeed, arena, paper, provider_credential::FileEnvStore,
+    ContainerSession, SourceFeed, arena, http, paper, provider_credential::FileEnvStore,
     providers::Environment, replay,
 };
 use std::{
     ffi::OsString,
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -40,7 +41,8 @@ fn usage() -> &'static str {
 Usage:\n\
   metten paper-run [--record] <strategy.json> <settings.json>\n\
   metten --paper-run [--record] <strategy.json> <settings.json>\n\
-  metten arena [--record] <strategies-dir> <settings.json>\n\
+  metten arena [--record] [--dashboard <addr>] <strategies-dir> <settings.json>\n\
+  metten dashboard [--bind <addr>] [--strategies <dir>] [--allow-save]\n\
   metten replay <strategy.json|strategies-dir> <settings.json> <recording.jsonl|dir>\n\
   metten validate <strategy.json>\n\
   metten check\n\
@@ -50,6 +52,8 @@ Usage:\n\
 Environment:\n\
   METTEN_WORKSPACE              SQLite workspace directory (default: /data if present, else ./data)\n\
   METTEN_ENVIRONMENT            Kalshi environment: production (default) or demo\n\
+  METTEN_HTTP_BIND              Bind address for container HTTP API & dashboard (e.g. 127.0.0.1:8080)\n\
+  METTEN_HTTP_ALLOW_SAVE        Set to 1/true to allow POST /api/strategies/save writes\n\
   METTEN_RECORD_TICKS           Set to 1/true to record observed ticks into <workspace>/recordings\n\
   METTEN_RECORD_DIR             Override recordings directory\n\
   METTEN_RECORD_MAX_MIB         Rolling recording size cap in MiB (default: 512)\n\
@@ -70,6 +74,21 @@ fn env_truthy(var: &str) -> bool {
     )
 }
 
+fn env_http_bind() -> Result<Option<SocketAddr>, String> {
+    match std::env::var("METTEN_HTTP_BIND")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => Ok(None),
+        Some(raw) => raw
+            .parse::<SocketAddr>()
+            .map(Some)
+            .map_err(|e| format!("invalid METTEN_HTTP_BIND '{raw}': {e}")),
+    }
+}
+
 fn split_record_flag(args: &[OsString]) -> (bool, Vec<PathBuf>) {
     let mut record = env_truthy("METTEN_RECORD_TICKS");
     let mut positionals = Vec::new();
@@ -81,6 +100,39 @@ fn split_record_flag(args: &[OsString]) -> (bool, Vec<PathBuf>) {
         }
     }
     (record, positionals)
+}
+
+fn parse_arena_flags(
+    args: &[OsString],
+) -> Result<(bool, Option<SocketAddr>, Vec<PathBuf>), String> {
+    let mut record = env_truthy("METTEN_RECORD_TICKS");
+    let mut bind = env_http_bind()?;
+    let mut positionals = Vec::new();
+    let mut idx = 0usize;
+    while idx < args.len() {
+        match args[idx].to_str() {
+            Some("--record") => {
+                record = true;
+                idx += 1;
+            }
+            Some("--dashboard") => {
+                let raw = args
+                    .get(idx + 1)
+                    .and_then(|v| v.to_str())
+                    .ok_or("--dashboard requires a socket address (e.g. 127.0.0.1:8080)")?;
+                bind = Some(
+                    raw.parse::<SocketAddr>()
+                        .map_err(|e| format!("invalid --dashboard address '{raw}': {e}"))?,
+                );
+                idx += 2;
+            }
+            _ => {
+                positionals.push(PathBuf::from(&args[idx]));
+                idx += 1;
+            }
+        }
+    }
+    Ok((record, bind, positionals))
 }
 
 fn workspace_dir() -> PathBuf {
@@ -203,7 +255,12 @@ fn paper_run_command(strategy: PathBuf, settings: PathBuf, record: bool) -> Resu
     }
 }
 
-fn arena_command(strategies_dir: PathBuf, settings: PathBuf, record: bool) -> Result<(), String> {
+fn arena_command(
+    strategies_dir: PathBuf,
+    settings: PathBuf,
+    record: bool,
+    dashboard_bind: Option<SocketAddr>,
+) -> Result<(), String> {
     install_signal_handlers();
     let workspace = workspace_dir();
     let env = environment()?;
@@ -220,6 +277,24 @@ fn arena_command(strategies_dir: PathBuf, settings: PathBuf, record: bool) -> Re
         None
     };
     let sink = recorder.as_ref().map(|r| r.frame_sink());
+    let allow_save = env_truthy("METTEN_HTTP_ALLOW_SAVE");
+    let (http_server, on_ready) = if let Some(bind) = dashboard_bind {
+        let dash_state =
+            http::DashboardState::new(workspace.clone(), Some(strategies_dir.clone()), allow_save);
+        if let Some(ref rec) = recorder {
+            dash_state.attach_recorder(rec.clone());
+        }
+        let server = http::HttpServerHandle::start(bind, dash_state.clone())?;
+        eprintln!(
+            "Metten dashboard listening on http://{}",
+            server.local_addr()
+        );
+        let callback: Box<dyn FnOnce(Arc<arena::ArenaControl>) + Send> =
+            Box::new(move |ctrl| dash_state.attach_control(ctrl));
+        (Some(server), Some(callback))
+    } else {
+        (None, None)
+    };
     let feed = SourceFeed::open(env, FileEnvStore::from_env())?;
     let stop = Arc::new(AtomicBool::new(false));
     let bridge_stop = stop.clone();
@@ -241,10 +316,13 @@ fn arena_command(strategies_dir: PathBuf, settings: PathBuf, record: bool) -> Re
         &feed,
         stop,
         sink,
-        None,
+        on_ready,
     );
     bridge_done.store(true, Ordering::SeqCst);
     let _ = signal_bridge.join();
+    if let Some(server) = http_server {
+        server.shutdown();
+    }
     let shutdown_result = feed.shutdown();
     if let Some(rec) = recorder {
         let stats = rec.flush_and_stop();
@@ -273,6 +351,67 @@ fn arena_command(strategies_dir: PathBuf, settings: PathBuf, record: bool) -> Re
             Err(format!("{arena_err}; shutdown also failed: {shutdown_err}"))
         }
     }
+}
+
+fn dashboard_command(args: &[OsString]) -> Result<(), String> {
+    install_signal_handlers();
+    let mut bind = env_http_bind()?.unwrap_or_else(|| "127.0.0.1:8080".parse().unwrap());
+    let mut strategies_dir: Option<PathBuf> = None;
+    let mut allow_save = env_truthy("METTEN_HTTP_ALLOW_SAVE");
+    let mut idx = 0usize;
+    while idx < args.len() {
+        match args[idx].to_str() {
+            Some("--bind") => {
+                let raw = args
+                    .get(idx + 1)
+                    .and_then(|v| v.to_str())
+                    .ok_or("--bind requires a socket address (e.g. 127.0.0.1:8080)")?;
+                bind = raw
+                    .parse::<SocketAddr>()
+                    .map_err(|e| format!("invalid --bind address '{raw}': {e}"))?;
+                idx += 2;
+            }
+            Some("--strategies") => {
+                let raw = args
+                    .get(idx + 1)
+                    .ok_or("--strategies requires a directory path")?;
+                strategies_dir = Some(PathBuf::from(raw));
+                idx += 2;
+            }
+            Some("--allow-save") => {
+                allow_save = true;
+                idx += 1;
+            }
+            Some(other) => {
+                return Err(format!(
+                    "unknown dashboard flag '{other}'; usage: metten dashboard [--bind <addr>] [--strategies <dir>] [--allow-save]"
+                ));
+            }
+            None => return Err("invalid non-UTF8 argument".into()),
+        }
+    }
+    if strategies_dir.is_none() {
+        let default_strats = Path::new("/strategies");
+        if default_strats.is_dir() {
+            strategies_dir = Some(default_strats.to_path_buf());
+        } else if Path::new("/examples").is_dir() {
+            strategies_dir = Some(PathBuf::from("/examples"));
+        } else if Path::new("examples").is_dir() {
+            strategies_dir = Some(PathBuf::from("examples"));
+        }
+    }
+    let workspace = workspace_dir();
+    let state = http::DashboardState::new(workspace, strategies_dir, allow_save);
+    let server = http::HttpServerHandle::start(bind, state)?;
+    eprintln!(
+        "Metten standby dashboard listening on http://{} (send SIGINT/SIGTERM to stop)",
+        server.local_addr()
+    );
+    while !SHUTDOWN_SIGNAL.load(Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    server.shutdown();
+    Ok(())
 }
 
 fn replay_command(
@@ -339,15 +478,22 @@ fn main() {
                 _ => Err("usage: metten paper-run [--record] <strategy.json> <settings.json>".into()),
             }
         }
-        Some("arena") => {
-            let (record, pos) = split_record_flag(&args[1..]);
-            match pos.as_slice() {
-                [strategies_dir, settings] => {
-                    arena_command(strategies_dir.clone(), settings.clone(), record)
-                }
-                _ => Err("usage: metten arena [--record] <strategies-dir> <settings.json>".into()),
-            }
-        }
+        Some("arena") => match parse_arena_flags(&args[1..]) {
+            Ok((record, dashboard_bind, pos)) => match pos.as_slice() {
+                [strategies_dir, settings] => arena_command(
+                    strategies_dir.clone(),
+                    settings.clone(),
+                    record,
+                    dashboard_bind,
+                ),
+                _ => Err(
+                    "usage: metten arena [--record] [--dashboard <addr>] <strategies-dir> <settings.json>"
+                        .into(),
+                ),
+            },
+            Err(e) => Err(e),
+        },
+        Some("dashboard") => dashboard_command(&args[1..]),
         Some("replay") => match args.as_slice() {
             [_, strategy_or_dir, settings, recording] => replay_command(
                 PathBuf::from(strategy_or_dir),

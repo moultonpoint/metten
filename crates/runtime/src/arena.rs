@@ -468,6 +468,10 @@ pub struct StrategyScore {
     pub total_fees_usd: String,
     pub markets_seen: u64,
     pub markets_traded: u64,
+    pub attempts: u64,
+    pub full_fills: u64,
+    pub partial_fills: u64,
+    pub zero_fills: u64,
     pub filled_contracts: u64,
     pub wins: u64,
     pub losses: u64,
@@ -477,13 +481,32 @@ pub struct StrategyScore {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct StrategyDocSummary {
+    pub slug: String,
+    pub name: String,
+    pub sources: Vec<String>,
+    pub explanation: String,
+    pub json: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StrategyHistoryResponse {
+    pub slug: String,
+    pub name: String,
+    pub mode: &'static str,
+    pub run: Option<metten_engine::paper::RunSummary>,
+    pub markets: Vec<metten_engine::paper::MarketReceipt>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct ArenaScorecard {
     pub mode: &'static str,
     pub strategy_count: usize,
     pub strategies: Vec<StrategyScore>,
 }
 
-fn format_usd_1e8(raw: i64) -> String {
+pub(crate) fn format_usd_1e8(raw: i64) -> String {
     let sign = if raw < 0 { "-" } else { "" };
     let abs = i128::from(raw).unsigned_abs();
     let whole = abs / (DOLLAR as u128);
@@ -509,6 +532,10 @@ pub fn score_engine(
     let latest = engine.paper_latest().ok().flatten();
     let mut markets_seen = 0u64;
     let mut markets_traded = 0u64;
+    let mut attempts = 0u64;
+    let mut full_fills = 0u64;
+    let mut partial_fills = 0u64;
+    let mut zero_fills = 0u64;
     let mut filled_contracts = 0u64;
     let mut wins = 0u64;
     let mut losses = 0u64;
@@ -523,11 +550,20 @@ pub fn score_engine(
         while let Ok(page) = engine.paper_history(Some(run_id), cursor) {
             for row in &page.markets {
                 markets_seen += 1;
+                let row_attempts = row.attempt_count.parse::<u64>().unwrap_or(0);
+                attempts = attempts.saturating_add(row_attempts);
                 let filled = row
                     .filled_quantity
                     .as_deref()
                     .and_then(|s| s.parse::<u64>().ok())
                     .unwrap_or(0);
+                match row.attempt_state.as_deref() {
+                    Some("full") => full_fills += 1,
+                    Some("partial") => partial_fills += 1,
+                    Some("no_fill") => zero_fills += 1,
+                    _ if row.participated && filled == 0 => zero_fills += 1,
+                    _ => {}
+                }
                 if filled > 0 {
                     markets_traded += 1;
                     filled_contracts += filled;
@@ -583,6 +619,10 @@ pub fn score_engine(
         total_fees_usd: format_usd_1e8(total_fees),
         markets_seen,
         markets_traded,
+        attempts,
+        full_fills,
+        partial_fills,
+        zero_fills,
         filled_contracts,
         wins,
         losses,
@@ -603,6 +643,24 @@ pub struct ArenaControl {
 }
 
 impl ArenaControl {
+    /// Constructs an `ArenaControl` directly from prepared entries and engines (used by tests and
+    /// standalone HTTP dashboard inspection).
+    pub fn from_parts(
+        entries: Vec<StrategyEntry>,
+        engines: Vec<Arc<Engine>>,
+        stop_signal: Arc<AtomicBool>,
+        source_snapshot: Option<Arc<dyn Fn() -> Value + Send + Sync>>,
+    ) -> Self {
+        let count = entries.len();
+        Self {
+            entries,
+            engines,
+            errors: Mutex::new(vec![None; count]),
+            stop_signal,
+            source_snapshot,
+        }
+    }
+
     pub fn scorecard(&self) -> ArenaScorecard {
         let errors = self.errors.lock().unwrap();
         let mut ranked: Vec<(i64, StrategyScore)> = self
@@ -657,6 +715,64 @@ impl ArenaControl {
         {
             *slot = Some(err);
         }
+    }
+
+    pub fn strategies_catalog(&self) -> Vec<StrategyDocSummary> {
+        self.entries
+            .iter()
+            .filter_map(|entry| {
+                let json = std::fs::read_to_string(&entry.path).ok()?;
+                let parsed = ValidatedStrategy::parse(&json).ok()?;
+                let sources = parsed
+                    .source_requirements()
+                    .iter()
+                    .map(|r| format!("{:?}.{}.{}", r.source, r.instrument, r.field))
+                    .collect();
+                Some(StrategyDocSummary {
+                    slug: entry.slug.clone(),
+                    name: entry.name.clone(),
+                    sources,
+                    explanation: parsed.explanation().to_owned(),
+                    json,
+                })
+            })
+            .collect()
+    }
+
+    pub fn strategy_history(
+        &self,
+        slug: &str,
+        before: Option<i64>,
+    ) -> Result<Option<StrategyHistoryResponse>, String> {
+        let Some((entry, engine)) = self
+            .entries
+            .iter()
+            .zip(&self.engines)
+            .find(|(e, _)| e.slug == slug)
+        else {
+            return Ok(None);
+        };
+        let run = engine
+            .paper_latest()
+            .map_err(|e| format!("failed to read strategy run: {}", e.code))?;
+        let (markets, next_cursor) = if let Some(ref latest) = run
+            && let Ok(run_id) = latest.run_id.parse::<i64>()
+        {
+            let page = engine
+                .paper_history(Some(run_id), before)
+                .map_err(|e| format!("failed to read strategy history: {}", e.code))?;
+            (page.markets, page.next_cursor)
+        } else {
+            (Vec::new(), None)
+        };
+        Ok(Some(StrategyHistoryResponse {
+            slug: entry.slug.clone(),
+            name: entry.name.clone(),
+            mode: "paper",
+            run,
+            markets,
+            next_cursor,
+        }))
     }
 }
 

@@ -470,7 +470,7 @@ impl Engine {
                                 && !fence.quit
                                 && (!fence.input_stopped || created_context)
                             {
-                                fence.paused = false;
+                                fence.paused = created_context && fence.held;
                                 fence.source_losses = 0;
                                 if created_context {
                                     fence.stop_after_market = false;
@@ -732,6 +732,20 @@ impl Engine {
         fence.quit = true;
         fence.paused = true;
         fence.generation = fence.generation.saturating_add(1);
+    }
+
+    /// Pauses purchases now and in every later run, with or without a run open. Releasing the
+    /// hold leaves an open run paused: it still needs its own Resume.
+    pub fn hold_paper(&self, held: bool) {
+        let mut fence = self.paper_fence.lock().unwrap();
+        fence.held = held;
+        if held {
+            fence.paused = true;
+            fence.generation = fence.generation.saturating_add(1);
+        }
+    }
+    pub fn paper_held(&self) -> bool {
+        self.paper_fence.lock().unwrap().held
     }
 
     pub fn paper_start(&self, start: paper::Start) -> Result<paper::Reply, paper::Failure> {

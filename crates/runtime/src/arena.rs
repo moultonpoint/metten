@@ -8,7 +8,7 @@ use crate::{
 };
 use metten_engine::{
     Engine, ValidatedStrategy,
-    paper::{Control, MarketReceipt, RunSummary},
+    paper::{Control, Failure, MarketReceipt, RunSummary},
     strategy,
 };
 use serde::Serialize;
@@ -530,6 +530,29 @@ fn build_loaded_catalog(entries: &[StrategyEntry]) -> Vec<StrategyDocSummary> {
         .collect()
 }
 
+/// Resumes the engine's open run, if it has one that is paused.
+fn resume_open_run(engine: &Engine) -> Result<(), Failure> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let Some(run) = engine.paper_latest()? else {
+            return Ok(());
+        };
+        if matches!(run.control_state.as_str(), "stopped" | "unresolved")
+            || !engine.paper_effective().0
+        {
+            return Ok(());
+        }
+        let run_id = run.run_id.parse().map_err(|_| Failure::new("storage"))?;
+        match engine.paper_control(run_id, Control::Resume) {
+            // A live run is briefly busy with each input it reads.
+            Err(e) if e.code == "busy" && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            result => return result.map(|_| ()),
+        }
+    }
+}
+
 impl ArenaControl {
     /// Constructs an `ArenaControl` directly from prepared entries and engines (used by tests and
     /// standalone HTTP dashboard inspection).
@@ -570,25 +593,38 @@ impl ArenaControl {
         }
     }
 
+    /// Pauses purchases now and in every later run until `resume_all`, including a strategy still
+    /// waiting to start and one that restarts after a feed loss.
     pub fn pause_all(&self) {
         for engine in &self.engines {
+            engine.hold_paper(true);
+            // Records the pause at once. The hold above already blocks purchases, so a refusal
+            // here (`busy`) only leaves the record to the run's next input.
             if let Ok(Some(run)) = engine.paper_latest()
                 && let Ok(run_id) = run.run_id.parse::<i64>()
             {
-                let _ = engine.fence_paper_control(run_id, Control::Pause);
                 let _ = engine.paper_control(run_id, Control::Pause);
             }
         }
     }
 
-    pub fn resume_all(&self) {
-        for engine in &self.engines {
-            if let Ok(Some(run)) = engine.paper_latest()
-                && run.control_state == "paused"
-                && let Ok(run_id) = run.run_id.parse::<i64>()
-            {
-                let _ = engine.paper_control(run_id, Control::Resume);
+    pub fn held(&self) -> bool {
+        self.engines.iter().any(|engine| engine.paper_held())
+    }
+
+    /// Releases the pause, or names each strategy whose open run is still paused and why.
+    pub fn resume_all(&self) -> Result<(), String> {
+        let mut refused = Vec::new();
+        for (entry, engine) in self.entries.iter().zip(&self.engines) {
+            engine.hold_paper(false);
+            if let Err(e) = resume_open_run(engine) {
+                refused.push(format!("{} is still paused ({})", entry.slug, e.code));
             }
+        }
+        if refused.is_empty() {
+            Ok(())
+        } else {
+            Err(refused.join("; "))
         }
     }
 
@@ -1123,7 +1159,7 @@ mod tests {
         assert_eq!(entries.len(), 2);
 
         // Shared scripted observed timeline driven by ONE upstream callback.
-        let run_once = |workspace: &Path| {
+        let run_once = |workspace: &Path, paused: bool| {
             let stop_signal = Arc::new(AtomicBool::new(false));
             let base_utc = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1233,16 +1269,19 @@ mod tests {
                     ..Default::default()
                 })
             });
-            // Stop cleanly through ArenaControl as soon as the buyer settles its win.
+            // Stop cleanly through ArenaControl as soon as the buyer settles its win, or, paused
+            // before its first run, as soon as the market it must not buy closes.
             let stopper: Box<dyn FnOnce(Arc<ArenaControl>) + Send> = Box::new(move |control| {
+                if paused {
+                    control.pause_all();
+                }
                 thread::spawn(move || {
                     let deadline = Instant::now() + Duration::from_secs(10);
                     while Instant::now() < deadline {
                         let card = control.scorecard();
-                        let buyer_settled = card
-                            .strategies
-                            .iter()
-                            .any(|s| s.slug == "01-buys" && s.wins == 1);
+                        let buyer_settled = card.strategies.iter().any(|s| {
+                            s.slug == "01-buys" && (paused && s.markets_seen == 1 || s.wins == 1)
+                        });
                         let skipper_closed = card
                             .strategies
                             .iter()
@@ -1270,7 +1309,7 @@ mod tests {
             .unwrap()
         };
 
-        let card1 = run_once(&ws);
+        let card1 = run_once(&ws, false);
         assert_eq!(card1.strategy_count, 2);
         let buyer = card1
             .strategies
@@ -1297,7 +1336,7 @@ mod tests {
         assert_eq!(card1.strategies[0].slug, "01-buys");
 
         // Fresh second run on the same workspace keeps run 1's SQLite history while starting fresh cash.
-        let card2 = run_once(&ws);
+        let card2 = run_once(&ws, false);
         assert_eq!(card2.strategy_count, 2);
         let buyer_db = ws.join("arena/01-buys/session.sqlite");
         let eng = Engine::open(&buyer_db).unwrap();
@@ -1313,6 +1352,101 @@ mod tests {
             "run 1's market history must remain intact in SQLite"
         );
         drop(eng);
+
+        // Pause All before Go: the same tape must not be bought.
+        let card3 = run_once(&ws, true);
+        let held = card3
+            .strategies
+            .iter()
+            .find(|s| s.slug == "01-buys")
+            .unwrap();
+        assert_eq!(held.markets_seen, 1, "{held:?}");
+        assert_eq!(held.attempts, 0, "paused strategy purchased: {held:?}");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn pause_all_holds_through_new_runs_until_resume_all() {
+        let ws = temp_workspace("pause-hold");
+        let engine = Arc::new(Engine::open(ws.join("session.sqlite")).unwrap());
+        let json = strategy_with_cap("Held", 40);
+        let version = match engine
+            .strategies(metten_engine::StrategyRequest::Save {
+                json: json.clone(),
+                reviewed_json: json,
+            })
+            .unwrap()
+        {
+            metten_engine::StrategyResponse::Saved { version } => version.id,
+            other => panic!("{other:?}"),
+        };
+        let start = |n: u8| {
+            let request = serde_json::json!({
+                "operation": "start", "origin": "observed", "version_id": version,
+                "start_uuid": format!("00000000-0000-4000-8000-{n:012}"),
+                "settings": {"quantity": "1", "minimum_price": "1", "maximum_price": "99",
+                    "starting_balance": "100", "maximum_loss": "25", "profit_target": null,
+                    "resume_next_day": true}
+            });
+            let Ok(metten_engine::paper::Request::Start {
+                start_uuid,
+                version_id,
+                settings,
+                ..
+            }) = metten_engine::paper::decode_request(&request)
+            else {
+                panic!("start request rejected")
+            };
+            let reply = engine
+                .paper_start(metten_engine::paper::Start {
+                    start_uuid,
+                    strategy_version_id: version_id,
+                    auto_transition: false,
+                    settings,
+                    scenario_revision: metten_engine::paper::OBSERVED_REVISION.into(),
+                    markets: Vec::new(),
+                    settlement_manifest: Vec::new(),
+                    go_utc_ms: 1_798_000_000_000 + i64::from(n),
+                    continues: None,
+                })
+                .unwrap();
+            reply.summary.run_id.parse::<i64>().unwrap()
+        };
+        let paused = || engine.paper_effective().0;
+        let control = ArenaControl::from_parts(
+            vec![StrategyEntry {
+                slug: "held".into(),
+                name: "Held".into(),
+                path: ws.join("held.json"),
+                sources: Vec::new(),
+                streams: [false; 6],
+            }],
+            vec![engine.clone()],
+            Arc::new(AtomicBool::new(false)),
+            None,
+        );
+
+        control.pause_all();
+        let first = start(1);
+        assert!(paused(), "a pause before the first run was lost");
+        // The arena restarts a run the engine stopped: the pause must outlive it.
+        engine
+            .paper_control(first, Control::StopAfterMarket)
+            .unwrap();
+        let second = start(2);
+        assert!(paused(), "a restart lifted the pause");
+
+        assert!(control.held());
+        control.resume_all().unwrap();
+        assert!(!paused() && !control.held());
+        engine
+            .paper_control(second, Control::StopAfterMarket)
+            .unwrap();
+        start(3);
+        assert!(
+            !paused(),
+            "a resumed arena must start the next run unpaused"
+        );
         let _ = std::fs::remove_dir_all(&ws);
     }
 

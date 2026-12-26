@@ -665,6 +665,45 @@ fn sanitize_scorecard_paths(mut scorecard: ArenaScorecard) -> ArenaScorecard {
     scorecard
 }
 
+/// Applies one operator control to the live arena; reports success only once it took effect.
+async fn control_response(
+    state: &DashboardState,
+    req: &Request<Incoming>,
+    action: &'static str,
+    apply: fn(&ArenaControl) -> Result<(), String>,
+) -> Response<Full<Bytes>> {
+    if req.method() != Method::POST {
+        return method_not_allowed("POST");
+    }
+    if let Some(resp) = check_post_security(req) {
+        return resp;
+    }
+    let Some(ctrl) = state.control() else {
+        return json_response(
+            StatusCode::CONFLICT,
+            &json!({ "error": "no active arena running (standby mode)" }),
+            false,
+        );
+    };
+    let applied = tokio::task::spawn_blocking(move || {
+        apply(&ctrl).map(|()| sanitize_scorecard_paths(ctrl.scorecard()))
+    })
+    .await;
+    match applied {
+        Ok(Ok(scorecard)) => json_response(
+            StatusCode::OK,
+            &json!({ "ok": true, "action": action, "scorecard": scorecard }),
+            false,
+        ),
+        Ok(Err(error)) => json_response(StatusCode::CONFLICT, &json!({ "error": error }), false),
+        Err(_) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "error": format!("{action} was not confirmed; check strategy status") }),
+            false,
+        ),
+    }
+}
+
 async fn handle_request(
     state: Arc<DashboardState>,
     req: Request<Incoming>,
@@ -765,6 +804,7 @@ async fn handle_request(
                     stats.dir = "recordings".into();
                     stats
                 });
+                let held = control.as_ref().is_some_and(|ctrl| ctrl.held());
                 let (runtime_state, scorecard, sources, can_control) = match control {
                     Some(ctrl) => (
                         "live_arena",
@@ -779,10 +819,11 @@ async fn handle_request(
                         false,
                     ),
                 };
-                let any_paused = scorecard
-                    .strategies
-                    .iter()
-                    .any(|s| s.control_state == "paused");
+                let any_paused = held
+                    || scorecard
+                        .strategies
+                        .iter()
+                        .any(|s| s.control_state == "paused");
                 json!({
                     "mode": scorecard.mode,
                     "runtime_state": runtime_state,
@@ -1169,106 +1210,21 @@ async fn handle_request(
             )
         }
         "/api/control/pause" => {
-            if method != Method::POST {
-                return method_not_allowed("POST");
-            }
-            if let Some(resp) = check_post_security(&req) {
-                return resp;
-            }
-            let Some(ctrl) = state.control() else {
-                return json_response(
-                    StatusCode::CONFLICT,
-                    &json!({ "error": "no active arena running (standby mode)" }),
-                    false,
-                );
-            };
-            let scorecard = tokio::task::spawn_blocking(move || {
+            control_response(&state, &req, "pause", |ctrl| {
                 ctrl.pause_all();
-                sanitize_scorecard_paths(ctrl.scorecard())
+                Ok(())
             })
             .await
-            .unwrap_or(ArenaScorecard {
-                mode: "paper",
-                strategy_count: 0,
-                strategies: Vec::new(),
-            });
-            json_response(
-                StatusCode::OK,
-                &json!({
-                    "ok": true,
-                    "action": "pause",
-                    "scorecard": scorecard,
-                }),
-                false,
-            )
         }
         "/api/control/resume" => {
-            if method != Method::POST {
-                return method_not_allowed("POST");
-            }
-            if let Some(resp) = check_post_security(&req) {
-                return resp;
-            }
-            let Some(ctrl) = state.control() else {
-                return json_response(
-                    StatusCode::CONFLICT,
-                    &json!({ "error": "no active arena running (standby mode)" }),
-                    false,
-                );
-            };
-            let scorecard = tokio::task::spawn_blocking(move || {
-                ctrl.resume_all();
-                sanitize_scorecard_paths(ctrl.scorecard())
-            })
-            .await
-            .unwrap_or(ArenaScorecard {
-                mode: "paper",
-                strategy_count: 0,
-                strategies: Vec::new(),
-            });
-            json_response(
-                StatusCode::OK,
-                &json!({
-                    "ok": true,
-                    "action": "resume",
-                    "scorecard": scorecard,
-                }),
-                false,
-            )
+            control_response(&state, &req, "resume", ArenaControl::resume_all).await
         }
         "/api/control/stop" => {
-            if method != Method::POST {
-                return method_not_allowed("POST");
-            }
-            if let Some(resp) = check_post_security(&req) {
-                return resp;
-            }
-            let Some(ctrl) = state.control() else {
-                return json_response(
-                    StatusCode::CONFLICT,
-                    &json!({ "error": "no active arena running (standby mode)" }),
-                    false,
-                );
-            };
-            let scorecard = tokio::task::spawn_blocking(move || {
+            control_response(&state, &req, "stop_after_market", |ctrl| {
                 ctrl.stop_all();
-                sanitize_scorecard_paths(ctrl.scorecard())
+                Ok(())
             })
             .await
-            .unwrap_or(ArenaScorecard {
-                mode: "paper",
-                strategy_count: 0,
-                strategies: Vec::new(),
-            });
-            json_response(
-                StatusCode::OK,
-                &json!({
-                    "ok": true,
-                    "action": "stop_after_market",
-                    "scorecard": scorecard,
-                }),
-                false,
-            )
         }
         p if p.starts_with("/api/") => json_response(
             StatusCode::NOT_FOUND,
@@ -1795,6 +1751,35 @@ mod tests {
                 .unwrap();
             assert_eq!(stop_resp.status(), 200);
             assert!(stop_signal.load(Ordering::SeqCst));
+
+            // With no run open, a pause still holds and Resume stays available to lift it.
+            let run_id = engine.paper_latest().unwrap().unwrap().run_id;
+            engine
+                .paper_control(
+                    run_id.parse().unwrap(),
+                    metten_engine::paper::Control::StopAfterMarket,
+                )
+                .unwrap();
+            for (action, held) in [("pause", true), ("resume", false)] {
+                let resp = client
+                    .post(format!("{base}/api/control/{action}"))
+                    .header("content-type", "application/json")
+                    .body("{}")
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), 200, "{action}");
+                let text = client
+                    .get(format!("{base}/api/status"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap();
+                let status: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(status["controls"]["can_resume"], held, "{action}");
+            }
         });
 
         server.shutdown();

@@ -554,6 +554,8 @@ pub struct Reply {
 #[derive(Default)]
 pub(crate) struct Fence {
     pub paused: bool,
+    /// Every new run context starts paused until the operator releases the hold.
+    pub held: bool,
     /// Kalshi losses admitted but not yet applied to source state. Each applied loss removes
     /// only its own admission; Resume or a new run context resets it. A user Pause stays in
     /// `paused`.

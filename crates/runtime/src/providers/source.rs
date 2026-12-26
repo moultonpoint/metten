@@ -2637,6 +2637,11 @@ impl SourceWorker {
         {
             return Err(Failure::Stopped);
         }
+        // The last guard against one series' markets reaching another's strategies.
+        let series = self.state.series().ticker;
+        if markets.iter().any(|m| m.series_id != series) {
+            return Err(Failure::Protocol);
+        }
         if markets.is_empty() {
             self.state.snapshot(at).map_err(|_| Failure::Protocol)?;
         }
@@ -4669,6 +4674,22 @@ mod tests {
             Err(Failure::Protocol)
         );
         assert!(worker.install_markets(&[], token, 1, |_| Ok(())).is_ok());
+    }
+
+    #[test]
+    fn a_series_feed_refuses_another_series_markets() {
+        for (ticker, installed) in [("KXBTC15M", true), ("KXETH15M", false)] {
+            let series = MarketSeries::find(ticker).unwrap();
+            let mut worker =
+                SourceWorker::prepare_display(memory::Memory::default(), series).unwrap();
+            let token = worker.tokens()[metten_engine::sources::Stream::Metadata as usize];
+            let markets = super::super::tests::source_markets();
+            let result = worker.install_markets(&markets, token, 0, |_| Ok(()));
+            assert_eq!(result.is_ok(), installed, "{ticker}: {result:?}");
+            if !installed {
+                assert_eq!(result, Err(Failure::Protocol));
+            }
+        }
     }
 
     #[test]

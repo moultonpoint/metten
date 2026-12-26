@@ -1616,7 +1616,7 @@ mod tests {
             &|_| upstream.clone(),
             Arc::new(AtomicBool::new(false)),
             Some(recorder.frame_sink()),
-            Arc::new(|| None),
+            Arc::new(|_| None),
             None,
             Some(run_script(vec![phase], 1)),
         )
@@ -1782,7 +1782,7 @@ mod tests {
             },
             Arc::new(AtomicBool::new(false)),
             Some(recorder.frame_sink()),
-            Arc::new(|| None),
+            Arc::new(|_| None),
             None,
             Some(run_script(phases.into(), 2)),
         )

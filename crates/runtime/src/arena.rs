@@ -706,7 +706,7 @@ pub fn run_arena_with_feed(
     upstream: &dyn Fn(&'static MarketSeries) -> Observe,
     stop_signal: Arc<AtomicBool>,
     frame_sink: Option<FrameSink>,
-    access_refused: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    access_refused: AccessRefusedFn,
     source_snapshot: Option<Arc<dyn Fn() -> Value + Send + Sync>>,
     on_ready: Option<Box<dyn FnOnce(Arc<ArenaControl>) + Send>>,
 ) -> Result<ArenaScorecard, String> {
@@ -724,6 +724,9 @@ pub fn run_arena_with_feed(
     )
 }
 
+/// Why one series' connections were refused, if they were.
+pub type AccessRefusedFn = Arc<dyn Fn(&'static MarketSeries) -> Option<String> + Send + Sync>;
+
 type SourceReconnectFn =
     Arc<dyn Fn(&'static MarketSeries, strategy::Source) -> Result<(), String> + Send + Sync>;
 
@@ -735,7 +738,7 @@ fn run_arena_inner(
     upstream: &dyn Fn(&'static MarketSeries) -> Observe,
     stop_signal: Arc<AtomicBool>,
     frame_sink: Option<FrameSink>,
-    access_refused: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    access_refused: AccessRefusedFn,
     source_snapshot: Option<Arc<dyn Fn() -> Value + Send + Sync>>,
     reconnect_source: Option<SourceReconnectFn>,
     on_ready: Option<Box<dyn FnOnce(Arc<ArenaControl>) + Send>>,
@@ -832,7 +835,7 @@ fn run_arena_inner(
                         Some(cb) => cb(series, source),
                         None => Ok(()),
                     },
-                    &|| refused(),
+                    &|| refused(entry.series),
                     &mut |req| paper::route_request(&engine, &paper_state, req),
                 );
                 let _ = paper::NativePaper::stop_owner(
@@ -1308,7 +1311,7 @@ mod tests {
                 &|_| upstream.clone(),
                 stop_signal,
                 None,
-                Arc::new(|| None),
+                Arc::new(|_| None),
                 None,
                 Some(stopper),
             )
@@ -1359,6 +1362,59 @@ mod tests {
         );
         drop(eng);
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// A refused connection ends only the strategies of the series it belongs to.
+    #[test]
+    fn one_series_refusal_does_not_end_a_strategy_waiting_on_another() {
+        let root = temp_workspace("series-refusal");
+        let strategies = root.join("strategies");
+        std::fs::create_dir_all(&strategies).unwrap();
+        let btc = strategy_with_cap("BTC", 40);
+        let eth = btc.replacen('{', r#"{"series":"KXETH15M","#, 1);
+        std::fs::write(strategies.join("btc.json"), btc).unwrap();
+        std::fs::write(strategies.join("eth.json"), eth).unwrap();
+        let settings = root.join("settings.json");
+        std::fs::write(
+            &settings,
+            include_str!("../../../examples/paper-settings.example.json"),
+        )
+        .unwrap();
+        let entries = discover_strategies(&strategies, &settings).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let arena_stop = stop.clone();
+        let (sender, ready) = std::sync::mpsc::channel();
+        let workspace = root.join("workspace");
+        let arena = thread::spawn(move || {
+            run_arena_with_feed(
+                &workspace,
+                entries,
+                &settings,
+                &|_| Arc::new(|_| None),
+                arena_stop,
+                None,
+                Arc::new(|series| (series.ticker == "KXETH15M").then(|| "eth refused".into())),
+                None,
+                Some(Box::new(move |control| sender.send(control).unwrap())),
+            )
+        });
+        let control = ready.recv_timeout(Duration::from_secs(30)).unwrap();
+        let error = |slug: &str| {
+            let card = control.scorecard();
+            let score = card.strategies.iter().find(|s| s.slug == slug).unwrap();
+            score.error.clone()
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while error("eth").is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(error("eth").as_deref(), Some("eth refused"));
+        // BTC checks for a refusal on every wait, so it would have ended by now too.
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(error("btc"), None);
+        stop.store(true, Ordering::SeqCst);
+        arena.join().unwrap().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

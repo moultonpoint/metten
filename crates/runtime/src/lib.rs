@@ -94,18 +94,20 @@ impl SeriesFeed {
 }
 
 /// One series reports exactly its own snapshot. With several, the first keeps that shape, each
-/// source row is the first series' that is not open, and `series` holds every full snapshot.
+/// source row is the first using series' that is not open, else the first using series' own, and
+/// `series` holds every full snapshot.
 fn combined_snapshot(snapshots: Vec<(&'static str, Value)>) -> Option<Value> {
     let mut combined = snapshots.first()?.1.clone();
     if snapshots.len() > 1 {
         if let Some(rows) = combined["sources"].as_array_mut() {
             for (index, row) in rows.iter_mut().enumerate() {
-                let closed = snapshots
+                let mut used = snapshots
                     .iter()
                     .map(|(_, snapshot)| &snapshot["sources"][index])
-                    .find(|row| row["enabled"] == true && row["connection"] != "open");
-                if let Some(closed) = closed {
-                    *row = closed.clone();
+                    .filter(|row| row["enabled"] == true);
+                let first = used.clone().next();
+                if let Some(shown) = used.find(|row| row["connection"] != "open").or(first) {
+                    *row = shown.clone();
                 }
             }
         }
@@ -127,6 +129,16 @@ fn wire_snapshots(series: &SeriesFeeds) -> Vec<(&'static str, Value)> {
         .iter()
         .filter_map(|(ticker, feed)| Some((*ticker, feed.wire_snapshot()?)))
         .collect()
+}
+
+/// Which source of one series' snapshot refused access, if any.
+fn access_refusal(snapshot: &Value) -> Option<String> {
+    let mut sources = snapshot["sources"].as_array()?.iter();
+    let refused = sources.find(|s| s["connection"] == "access_refused")?;
+    Some(format!(
+        "{} access refused; check KALSHI_KEY_ID and KALSHI_PRIVATE_KEY_PATH",
+        refused["source"].as_str().unwrap_or_default()
+    ))
 }
 
 impl SourceFeed {
@@ -168,20 +180,12 @@ impl SourceFeed {
         })
     }
 
-    pub fn access_refused_fn(&self) -> Arc<dyn Fn() -> Option<String> + Send + Sync> {
+    /// Reads only the asked series, so its refusal never ends another series' strategies.
+    pub fn access_refused_fn(&self) -> arena::AccessRefusedFn {
         let feeds = self.series.clone();
-        Arc::new(move || {
-            wire_snapshots(&feeds)
-                .iter()
-                .filter_map(|(_, snapshot)| snapshot["sources"].as_array())
-                .flatten()
-                .find(|s| s["connection"] == "access_refused")
-                .map(|s| {
-                    format!(
-                        "{} access refused; check KALSHI_KEY_ID and KALSHI_PRIVATE_KEY_PATH",
-                        s["source"].as_str().unwrap_or_default()
-                    )
-                })
+        Arc::new(move |series| {
+            let feed = feeds.lock().ok()?.get(series.ticker)?.clone();
+            access_refusal(&feed.wire_snapshot()?)
         })
     }
 
@@ -315,8 +319,11 @@ impl SourceFeed {
         Ok(())
     }
 
+    /// Any connected series; a `ContainerSession` only ever connects one.
     pub fn access_refused_reason(&self) -> Option<String> {
-        (self.access_refused_fn())()
+        wire_snapshots(&self.series)
+            .iter()
+            .find_map(|(_, snapshot)| access_refusal(snapshot))
     }
 
     pub fn shutdown(&self) -> Result<(), String> {
@@ -485,5 +492,19 @@ mod tests {
         // A source no series uses is not a closed one.
         assert_eq!(both["sources"][1], btc["sources"][1]);
         assert_eq!(both["series"], json!({"KXBTC15M": btc, "KXETH15M": eth}));
+        // A source only the second series uses shows that series' connection.
+        let mut eth = snapshot("KXETH15M-A", "open", true);
+        eth["sources"][1]["connection"] = json!("open");
+        let both = combined_snapshot(vec![("KXBTC15M", btc), ("KXETH15M", eth.clone())]).unwrap();
+        assert_eq!(both["sources"][1], eth["sources"][1]);
+    }
+
+    #[test]
+    fn each_series_feed_requests_its_own_markets() {
+        for ticker in ["KXBTC15M", "KXETH15M", "KXSOL15M"] {
+            let series = MarketSeries::find(ticker).unwrap();
+            let feed = SeriesFeed::new(providers::Environment::Demo, series).unwrap();
+            assert_eq!(feed.transport.series(), series);
+        }
     }
 }

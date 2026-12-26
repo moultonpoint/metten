@@ -600,6 +600,8 @@
     const tickerDot = $("ticker-dot");
     const notice = pauseNotice(data.controls);
     if (notice && notice.message !== state.pauseMessage) showBanner(notice.message, notice.tone);
+    // Someone else may have resumed: do not go on saying nothing will buy.
+    else if (!notice && $("status-banner-text").textContent === state.pauseMessage) hideBanner();
     state.pauseMessage = notice && notice.message;
     if (notice) {
       runtimeBadge.textContent = `Arena Paused · ${liveStrategies.length}`;

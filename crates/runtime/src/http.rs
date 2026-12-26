@@ -833,6 +833,7 @@ async fn handle_request(
                     "sources": sources,
                     "recorder": recorder,
                     "controls": {
+                        "paused": held,
                         "can_pause": can_control,
                         "can_resume": can_control && any_paused,
                         "can_stop": can_control,
@@ -1211,11 +1212,7 @@ async fn handle_request(
             )
         }
         "/api/control/pause" => {
-            control_response(&state, &req, "pause", |ctrl| {
-                ctrl.pause_all();
-                Ok(())
-            })
-            .await
+            control_response(&state, &req, "pause", ArenaControl::pause_all).await
         }
         "/api/control/resume" => {
             control_response(&state, &req, "resume", ArenaControl::resume_all).await
@@ -1663,6 +1660,7 @@ mod tests {
             streams: [false; 6],
         };
         let control = Arc::new(ArenaControl::from_parts(
+            &dir,
             vec![entry],
             vec![engine.clone()],
             stop_signal.clone(),
@@ -1781,6 +1779,7 @@ mod tests {
                     .unwrap();
                 let status: Value = serde_json::from_str(&text).unwrap();
                 assert_eq!(status["controls"]["can_resume"], held, "{action}");
+                assert_eq!(status["controls"]["paused"], held, "{action}");
             }
         });
 

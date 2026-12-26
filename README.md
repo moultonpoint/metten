@@ -32,6 +32,8 @@ KALSHI_KEY_ID="your-kalshi-key-id" docker compose up --build
 
 Stop cleanly after the current 15-minute market with `docker compose stop` (`SIGTERM`), from the web dashboard (`http://127.0.0.1:8080`), or by touching `/data/stop-after-market`.
 
+**Pause All** in the dashboard stops purchases in every arena strategy until **Resume**, even if the container is stopped, killed or restarted: an arena that starts paused says so in its log and on the dashboard. The pause is the file `/data/arena-paused`. To resume without the dashboard, stop Metten, delete that file and start it again. Stopping does not lift a pause. `paper-run` has no Pause All and ignores the file.
+
 Run the standalone Strategy Arena web dashboard & JSON validator with zero credentials:
 
 ```sh
@@ -83,7 +85,7 @@ docker compose stop
 docker compose run --rm metten restore /data/backups/backup-<utc_ms>-<seq>
 ```
 
-A restore checks the whole backup before changing anything and keeps the databases it replaced in `/data/replaced` (delete them yourself once you are sure). It starts nothing: restored runs are stopped, unresolved purchases still block new runs, and live trading in a restored workspace is refused, because orders sent after the backup are not in it. Backups on the same volume do not protect against losing that volume; copy them elsewhere.
+A restore checks the whole backup before changing anything and keeps the databases it replaced in `/data/replaced` (delete them yourself once you are sure). It starts nothing: restored runs are stopped, unresolved purchases still block new runs, and live trading in a restored workspace is refused, because orders sent after the backup are not in it. A restore leaves the workspace's arena pause as it was, and a backup does not carry one: an arena restored into a new workspace starts unpaused. Backups on the same volume do not protect against losing that volume; copy them elsewhere.
 
 ## Architecture
 

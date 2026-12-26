@@ -588,7 +588,16 @@
 
     const runtimeBadge = $("badge-runtime");
     const tickerDot = $("ticker-dot");
-    if (data.runtime_state === "live_arena") {
+    const paused = Boolean(data.controls && data.controls.paused);
+    if (paused && !state.arenaPaused) {
+      showBanner("Arena is paused: no strategy will buy until you press Resume, even after a restart.", "warn");
+    }
+    state.arenaPaused = paused;
+    if (paused) {
+      runtimeBadge.textContent = `Arena Paused · ${liveStrategies.length}`;
+      runtimeBadge.className = "badge badge--warn";
+      tickerDot.className = "dot dot--warn";
+    } else if (data.runtime_state === "live_arena") {
       runtimeBadge.textContent = `Live Arena · ${liveStrategies.length}`;
       runtimeBadge.className = "badge badge--gain";
       tickerDot.className = "dot dot--open";
@@ -1409,7 +1418,7 @@
       });
       const data = await res.json();
       if (!res.ok) {
-        showBanner(`${label} refused: ${data.error || `HTTP ${res.status}`}`, "loss");
+        showBanner(`${label} did not fully apply: ${data.error || `HTTP ${res.status}`}`, "loss");
         return;
       }
       showBanner(`${label} applied to active strategies.`, "warn");

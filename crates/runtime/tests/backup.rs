@@ -118,7 +118,7 @@ fn export_of_a_running_workspace_is_exact_read_only_and_secret_free() {
     let export = backup::export(dir.path(), Some("buyer"), &secrets).unwrap();
     let text = export.to_string();
     for secret in ["a1b2c3d4", "kalshi.pem", "PRIVATE KEY", "MC4CAQAw"] {
-        assert!(!text.contains(secret), "{secret} exported");
+        assert!(!text.contains(secret));
     }
     assert!(!text.contains(dir.path().to_str().unwrap()));
     let databases = export["databases"].as_array().unwrap();
@@ -161,7 +161,7 @@ fn export_of_a_running_workspace_is_exact_read_only_and_secret_free() {
     let manifest = backup_dir(dir.path(), &report).join("manifest.json");
     let manifest = fs::read_to_string(manifest).unwrap();
     for secret in ["a1b2c3d4", "kalshi.pem", "PRIVATE KEY"] {
-        assert!(!manifest.contains(secret), "{secret} in manifest");
+        assert!(!manifest.contains(secret));
     }
 }
 

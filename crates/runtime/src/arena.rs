@@ -666,7 +666,7 @@ impl ArenaControl {
         }
         write_synced(&self.pause_file, b"")
             .and_then(|()| sync_dir(self.pause_file.parent().unwrap_or(Path::new("."))))
-            .map_err(|e| format!("paused until Metten restarts, because saving it failed: {e}"))
+            .map_err(|e| format!("paused now, but saving it failed, so a restart may lift it: {e}"))
     }
 
     fn hold_all(&self) {
@@ -710,6 +710,9 @@ impl ArenaControl {
             }
         }
         if !refused.is_empty() {
+            if self.pause_saved() {
+                refused.push("a restart would pause every strategy again".into());
+            }
             return Err(refused.join("; "));
         }
         match std::fs::remove_file(&self.pause_file) {
@@ -1574,9 +1577,11 @@ mod tests {
         assert!(paused(), "an older Resume lifted a newer pause");
 
         engine.fence_paper_quit();
-        assert!(control.resume_all().is_err());
+        let again = "a restart would pause every strategy again";
+        assert!(control.resume_all().unwrap_err().contains(again));
         assert!(control.held(), "a refused Resume released the hold");
-        assert!(ws.join(ARENA_PAUSE_FILE).exists());
+        std::fs::remove_file(ws.join(ARENA_PAUSE_FILE)).expect("a refused Resume keeps the file");
+        assert!(!control.resume_all().unwrap_err().contains(again));
         let _ = std::fs::remove_dir_all(&ws);
     }
 
@@ -1632,9 +1637,11 @@ mod tests {
         thread::scope(|scope| {
             let resuming = control.pause_order();
             let pause = scope.spawn(|| control.pause_all());
-            while !control.held() {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !control.held() && Instant::now() < deadline {
                 thread::yield_now();
             }
+            assert!(control.held(), "a waiting Pause must hold at once");
             engine.hold_paper(false);
             drop(resuming);
             pause.join().unwrap().unwrap();

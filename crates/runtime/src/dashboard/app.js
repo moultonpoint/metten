@@ -224,6 +224,14 @@
       : { message: "Arena is paused, but the pause is NOT saved: strategies can buy again if Metten restarts. Press Pause All to retry.", tone: "loss" };
   }
 
+  function pauseSummary(controls) {
+    const notice = pauseNotice(controls);
+    if (notice) return notice.message;
+    return controls && controls.can_resume
+      ? "Some strategies are paused; the others can buy."
+      : "No strategy is paused.";
+  }
+
   const exportedHelpers = {
     pauseNotice,
     safeBigInt,
@@ -268,12 +276,12 @@
     cmdIndex: 0,
     cmdItems: [],
     polling: null,
-    pollInFlight: false,
     historySeq: 0,
     historyController: null,
     loadingMore: false,
     pendingOverwrite: null,
-    pauseMessage: null,
+    controlMessage: null,
+    controlKey: "",
   };
 
   const timeFormatter = new Intl.DateTimeFormat(undefined, {
@@ -319,6 +327,12 @@
     banner.dataset.tone = tone || "info";
     $("status-banner-text").textContent = message;
     banner.hidden = false;
+  }
+
+  // A banner about Pause or Resume, taken down once the arena leaves the state it describes.
+  function showControlBanner(message, tone) {
+    showBanner(message, tone);
+    state.controlMessage = message;
   }
 
   function hideBanner() {
@@ -599,11 +613,16 @@
     const runtimeBadge = $("badge-runtime");
     const tickerDot = $("ticker-dot");
     const notice = pauseNotice(data.controls);
-    if (notice && notice.message !== state.pauseMessage) showBanner(notice.message, notice.tone);
-    state.pauseMessage = notice && notice.message;
+    const { paused, pause_saved: saved, can_resume: canResume } = data.controls || {};
+    const controlKey = [paused, saved, canResume].join();
+    if (controlKey !== state.controlKey) {
+      state.controlKey = controlKey;
+      if (notice) showControlBanner(notice.message, notice.tone);
+      else if ($("status-banner-text").textContent === state.controlMessage) hideBanner();
+    }
     if (notice) {
-      runtimeBadge.textContent = `Arena Paused · ${liveStrategies.length}`;
-      runtimeBadge.className = "badge badge--warn";
+      runtimeBadge.textContent = `Arena Paused${saved ? "" : ", Not Saved"} · ${liveStrategies.length}`;
+      runtimeBadge.className = `badge ${saved ? "badge--warn" : "badge--loss"}`;
       tickerDot.className = "dot dot--warn";
     } else if (data.runtime_state === "live_arena") {
       runtimeBadge.textContent = `Live Arena · ${liveStrategies.length}`;
@@ -1040,9 +1059,12 @@
     }
   }
 
-  async function pollStatus() {
-    if (state.pollInFlight) return;
-    state.pollInFlight = true;
+  function pollStatus() {
+    state.polling ??= fetchStatus().finally(() => { state.polling = null; });
+    return state.polling;
+  }
+
+  async function fetchStatus() {
     try {
       const res = await fetch("/api/status", { headers: { Accept: "application/json" } });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -1052,13 +1074,13 @@
       } catch (renderErr) {
         showBanner(`Display update error: ${renderErr.message}`, "warn");
       }
+      return true;
     } catch (err) {
       $("badge-runtime").textContent = "Offline";
       $("badge-runtime").className = "badge badge--loss";
       $("ticker-dot").className = "dot dot--loss";
       $("footer-updated").textContent = `Offline · ${err.message}`;
-    } finally {
-      state.pollInFlight = false;
+      return false;
     }
   }
 
@@ -1418,6 +1440,8 @@
   }
 
   async function sendControl(endpoint, label) {
+    const isStop = endpoint === "/api/control/stop";
+    const show = isStop ? showBanner : showControlBanner;
     try {
       const res = await fetch(endpoint, {
         method: "POST",
@@ -1425,14 +1449,20 @@
         body: "{}",
       });
       const data = await res.json();
-      if (!res.ok) {
-        showBanner(`${label} did not fully apply: ${data.error || `HTTP ${res.status}`}`, "loss");
-        return;
-      }
-      showBanner(`${label} applied to active strategies.`, "warn");
-      await pollStatus();
+      const answer = res.ok
+        ? `${label} was accepted.`
+        : `${label} was not completed: ${data.error || `HTTP ${res.status}`}.`;
+      const tone = res.ok ? "warn" : "loss";
+      show(answer, tone);
+      if (isStop) return;
+      // A poll already running may have read the old state. The answer is shown again after the
+      // refresh, with what is true by then: another Pause or Resume may have landed since.
+      await state.polling;
+      const fresh = await pollStatus();
+      const now = fresh ? pauseSummary(state.status.controls) : "The arena's current state could not be read.";
+      show(`${answer} ${now}`, tone);
     } catch (err) {
-      showBanner(`${label} failed: ${err.message}`, "loss");
+      show(`${label} failed: ${err.message}`, "loss");
     }
   }
 
@@ -1648,7 +1678,7 @@
     pollStatus();
     loadCatalog();
     loadRecordings();
-    state.polling = window.setInterval(() => {
+    window.setInterval(() => {
       if (!document.hidden) pollStatus();
     }, 2000);
   }

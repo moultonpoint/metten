@@ -14,6 +14,7 @@ Metten is an open-source, container-first Rust trading engine and runtime for su
 
 - Implement one bounded GitHub issue at a time; check its blockers and acceptance criteria first. See [docs/implementation-plan.md](docs/implementation-plan.md) and [docs/agents/code-map.md](docs/agents/code-map.md).
 - Keep the repo free of bloat and paperwork theater: the pull request description and passing checks (`cargo fmt`, `cargo test`, `cargo clippy`, container build) are the record. Do not add EGM drift reports, multi-round proposal essays, or standalone verification logs.
+- Before calling any change ready to merge, always have adversarial subagents that did not write it try to break the final diff. Fix what is real, have them re-check those fixes, and tell the owner what stays open. If no reviewer can run, the change is not ready: say so.
 - Speak to the owner in plain English. Own routine engineering details; ask only about consequential scope, cost, or risk decisions.
 - Preserve the root `README.md` as the GitHub project page (never create `.github/README.md`).
 

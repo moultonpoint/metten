@@ -1,0 +1,67 @@
+# Strategy loop
+
+An agent proposes strategy JSON, replays it on recorded tapes, and keeps only what also works on tapes it was not tuned on. The loop edits `metten_rules_2` JSON and nothing else: no Rust, settings, risk limits, credentials or harness thresholds. Replay and paper results never prove live fills or profitability.
+
+Keep each round in its own new folder under `.scratch/strategy-loop/` (ignored by Git). A round is one copied set of tapes, its candidates and its scoreboards. The commands below use `ROUND=.scratch/strategy-loop/<date>`.
+
+## 1. Collect tapes
+
+`metten arena --record` writes rolling `frames-*.jsonl` tapes to `<workspace>/recordings`. The container records only when `METTEN_RECORD_TICKS=1` is set; the default is off. Tapes are pruned at 512 MiB or 14 days unless `METTEN_RECORD_MAX_MIB` or `METTEN_RECORD_MAX_AGE_DAYS` is raised.
+
+Always evaluate a copy, because the recorder can prune a tape mid-run. From the checkout that started the container:
+
+```sh
+mkdir -p "$ROUND"
+docker compose cp metten:/data/recordings "$ROUND/tapes"
+```
+
+Never copy into a folder that already has tapes: Docker would nest the new ones in a subfolder that the harness does not read.
+
+Start only with at least four days of tapes, so that the newest 30% covers a full day. The first tuning run prints when the holdout starts without opening it. If it starts less than one day before the recording was copied, report that and stop.
+
+## 2. Change the JSON, within bounds
+
+- Write each candidate as a new file in `$ROUND/candidates/`, following the [authoring recipe](../strategies/agent-authoring.md) and [field reference](../strategies/reference.md).
+- Change one idea per candidate: a threshold, a time window, a confirmation count, or one condition. State the reason before replaying it.
+- Do not put "settings" or "scenario" in a file name; Metten skips such files, and the scoreboard flags them.
+- Do not add a data source or change the settings file without the owner's agreement.
+
+## 3. Grade
+
+```sh
+cargo build --release --locked -p metten
+
+# Every iteration: the holdout stays closed. Use a new --out folder each time.
+python3 scripts/strategy-loop-eval.py --out "$ROUND/out/1" \
+  "$ROUND/candidates" examples/paper-settings.example.json "$ROUND/tapes"
+
+# Once, at the end, with at most 3 finalists copied to their own folder.
+python3 scripts/strategy-loop-eval.py --open-holdout --out "$ROUND/out/final" \
+  "$ROUND/finalists" examples/paper-settings.example.json "$ROUND/tapes"
+```
+
+Run it in the background without a short time limit. Strategies that use rolling or change measurements, or `held_for`, replay far more slowly: a one-minute average took about 30 seconds per recorded hour. After a forced kill, check for a leftover `metten replay` process.
+
+The harness orders tapes by recorded time and holds out the newest 30%. `KEEP` requires all of the following; anything else is `DISCARD` with its reasons:
+
+- accepted by `metten validate`, and no replay error;
+- positive net on both windows, after fees, counting a purchase with no recorded result as a total loss;
+- at least 30 settled holdout trades;
+- a real holdout, on tapes that do not look synthetic. Detection relies on market open times off the quarter hour, so it cannot catch every synthetic tape.
+
+Ranking puts `KEEP` first, then sorts by tuning net. Do not re-rank by holdout net: choosing the best holdout result turns the holdout into a second tuning set.
+
+Thirty trades is a floor against obvious noise, not statistical proof. The more finalists are graded, the likelier one passes by luck, so report how many candidates were tried.
+
+## 4. Promote to the paper arena only
+
+A `KEEP` earns a proposal to the owner to add that exact file to the paper arena, where it faces data that did not exist when it was written. Never promote directly to live. Live use needs separate owner authorization.
+
+## Hard caps
+
+- At most 5 iterations of 8 candidates per round.
+- Stop early after 2 iterations without a better tuning net.
+- At most 3 finalists, and one holdout opening per round. The harness writes `holdout-opened.txt` beside the tapes and refuses a second opening; never delete that file.
+- After an opening, a new round may use only tapes recorded after the newest tape in the opened one. Adding tapes to an existing round does not reset its caps.
+- Never edit the harness, its thresholds or the settings file to rescue a candidate.
+- "Nothing kept" is a valid result. Report it and stop.

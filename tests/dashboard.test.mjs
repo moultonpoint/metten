@@ -43,6 +43,7 @@ test("dashboard computes arena totals, chronological equity series, and strategy
     extractStrategyBlueprint,
     topSkipReason,
     filterJournalMarkets,
+    pauseNotice,
   } = loadDashboardHelpers();
 
   const totals = summarizeArenaTotals([
@@ -127,6 +128,12 @@ test("dashboard computes arena totals, chronological equity series, and strategy
   assert.equal(filterJournalMarkets(markets, "all").length, 3);
   assert.equal(filterJournalMarkets(markets, "filled").length, 1);
   assert.equal(filterJournalMarkets(markets, "unfilled").length, 2);
+
+  // Pause notice: only a saved pause is promised to outlast a restart
+  assert.equal(pauseNotice(undefined), null);
+  assert.equal(pauseNotice({ paused: false, pause_saved: true }), null);
+  assert.match(pauseNotice({ paused: true, pause_saved: true }).message, /even after a restart/);
+  assert.match(pauseNotice({ paused: true, pause_saved: false }).message, /NOT saved/);
 });
 
 test("dashboard assets self-host Inter, honor strict CSP, token discipline, focus precedence, and workbench controls", () => {

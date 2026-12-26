@@ -26,3 +26,4 @@ bytes = "=1.12.1"
 
 [dev-dependencies]
 tokio = { version = "=1.54.1", features = ["test-util", "rt-multi-thread"] }
+tempfile = "3"

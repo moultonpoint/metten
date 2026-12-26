@@ -35,7 +35,16 @@ struct Journal {
 /// How long a paper run's input record may stay in memory only, in virtual ms.
 const CHECKPOINT_MS: i64 = 1000;
 
-struct WorkspaceLock(File);
+/// Newest `user_version` this build reads and writes.
+pub(crate) const SCHEMA_VERSION: i64 = 9;
+
+/// Recorded in `session_events` when a backup replaces a workspace. Orders sent after that backup
+/// have no record here, so live starts stay refused while this row exists.
+// shortcut: nothing clears it, add a check of the exchange account's own orders with live wiring (#17).
+const RESTORED_REASON: &str = "Workspace restored from backup \u{2014} stopped";
+
+/// Exclusive hold on one workspace database; released on drop.
+pub struct WorkspaceLock(File);
 
 /// Statements run on every paper input are parsed once and reused from the connection's cache.
 pub(super) trait Cached {
@@ -68,8 +77,8 @@ impl Drop for WorkspaceLock {
     }
 }
 
-impl Recorder {
-    pub(crate) fn open(path: &Path) -> Result<(Self, WriterSettings), String> {
+impl WorkspaceLock {
+    pub(crate) fn acquire(path: &Path) -> Result<Self, String> {
         let lock = File::options()
             .read(true)
             .write(true)
@@ -80,7 +89,33 @@ impl Recorder {
         lock.try_lock().map_err(|_| {
             "This workspace is already open. Close the other Metten window and reopen.".to_string()
         })?;
-        let lock = WorkspaceLock(lock);
+        Ok(Self(lock))
+    }
+}
+
+/// Copies a workspace, open for writing or not, into the new file `to` from one read snapshot.
+/// The copy is a complete single file without WAL companions.
+pub(crate) fn copy_database(from: &Path, to: &Path) -> Result<(), String> {
+    let source = Connection::open_with_flags(
+        from,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| e.to_string())?;
+    source
+        .busy_timeout(Duration::from_secs(5))
+        .map_err(|e| e.to_string())?;
+    let target = to.to_str().ok_or("backup path is not UTF-8")?;
+    source
+        .execute("VACUUM INTO ?1", [target])
+        .map_err(|e| e.to_string())?;
+    File::open(to)
+        .and_then(|file| file.sync_all())
+        .map_err(|e| e.to_string())
+}
+
+impl Recorder {
+    pub(crate) fn open(path: &Path) -> Result<(Self, WriterSettings), String> {
+        let lock = WorkspaceLock::acquire(path)?;
         let connection = Connection::open(path).map_err(|e| e.to_string())?;
         connection
             .busy_timeout(Duration::from_millis(250))
@@ -227,11 +262,98 @@ impl Recorder {
             .map_err(|e| e.to_string())
     }
 
+    /// What a workspace of any supported schema holds, without its contents.
+    pub(crate) fn database_summary(&self) -> Result<crate::DatabaseSummary, String> {
+        let count = |sql: &str| -> Result<i64, String> {
+            self.connection
+                .query_row(sql, [], |r| r.get(0))
+                .map_err(|e| e.to_string())
+        };
+        let schema_version = count("PRAGMA user_version")?;
+        if !(1..=SCHEMA_VERSION).contains(&schema_version) {
+            return Err(format!(
+                "database schema {schema_version} is not supported (this Metten supports 1 to {SCHEMA_VERSION})"
+            ));
+        }
+        let paper = self.has_paper_tables()?;
+        let paper_count = |sql: &str| if paper { count(sql) } else { Ok(0) };
+        Ok(crate::DatabaseSummary {
+            schema_version,
+            strategy_versions: count("SELECT count(*) FROM strategy_versions")?,
+            runs: paper_count("SELECT count(*) FROM paper_runs")?,
+            markets: paper_count("SELECT count(*) FROM paper_markets")?,
+            unconfirmed_purchases: paper_count(
+                "SELECT count(*) FROM paper_attempts WHERE state IN ('intent','dispatched','unknown')",
+            )?,
+            unsettled_holdings: paper_count(
+                "SELECT count(DISTINCT a.paper_market_id) FROM paper_attempts a
+                 LEFT JOIN paper_settlements s USING(run_id,paper_market_id)
+                 WHERE a.state IN ('full','partial') AND s.settlement_id IS NULL",
+            )?,
+            live_blocked_by_restore: self
+                .connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session_events WHERE reason=?1)",
+                    [RESTORED_REASON],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?,
+        })
+    }
+
+    /// Holds one read snapshot for every later read on this read-only connection.
+    pub(crate) fn begin_snapshot(&self) -> Result<(), String> {
+        self.connection
+            .execute_batch("BEGIN")
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn run_ids(&self) -> Result<Vec<i64>, String> {
+        self.connection
+            .prepare("SELECT run_id FROM paper_runs ORDER BY run_id")
+            .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Stops every run of a restored copy and blocks live starts, in one transaction, then folds
+    /// the log so the database file alone is complete.
+    pub(crate) fn fence_restored(&mut self) -> Result<(), String> {
+        self.connection
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| e.to_string())?;
+        // A live intent unsent at backup time may have been sent since: only the exchange can say.
+        self.connection
+            .execute(
+                "UPDATE paper_attempts SET state='dispatched',dispatched_virtual_ms=intent_virtual_ms,
+                   interrupted=coalesce(interrupted,'restart')
+                 WHERE state='intent' AND run_id IN (SELECT run_id FROM run_risk WHERE scope=0)",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        self.paper_stop_all().map_err(|e| e.code.to_string())?;
+        self.connection
+            .execute(
+                "INSERT INTO session_events(status,tick,reason)
+                 VALUES('stopped',coalesce((SELECT tick FROM session_events ORDER BY id DESC LIMIT 1),0),?1)",
+                [RESTORED_REASON],
+            )
+            .and_then(|_| self.connection.execute_batch("COMMIT"))
+            .map_err(|e| e.to_string())?;
+        let busy: i64 = self
+            .connection
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if busy != 0 {
+            return Err("the restored copy is in use".into());
+        }
+        Ok(())
+    }
+
     fn init_schema(connection: &Connection) -> Result<(), String> {
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
-        if version > 9 {
+        if version > SCHEMA_VERSION {
             return Err(
                 "This workspace was created by a newer Metten. Open it with that version.".into(),
             );
@@ -1014,7 +1136,9 @@ impl Recorder {
             None => None,
         };
         let blocked: bool = tx
-            .query_row(PAPER_START_BLOCKED, [live], |r| r.get(0))
+            .query_row(PAPER_START_BLOCKED, params![live, RESTORED_REASON], |r| {
+                r.get(0)
+            })
             .map_err(paper_storage)?;
         if blocked {
             return Err(Failure::new("run_active"));
@@ -2389,6 +2513,7 @@ impl Recorder {
 const PAPER_START_BLOCKED: &str = "SELECT EXISTS(SELECT 1 FROM paper_runs WHERE control_state!='stopped')
     OR (?1 AND EXISTS(SELECT 1 FROM paper_runs r JOIN run_risk p USING(run_id)
                       WHERE p.scope=0 AND r.error_code='report_conflict'))
+    OR (?1 AND EXISTS(SELECT 1 FROM session_events WHERE reason=?2))
     OR EXISTS(SELECT 1 FROM paper_attempts a LEFT JOIN paper_settlements s USING(run_id,paper_market_id)
        LEFT JOIN run_risk r ON r.run_id=a.run_id
        WHERE a.state IN ('intent','dispatched','unknown')
@@ -2420,7 +2545,9 @@ impl Recorder {
         }
         if self
             .connection
-            .query_row(PAPER_START_BLOCKED, [live], |r| r.get::<_, bool>(0))
+            .query_row(PAPER_START_BLOCKED, params![live, RESTORED_REASON], |r| {
+                r.get::<_, bool>(0)
+            })
             .map_err(paper_storage)?
         {
             return Err(crate::paper::Failure::new("run_active"));

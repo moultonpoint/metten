@@ -611,7 +611,10 @@ mod tests {
     use super::*;
     use crate::{
         paper::FrameMarket,
-        replay::{RecorderConfig, TickRecorder, load_recording, prune_recordings, unix_now_ms},
+        replay::{
+            RecorderConfig, RecordingInfo, TickRecorder, open_recording, prune_recordings,
+            unix_now_ms,
+        },
     };
     use metten_engine::strategy::{Side, Source};
     use std::{fs, io::Write, path::Path, time::Duration};
@@ -888,6 +891,10 @@ mod tests {
         frames.iter().for_each(|f| recorder.record(f));
         assert_eq!(recorder.flush_and_stop().frames_dropped, 0);
     }
+    fn load_recording(path: &Path) -> Result<(Vec<Frame>, RecordingInfo), String> {
+        let tape = open_recording(path)?;
+        Ok((tape.lines.frames().collect(), tape.info()?))
+    }
     fn segments(dir: &Path) -> Vec<PathBuf> {
         let mut files: Vec<_> = fs::read_dir(dir)
             .unwrap()
@@ -973,6 +980,29 @@ mod tests {
             alone.extend(frames.iter().map(whole));
         }
         assert!(alone == expected);
+    }
+
+    /// A delta gives every seed the time of its read, so a seed with another time needs a key line.
+    #[test]
+    fn a_frame_no_delta_can_express_still_reads_back_exactly() {
+        let mut brti = value(Source::Brti, "index_value", 49_225_000_000, "1".into());
+        let mut encoder = Encoder::default();
+        let mut decoder = Decoder::default();
+        for (n, seed_age) in [0, 0, 5, 0].into_iter().enumerate() {
+            let now = OPEN + n as i64 * 100;
+            brti.identity = n.to_string();
+            let frame = Frame {
+                read_utc: now,
+                now_utc: now,
+                changes: vec![(now, BRTI, vec![brti.clone()])],
+                seeds: vec![(now - seed_age, BRTI, vec![brti.clone()])],
+                confirmations: vec![(now, BRTI)],
+                ..Default::default()
+            };
+            let line = encoder.line(frame.clone()).unwrap();
+            assert_eq!(line.starts_with(DELTA_PREFIX), n == 1 || n == 3, "read {n}");
+            assert_eq!(whole(&decoder.read(&line).unwrap()), whole(&frame));
+        }
     }
 
     #[test]

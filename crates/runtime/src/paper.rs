@@ -913,43 +913,27 @@ pub(crate) fn missing_go_source(
     None
 }
 
-/// Synchronously replays a slice of recorded observed frames through the exact same `Observed`
+/// Synchronously replays recorded observed frames, one at a time, through the exact same `Observed`
 /// and `Driver` machinery used by live observed paper runs, with zero wall-clock sleeps.
 pub(crate) fn replay_observed_frames(
     engine: &Arc<Engine>,
     version_id: i64,
     settings: Settings,
-    frames: &[Frame],
+    frames: impl IntoIterator<Item = Frame>,
 ) -> Result<(RunSummary, usize), Failure> {
     let rules = rules(engine, version_id)?;
     let reqs = rules.source_requirements();
     // One tape can hold several series; a strategy sees only its own.
-    let frames: Vec<_> = frames
-        .iter()
-        .filter(|f| f.series == rules.series())
-        .collect();
-    if frames.is_empty() {
-        return Err(Failure::new("series_not_recorded"));
-    }
-    let mut last_missing: Option<&'static str> = None;
-    let mut go_idx = None;
-    for (idx, frame) in frames.iter().enumerate() {
-        if frame.deferred {
-            continue;
+    let mut frames = (frames.into_iter()).filter(|f| f.series == rules.series() && !f.deferred);
+    let mut missing = "series_not_recorded";
+    let go_frame = loop {
+        let frame = frames.next().ok_or_else(|| Failure::new(missing))?;
+        match missing_go_source(&frame, &reqs) {
+            None => break frame,
+            Some(code) => missing = code,
         }
-        match missing_go_source(frame, &reqs) {
-            None => {
-                go_idx = Some(idx);
-                break;
-            }
-            Some(code) => last_missing = Some(code),
-        }
-    }
-    let Some(go_idx) = go_idx else {
-        return Err(Failure::new(last_missing.unwrap_or("sources_unavailable")));
     };
 
-    let go_frame = frames[go_idx];
     let start = Start {
         start_uuid: "00000000-0000-4000-8000-000000000001".into(),
         strategy_version_id: version_id,
@@ -990,29 +974,19 @@ pub(crate) fn replay_observed_frames(
     observed.step(&mut driver, first, &stop)?;
 
     let mut replayed = 1usize;
-    let mut stop_at_idx = frames.len();
-    for (offset, frame) in frames[go_idx + 1..].iter().enumerate() {
-        if driver.summary.control_state == "stopped" {
-            stop_at_idx = go_idx + 1 + offset;
-            break;
-        }
-        if frame.deferred {
-            continue;
-        }
-        observed.step(&mut driver, frame.clone_payload(), &stop)?;
+    while driver.summary.control_state != "stopped"
+        && let Some(frame) = frames.next()
+    {
+        observed.step(&mut driver, frame, &stop)?;
         replayed += 1;
     }
 
     // If the run stopped early (e.g., daily loss limit or profit target) while a filled holding
     // was still open, settle any matching final results recorded later in the tape.
     if driver.summary.control_state == "stopped"
-        && stop_at_idx < frames.len()
         && let Ok(run_id) = positive_id(&driver.summary.run_id)
     {
-        for frame in &frames[stop_at_idx..] {
-            if frame.deferred || frame.results.is_empty() {
-                continue;
-            }
+        for frame in frames.filter(|f| !f.results.is_empty()) {
             let Ok(pending) = engine.paper_unsettled(run_id, i64::MAX, None) else {
                 break;
             };

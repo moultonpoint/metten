@@ -10,7 +10,7 @@ use crate::{
         score_from_parts,
     },
     ledger,
-    replay::{self, RecordingInfo, StrategyReplayOutcome, TickRecorder},
+    replay::{self, Recording, StrategyReplayOutcome, TickRecorder},
 };
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode, header};
@@ -262,15 +262,15 @@ impl DashboardState {
         out
     }
 
-    fn load_recording_by_id(
-        &self,
-        recording_id: &str,
-    ) -> Result<(Vec<crate::paper::Frame>, RecordingInfo), String> {
+    fn recording_by_id(&self, recording_id: &str) -> Result<Recording, String> {
         if recording_id.is_empty() || recording_id == SAMPLE_RECORDING_ID {
-            return replay::parse_recording_str(SAMPLE_RECORDING_ID, SAMPLE_RECORDING_JSONL);
+            return Ok(Recording::bundled(
+                SAMPLE_RECORDING_ID,
+                SAMPLE_RECORDING_JSONL,
+            ));
         }
         if recording_id == WORKSPACE_RECORDING_ID {
-            return replay::load_recording(&self.recordings_dir());
+            return replay::open_recording(&self.recordings_dir());
         }
         if recording_id.contains('/')
             || recording_id.contains('\\')
@@ -280,7 +280,7 @@ impl DashboardState {
             return Err("invalid recording identifier".into());
         }
         let target = self.recordings_dir().join(recording_id);
-        replay::load_recording(&target)
+        replay::open_recording(&target)
     }
 
     fn default_replay_settings(&self) -> Value {
@@ -1009,7 +1009,8 @@ async fn handle_request(
 
                 let res = tokio::task::spawn_blocking(move || {
                     let started = Instant::now();
-                    let (frames, rec_info) = state_bg.load_recording_by_id(&recording_id)?;
+                    let recording = state_bg.recording_by_id(&recording_id)?;
+                    let rec_info = recording.info()?;
                     let settings =
                         settings_opt.unwrap_or_else(|| state_bg.default_replay_settings());
                     let (_, outcome) = replay::replay_strategy_json(
@@ -1018,7 +1019,7 @@ async fn handle_request(
                         &format!("{slug}.json"),
                         &raw_json,
                         &settings,
-                        &frames,
+                        &recording,
                     );
                     Ok::<Value, String>(json!({
                         "origin": "deterministic_replay",
@@ -1051,7 +1052,8 @@ async fn handle_request(
                 if catalog.is_empty() {
                     return Err("no strategies found in catalog to benchmark".into());
                 }
-                let (frames, rec_info) = state_bg.load_recording_by_id(&recording_id)?;
+                let recording = state_bg.recording_by_id(&recording_id)?;
+                let rec_info = recording.info()?;
                 let settings = settings_opt.unwrap_or_else(|| state_bg.default_replay_settings());
                 let mut outcomes: Vec<((i64, i64), StrategyReplayOutcome)> =
                     std::thread::scope(|scope| {
@@ -1065,7 +1067,7 @@ async fn handle_request(
                                         &format!("{}.json", doc.slug),
                                         &doc.json,
                                         &settings,
-                                        &frames,
+                                        &recording,
                                     )
                                 })
                             })

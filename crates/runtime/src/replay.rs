@@ -41,8 +41,6 @@ const SERIES_RECORDING_VERSION: u8 = 2;
 pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 /// Default target size per rolling compressed segment (4 MiB).
 pub const DEFAULT_MAX_SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
-/// Reads per segment, so that replay can load any one of them.
-const MAX_SEGMENT_FRAMES: usize = 100_000;
 /// Longest stretch of a tape a crash can lose, by its own clock.
 const FLUSH_MS: u64 = 1000;
 /// How long the recorder waits, by the tape's clock, after a failed write.
@@ -53,11 +51,6 @@ const MAX_AHEAD_MS: u64 = 24 * 60 * 60 * 1000;
 pub const DEFAULT_MAX_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 /// Default bounded in-memory frame queue separating live feed ingestion from disk I/O.
 pub const DEFAULT_QUEUE_CAPACITY: usize = 2048;
-
-/// The most reads a replay holds in memory (about 1.2 GB), however small their file.
-/// shortcut: under 6 minutes of both series, lifted once replay streams from disk.
-const MAX_LOADED_FRAMES: usize = 250_000;
-const _: () = assert!(MAX_SEGMENT_FRAMES < MAX_LOADED_FRAMES);
 
 const REPLAY_DISCLAIMER: &str = "Deterministic replay on recorded observed frames; never proves live exchange acceptance or fills.";
 
@@ -466,6 +459,7 @@ pub struct RecorderStats {
     pub max_age_secs: u64,
 }
 
+#[derive(Default)]
 struct RecorderCounters {
     frames_written: AtomicU64,
     frames_dropped: AtomicU64,
@@ -601,8 +595,9 @@ struct Segment {
     encoder: Encoder,
     /// Compressed bytes on disk.
     bytes: u64,
-    frames: usize,
     flushed_utc: i64,
+    /// Reads written since the last flush: a failure may lose them all.
+    unflushed: u64,
 }
 
 impl SegmentWriter {
@@ -654,8 +649,8 @@ impl SegmentWriter {
             writer: GzEncoder::new(file, Compression::default()),
             encoder: Encoder::default(),
             bytes: 0,
-            frames: 0,
             flushed_utc: now_utc,
+            unflushed: 0,
         })
     }
 
@@ -663,9 +658,7 @@ impl SegmentWriter {
         if frame.deferred {
             return;
         }
-        if (self.active.as_ref()).is_some_and(|s| {
-            s.bytes >= self.effective_segment_cap || s.frames >= MAX_SEGMENT_FRAMES
-        }) {
+        if (self.active.as_ref()).is_some_and(|s| s.bytes >= self.effective_segment_cap) {
             self.close();
         }
         let now_utc = frame.now_utc;
@@ -684,13 +677,17 @@ impl SegmentWriter {
                 }
             },
         };
-        segment.frames += 1;
+        segment.unflushed += 1;
+        self.counters.frames_written.fetch_add(1, Ordering::Relaxed);
         let mut written = segment.write(frame);
         if written.is_ok() && now_utc.abs_diff(segment.flushed_utc) >= FLUSH_MS {
             segment.flushed_utc = now_utc;
             written = segment.writer.flush();
+            if written.is_ok() {
+                segment.unflushed = 0;
+            }
         }
-        if self.count(&mut segment, 1, written) {
+        if self.count(&mut segment, written) {
             self.active = Some(segment);
             self.failed_utc = None;
         } else {
@@ -700,20 +697,20 @@ impl SegmentWriter {
 
     /// Counts what a write did. After a failed one the segment ends there, and the next frame
     /// starts a new one: later lines would build on a line that is not on disk.
-    fn count(&self, segment: &mut Segment, frames: u64, written: std::io::Result<()>) -> bool {
+    fn count(&self, segment: &mut Segment, written: std::io::Result<()>) -> bool {
         let bytes = segment.writer.get_ref().metadata().map_or(0, |m| m.len());
         self.counters
             .bytes_written
             .fetch_add(bytes.saturating_sub(segment.bytes), Ordering::Relaxed);
         segment.bytes = segment.bytes.max(bytes);
-        let counter = if written.is_ok() {
-            &self.counters.frames_written
-        } else {
-            &self.counters.frames_dropped
-        };
-        counter.fetch_add(frames, Ordering::Relaxed);
-        if written.is_err() && bytes == 0 {
-            let _ = fs::remove_file(&segment.path);
+        if written.is_err() {
+            let lost = segment.unflushed;
+            let counters = &self.counters;
+            counters.frames_written.fetch_sub(lost, Ordering::Relaxed);
+            counters.frames_dropped.fetch_add(lost, Ordering::Relaxed);
+            if bytes == 0 {
+                let _ = fs::remove_file(&segment.path);
+            }
         }
         written.is_ok()
     }
@@ -721,7 +718,7 @@ impl SegmentWriter {
     fn close(&mut self) {
         if let Some(mut segment) = self.active.take() {
             let written = segment.writer.try_finish();
-            self.count(&mut segment, 0, written);
+            self.count(&mut segment, written);
         }
         self.prune(self.config.max_total_bytes);
     }
@@ -742,12 +739,7 @@ impl TickRecorder {
                 config.dir.display()
             )
         })?;
-        let counters = Arc::new(RecorderCounters {
-            frames_written: AtomicU64::new(0),
-            frames_dropped: AtomicU64::new(0),
-            bytes_written: AtomicU64::new(0),
-            segments_pruned: AtomicU64::new(0),
-        });
+        let counters = Arc::new(RecorderCounters::default());
         let (tx, rx) = mpsc::sync_channel::<Frame>(config.queue_capacity.max(1));
         let worker_cfg = config.clone();
         let worker_counters = counters.clone();
@@ -842,8 +834,15 @@ pub struct RecordingInfo {
     pub span_ms: u64,
 }
 
-/// Loads recorded frames from one `.jsonl.gz` or `.jsonl` file, or a directory of segments.
-pub fn load_recording(path: &Path) -> Result<(Vec<Frame>, RecordingInfo), String> {
+/// A recording to replay: its frames are read again from the start by every reader.
+pub struct Recording {
+    label: String,
+    pub(crate) lines: Lines,
+    files_read: usize,
+}
+
+/// Finds a recording: one `.jsonl.gz` or `.jsonl` file, or a directory of segments.
+pub fn open_recording(path: &Path) -> Result<Recording, String> {
     let files = if path.is_dir() {
         let mut list = list_segment_files(path);
         if list.is_empty() {
@@ -873,50 +872,52 @@ pub fn load_recording(path: &Path) -> Result<(Vec<Frame>, RecordingInfo), String
         return Err(format!("recording path does not exist: {}", path.display()));
     };
 
-    let count = files.len();
-    load(&path.display().to_string(), Lines::Files(files), count)
+    Ok(Recording {
+        label: path.display().to_string(),
+        files_read: files.len(),
+        lines: Lines::Files(files),
+    })
 }
 
-/// Parses an in-memory JSONL observed recording (used for bundled sample replay in the dashboard).
-pub fn parse_recording_str(
-    label: &str,
-    content: &'static str,
-) -> Result<(Vec<Frame>, RecordingInfo), String> {
-    load(label, Lines::Text(content), 1)
-}
+impl Recording {
+    /// An in-memory JSONL recording (used for bundled sample replay in the dashboard).
+    pub fn bundled(label: &str, content: &'static str) -> Self {
+        Self {
+            label: label.to_owned(),
+            lines: Lines::Text(content),
+            files_read: 1,
+        }
+    }
 
-fn load(
-    label: &str,
-    lines: Lines,
-    files_read: usize,
-) -> Result<(Vec<Frame>, RecordingInfo), String> {
-    let mut reader = lines.frames();
-    let frames: Vec<Frame> = reader.by_ref().take(MAX_LOADED_FRAMES + 1).collect();
-    if frames.len() > MAX_LOADED_FRAMES {
-        return Err(format!(
-            "recording {label} is too long to replay at once (over {MAX_LOADED_FRAMES} reads); \
-             replay fewer segments"
-        ));
+    /// Reads the whole recording once and says what it holds.
+    pub fn info(&self) -> Result<RecordingInfo, String> {
+        let mut reader = self.lines.frames();
+        let mut frames_loaded = 0;
+        let mut span = None;
+        for frame in reader.by_ref() {
+            frames_loaded += 1;
+            let (first, _) = *span.get_or_insert((frame.now_utc, frame.now_utc));
+            span = Some((first, frame.now_utc));
+        }
+        if let Some(error) = reader.error {
+            return Err(error);
+        }
+        let Some((first, last)) = span else {
+            return Err(format!(
+                "recording {} contained no valid observed frames",
+                self.label
+            ));
+        };
+        Ok(RecordingInfo {
+            path: self.label.clone(),
+            files_read: self.files_read,
+            frames_loaded,
+            skipped_corrupt_lines: reader.skipped,
+            first_utc_ms: Some(first),
+            last_utc_ms: Some(last),
+            span_ms: last.saturating_sub(first).max(0) as u64,
+        })
     }
-    if let Some(error) = reader.error {
-        return Err(error);
-    }
-    let (Some(first), Some(last)) = (frames.first(), frames.last()) else {
-        return Err(format!(
-            "recording {label} contained no valid observed frames"
-        ));
-    };
-    let (first_utc_ms, last_utc_ms) = (first.now_utc, last.now_utc);
-    let info = RecordingInfo {
-        path: label.to_owned(),
-        files_read,
-        frames_loaded: frames.len(),
-        skipped_corrupt_lines: reader.skipped,
-        first_utc_ms: Some(first_utc_ms),
-        last_utc_ms: Some(last_utc_ms),
-        span_ms: last_utc_ms.saturating_sub(first_utc_ms).max(0) as u64,
-    };
-    Ok((frames, info))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -967,14 +968,38 @@ pub struct ReplayReport {
 }
 
 /// Replays one validated `format: 2` strategy JSON string in-memory (zero temp files or fsync)
-/// over decoded observed frames, returning both the summary report and full market receipts.
+/// over a recording read from its start, returning both the summary report and full market receipts.
 pub fn replay_strategy_json(
     slug: &str,
     name: &str,
     strategy_file: &str,
     strategy_json: &str,
     settings_json: &Value,
-    frames: &[Frame],
+    recording: &Recording,
+) -> ((i64, i64), StrategyReplayOutcome) {
+    let started = Instant::now();
+    let mut frames = recording.lines.frames();
+    let outcome = replay_frames(
+        slug,
+        name,
+        strategy_file,
+        strategy_json,
+        settings_json,
+        frames.by_ref(),
+    );
+    match frames.error {
+        Some(error) => failed(slug, name, strategy_file, started, error),
+        None => outcome,
+    }
+}
+
+pub(crate) fn replay_frames(
+    slug: &str,
+    name: &str,
+    strategy_file: &str,
+    strategy_json: &str,
+    settings_json: &Value,
+    frames: impl Iterator<Item = Frame>,
 ) -> ((i64, i64), StrategyReplayOutcome) {
     let started = Instant::now();
     let run_result = (|| -> Result<(i64, i64, StrategyReplayOutcome), String> {
@@ -1068,90 +1093,72 @@ pub fn replay_strategy_json(
 
     match run_result {
         Ok((net, dd, outcome)) => ((net, dd), outcome),
-        Err(err) => (
-            (i64::MIN, i64::MAX),
-            StrategyReplayOutcome {
-                report: ReplayStrategyReport {
-                    slug: slug.to_owned(),
-                    name: name.to_owned(),
-                    strategy_file: strategy_file.to_owned(),
-                    control_state: "error".into(),
-                    frames_replayed: 0,
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    starting_balance_usd: "0.00".into(),
-                    ending_cash_usd: "0.00".into(),
-                    settled_net_usd: "0.00".into(),
-                    pending_holdings_usd: "0.00".into(),
-                    total_fees_usd: "0.00".into(),
-                    max_drawdown_usd: "0.00".into(),
-                    markets_seen: 0,
-                    markets_traded: 0,
-                    attempts: 0,
-                    full_fills: 0,
-                    partial_fills: 0,
-                    zero_fills: 0,
-                    unsettled_markets: 0,
-                    filled_contracts: 0,
-                    wins: 0,
-                    losses: 0,
-                    win_rate_pct: None,
-                    skip_reasons: BTreeMap::new(),
-                    error: Some(err),
-                },
-                markets: Vec::new(),
-            },
-        ),
+        Err(err) => failed(slug, name, strategy_file, started, err),
     }
+}
+
+/// The outcome of a replay that could not run, ranked below every one that did.
+fn failed(
+    slug: &str,
+    name: &str,
+    strategy_file: &str,
+    started: Instant,
+    error: String,
+) -> ((i64, i64), StrategyReplayOutcome) {
+    let report = ReplayStrategyReport {
+        slug: slug.to_owned(),
+        name: name.to_owned(),
+        strategy_file: strategy_file.to_owned(),
+        control_state: "error".into(),
+        frames_replayed: 0,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        starting_balance_usd: "0.00".into(),
+        ending_cash_usd: "0.00".into(),
+        settled_net_usd: "0.00".into(),
+        pending_holdings_usd: "0.00".into(),
+        total_fees_usd: "0.00".into(),
+        max_drawdown_usd: "0.00".into(),
+        markets_seen: 0,
+        markets_traded: 0,
+        attempts: 0,
+        full_fills: 0,
+        partial_fills: 0,
+        zero_fills: 0,
+        unsettled_markets: 0,
+        filled_contracts: 0,
+        wins: 0,
+        losses: 0,
+        win_rate_pct: None,
+        skip_reasons: BTreeMap::new(),
+        error: Some(error),
+    };
+    let markets = Vec::new();
+    (
+        (i64::MIN, i64::MAX),
+        StrategyReplayOutcome { report, markets },
+    )
 }
 
 fn replay_one(
     entry: &StrategyEntry,
     settings_json: &Value,
-    frames: &[Frame],
+    recording: &Recording,
 ) -> ((i64, i64), ReplayStrategyReport) {
-    let strategy_text = match fs::read_to_string(&entry.path) {
-        Ok(text) => text,
+    let file = entry.path.display().to_string();
+    let (key, outcome) = match fs::read_to_string(&entry.path) {
+        Ok(text) => replay_strategy_json(
+            &entry.slug,
+            &entry.name,
+            &file,
+            &text,
+            settings_json,
+            recording,
+        ),
         Err(err) => {
-            return (
-                (i64::MIN, i64::MAX),
-                ReplayStrategyReport {
-                    slug: entry.slug.clone(),
-                    name: entry.name.clone(),
-                    strategy_file: entry.path.display().to_string(),
-                    control_state: "error".into(),
-                    frames_replayed: 0,
-                    elapsed_ms: 0,
-                    starting_balance_usd: "0.00".into(),
-                    ending_cash_usd: "0.00".into(),
-                    settled_net_usd: "0.00".into(),
-                    pending_holdings_usd: "0.00".into(),
-                    total_fees_usd: "0.00".into(),
-                    max_drawdown_usd: "0.00".into(),
-                    markets_seen: 0,
-                    markets_traded: 0,
-                    attempts: 0,
-                    full_fills: 0,
-                    partial_fills: 0,
-                    zero_fills: 0,
-                    unsettled_markets: 0,
-                    filled_contracts: 0,
-                    wins: 0,
-                    losses: 0,
-                    win_rate_pct: None,
-                    skip_reasons: BTreeMap::new(),
-                    error: Some(format!("strategy unreadable: {err}")),
-                },
-            );
+            let error = format!("strategy unreadable: {err}");
+            failed(&entry.slug, &entry.name, &file, Instant::now(), error)
         }
     };
-    let (key, outcome) = replay_strategy_json(
-        &entry.slug,
-        &entry.name,
-        &entry.path.display().to_string(),
-        &strategy_text,
-        settings_json,
-        frames,
-    );
     (key, outcome.report)
 }
 
@@ -1184,24 +1191,20 @@ pub fn replay_path(
         ));
     };
 
-    let (frames, recording) = load_recording(recording_path)?;
-    let mut ranked: Vec<((i64, i64), ReplayStrategyReport)> = if entries.len() <= 1 {
-        entries
+    let tape = open_recording(recording_path)?;
+    let (info, mut ranked) = thread::scope(|scope| {
+        let info = scope.spawn(|| tape.info());
+        let handles: Vec<_> = entries
             .iter()
-            .map(|entry| replay_one(entry, &settings_json, &frames))
-            .collect()
-    } else {
-        thread::scope(|scope| {
-            let handles: Vec<_> = entries
-                .iter()
-                .map(|entry| scope.spawn(|| replay_one(entry, &settings_json, &frames)))
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("replay worker thread panicked"))
-                .collect()
-        })
-    };
+            .map(|entry| scope.spawn(|| replay_one(entry, &settings_json, &tape)))
+            .collect();
+        let ranked: Vec<_> = handles
+            .into_iter()
+            .map(|h| h.join().expect("replay worker thread panicked"))
+            .collect();
+        (info.join().expect("recording reader panicked"), ranked)
+    });
+    let recording = info?;
     ranked.sort_by(|a, b| {
         b.0.0
             .cmp(&a.0.0)
@@ -1237,12 +1240,7 @@ mod tests {
     }
 
     fn segment_writer(dir: &Path) -> (SegmentWriter, Arc<RecorderCounters>) {
-        let counters = Arc::new(RecorderCounters {
-            frames_written: AtomicU64::new(0),
-            frames_dropped: AtomicU64::new(0),
-            bytes_written: AtomicU64::new(0),
-            segments_pruned: AtomicU64::new(0),
-        });
+        let counters = Arc::new(RecorderCounters::default());
         let config = RecorderConfig {
             dir: dir.into(),
             max_total_bytes: 1 << 20,
@@ -1251,24 +1249,6 @@ mod tests {
             queue_capacity: 1,
         };
         (SegmentWriter::new(config, counters.clone()), counters)
-    }
-
-    #[test]
-    fn a_segment_ends_while_a_replay_can_still_load_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut writer, _) = segment_writer(dir.path());
-        let mut write = |now_utc| {
-            writer.write_frame(Frame {
-                now_utc,
-                ..Default::default()
-            });
-            let files = list_segment_files(dir.path()).len();
-            // As if all but one of the reads a segment may hold were already in it.
-            let segment = writer.active.as_mut().unwrap();
-            segment.frames = segment.frames.max(MAX_SEGMENT_FRAMES - 1);
-            files
-        };
-        assert_eq!([0, 1_000, 2_000].map(&mut write), [1, 1, 2]);
     }
 
     #[test]
@@ -1291,6 +1271,59 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         assert_eq!(write(1_999), (0, 2));
         assert_eq!(write(2_000), (1, 2));
+    }
+
+    /// A segment whose disk stops taking writes. Compression holds the lines until a flush.
+    #[test]
+    fn a_failed_flush_or_close_loses_every_read_since_the_last_good_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut writer, counters) = segment_writer(dir.path());
+        let counts = || {
+            let count = |c: &AtomicU64| c.load(Ordering::Relaxed);
+            (
+                count(&counters.frames_written),
+                count(&counters.frames_dropped),
+            )
+        };
+        let write = |writer: &mut SegmentWriter, now_utc| {
+            writer.write_frame(Frame {
+                now_utc,
+                ..Default::default()
+            });
+        };
+        let break_disk = |writer: &mut SegmentWriter| {
+            let segment = writer.active.as_mut().unwrap();
+            *segment.writer.get_mut() = File::open(&segment.path).unwrap();
+        };
+
+        // Flushed at 1000, so only the reads after it are lost.
+        for at in [0, 400, 1_000] {
+            write(&mut writer, at);
+        }
+        break_disk(&mut writer);
+        for at in [1_100, 1_200] {
+            write(&mut writer, at);
+        }
+        assert_eq!(counts(), (5, 0));
+        write(&mut writer, 2_000);
+        assert_eq!(counts(), (3, 3));
+
+        // The broken segment ends there: what follows is readable from a new one.
+        for at in [3_000, 3_100] {
+            write(&mut writer, at);
+        }
+        assert_eq!(list_segment_files(dir.path()).len(), 2);
+        assert_eq!(counts(), (5, 3));
+        break_disk(&mut writer);
+        writer.close();
+        assert_eq!(counts(), (3, 5));
+
+        write(&mut writer, 5_000);
+        writer.close();
+        assert_eq!(counts(), (4, 5));
+        let tape = open_recording(dir.path()).unwrap();
+        let read: Vec<_> = tape.lines.frames().map(|f| f.now_utc).collect();
+        assert_eq!(read, [0, 400, 1_000, 5_000]);
     }
 
     #[test]
@@ -1761,7 +1794,7 @@ mod tests {
         );
         let engine = Engine::open(root.join("live-ws/arena/03-seller/session.sqlite")).unwrap();
         let live_rows = engine.paper_history(Some(1), None).unwrap().markets;
-        let (frames, _) = load_recording(&rec_dir).unwrap();
+        let frames = open_recording(&rec_dir).unwrap();
         let settings: Value = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
         let (_, replayed) =
             replay_strategy_json("s", "s", "s", &strat_c.to_string(), &settings, &frames);
@@ -1984,7 +2017,9 @@ mod tests {
         }
 
         // The one tape holds both series, each frame naming only its own markets.
-        let (frames, info) = load_recording(&recordings).unwrap();
+        let tape = open_recording(&recordings).unwrap();
+        let info = tape.info().unwrap();
+        let frames: Vec<Frame> = tape.lines.frames().collect();
         assert_eq!(info.skipped_corrupt_lines, 0);
         for series in [<&MarketSeries>::default(), eth] {
             assert!(frames.iter().any(|f| f.series == series));
@@ -2027,8 +2062,14 @@ mod tests {
             .collect();
         let settings: Value = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
         let eth_json = fs::read_to_string(strats_dir.join("eth.json")).unwrap();
-        let (_, outcome) =
-            replay_strategy_json("eth", "eth", "eth.json", &eth_json, &settings, &btc_only);
+        let (_, outcome) = replay_frames(
+            "eth",
+            "eth",
+            "eth.json",
+            &eth_json,
+            &settings,
+            btc_only.into_iter(),
+        );
         assert!(
             outcome
                 .report

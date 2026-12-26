@@ -806,6 +806,8 @@ async fn handle_request(
                     stats
                 });
                 let held = control.as_ref().is_some_and(|ctrl| ctrl.held());
+                let all_held = control.as_ref().is_some_and(|ctrl| ctrl.all_held());
+                let pause_saved = control.as_ref().is_some_and(|ctrl| ctrl.pause_saved());
                 let (runtime_state, scorecard, sources, can_control) = match control {
                     Some(ctrl) => (
                         "live_arena",
@@ -833,7 +835,8 @@ async fn handle_request(
                     "sources": sources,
                     "recorder": recorder,
                     "controls": {
-                        "paused": held,
+                        "paused": all_held,
+                        "pause_saved": pause_saved,
                         "can_pause": can_control,
                         "can_resume": can_control && any_paused,
                         "can_stop": can_control,
@@ -1780,6 +1783,7 @@ mod tests {
                 let status: Value = serde_json::from_str(&text).unwrap();
                 assert_eq!(status["controls"]["can_resume"], held, "{action}");
                 assert_eq!(status["controls"]["paused"], held, "{action}");
+                assert_eq!(status["controls"]["pause_saved"], held, "{action}");
             }
         });
 

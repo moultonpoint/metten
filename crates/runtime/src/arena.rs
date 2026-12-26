@@ -602,7 +602,7 @@ fn resume_open_run(engine: &Engine) -> Result<(), Failure> {
 impl ArenaControl {
     /// Constructs an `ArenaControl` directly from prepared entries and engines (used by tests and
     /// standalone HTTP dashboard inspection). A pause saved in `workspace` holds every engine from
-    /// here on; only a file known to be absent counts as not paused.
+    /// here on.
     pub fn from_parts(
         workspace: &Path,
         entries: Vec<StrategyEntry>,
@@ -623,9 +623,7 @@ impl ArenaControl {
             pause_file,
             pause_order: Mutex::new(()),
         };
-        if !matches!(std::fs::symlink_metadata(&control.pause_file),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-        {
+        if control.pause_saved() {
             control.hold_all();
         }
         control
@@ -683,8 +681,20 @@ impl ArenaControl {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Some strategy is held, so there is something to resume.
     pub fn held(&self) -> bool {
         self.engines.iter().any(|engine| engine.paper_held())
+    }
+
+    /// Every strategy is held, so nothing can buy.
+    pub fn all_held(&self) -> bool {
+        self.held() && self.engines.iter().all(|engine| engine.paper_held())
+    }
+
+    /// The next start comes up paused: only a file known to be absent says otherwise.
+    pub fn pause_saved(&self) -> bool {
+        !matches!(std::fs::symlink_metadata(&self.pause_file),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound)
     }
 
     /// Releases the pause, or says what is still paused and why. The saved pause goes last, so a
@@ -858,7 +868,7 @@ fn run_arena_inner(
     ));
     if control.held() {
         eprintln!(
-            "arena is PAUSED: no strategy will buy, because Pause All was in force when it last ran; press Resume in the dashboard, or stop Metten, delete {} and start it again",
+            "arena is PAUSED: no strategy will buy, because Pause All was in force when it last ran or its file cannot be checked; press Resume in the dashboard, or stop Metten, delete {} and start it again",
             control.pause_file.display()
         );
     }
@@ -1647,14 +1657,25 @@ mod tests {
                 .contains("saving it failed")
         );
         assert!(control.held(), "an unsaved pause must still hold");
+        std::fs::remove_dir(ws.join(ARENA_PAUSE_FILE)).unwrap();
+        assert!(control.all_held() && !control.pause_saved());
+        std::fs::create_dir(ws.join(ARENA_PAUSE_FILE)).unwrap();
         assert!(control.resume_all().unwrap_err().contains("still paused"));
         assert!(control.held());
 
         engine.hold_paper(false);
         let stop = Arc::new(AtomicBool::new(false));
-        let reopened = ArenaControl::from_parts(&ws, vec![], vec![engine.clone()], stop, None);
-        assert!(reopened.held(), "an odd pause file must read as paused");
+        let (other_ws, other, ..) = one_strategy("pause-file-other");
+        let engines = vec![engine.clone(), other];
+        let reopened = ArenaControl::from_parts(&ws, vec![], engines, stop, None);
+        assert!(reopened.all_held(), "an odd pause file must read as paused");
+        engine.hold_paper(false);
+        assert!(
+            reopened.held() && !reopened.all_held(),
+            "one strategy can buy, so the arena is not paused"
+        );
         let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&other_ws);
     }
 
     /// A refused connection ends only the strategies of the series it belongs to.

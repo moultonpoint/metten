@@ -237,7 +237,10 @@ fn restore_keeps_records_and_obligations_and_never_resumes() {
     save(&engine, "Saved after the backup");
     drop((engine, single));
     drop(Engine::open(arena_db(workspace, "newer")).unwrap());
+    // The arena's saved pause belongs to the workspace: a restore must not lift it.
+    std::fs::write(workspace.join("arena-paused"), "").unwrap();
     let outcome = backup::restore(workspace, &from).unwrap();
+    assert!(workspace.join("arena-paused").exists());
     assert_eq!(outcome["untouched"], json!(["arena/newer/session.sqlite"]));
     let after = backup::export(workspace, None, &[]).unwrap();
     let find = |export: &Value, slug: Value| -> Value {

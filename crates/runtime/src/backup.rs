@@ -165,13 +165,13 @@ fn ensure_space(dir: &Path, bytes: u64) -> Result<(), String> {
 }
 
 /// Makes renames and new entries in `dir` durable.
-fn sync_dir(dir: &Path) -> Result<(), String> {
+pub(crate) fn sync_dir(dir: &Path) -> Result<(), String> {
     File::open(dir)
         .and_then(|d| d.sync_all())
         .map_err(at(dir, "sync"))
 }
 
-fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), String> {
     File::create(path)
         .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
         .map_err(at(path, "write"))

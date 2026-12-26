@@ -3870,7 +3870,6 @@ impl Evaluator {
                 && self.frontier > p.initial_frontier
                 && p.batch.coverage.len() <= 32
                 && p.batch.transactions.len() <= 32
-                && self.raw.len() <= 32
                 && self.temporal.values().all(|t| t.since.is_none())
             {
                 let f = self.frontier;
@@ -8461,12 +8460,44 @@ mod controlled_failure_tests {
                     },
                 });
             }
+            // A long run carries bindings for many other markets; they must not disable the skip.
+            let mut markets = vec![market];
+            for n in 2..=20i64 {
+                let market_id = format!("M{n}");
+                for (input, side) in bindings
+                    .iter()
+                    .take(if has_bid { 4 } else { 2 })
+                    .map(|b| match &b.scope {
+                        BindingScope::Contract { side, .. } => (b.input_id.clone(), *side),
+                        _ => unreachable!(),
+                    })
+                    .collect::<Vec<_>>()
+                {
+                    bindings.push(BindingDescriptor {
+                        binding_id: bindings.len() as u32 + 1,
+                        input_id: input,
+                        scope: BindingScope::Contract {
+                            market_id: market_id.clone(),
+                            contract_id: format!("{market_id}-C"),
+                            side,
+                        },
+                    });
+                }
+                markets.push(MarketDescriptor {
+                    series_id: "btc15m".into(),
+                    contract_id: format!("{market_id}-C"),
+                    market_id,
+                    open_ms: 1_000 + (n - 1) * 900_000,
+                    close_ms: 901_000 + (n - 1) * 900_000,
+                });
+            }
+            assert!(bindings.len() > 32);
             let context = RunContext {
                 strategy_version: "v1".into(),
                 run_id: "oracle".into(),
                 go_time: "controlled".into(),
                 series_id: "btc15m".into(),
-                markets: vec![market],
+                markets,
                 bindings,
             };
             let mut eval = Evaluator::new(strategy, context).unwrap();

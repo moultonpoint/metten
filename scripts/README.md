@@ -2,6 +2,7 @@
 
 - [`scripts/check-staged.py`](check-staged.py) — exports only staged Git changes to a disposable directory and runs a supplied check command (tested by `python3 tests/check-staged.test.py`).
 - [`scripts/verify-paper.py`](verify-paper.py) — runs the built `metten` binary with `--paper-check` in a disposable owned workspace, enforces protocol/output/timeout bounds, and validates the resulting SQLite schema and paper accounting receipts (tested by `python3 tests/paper-runner.test.py`).
+- [`scripts/strategy-loop-eval.py`](strategy-loop-eval.py) — ranks candidate strategy JSON on recorded tapes with a chronological holdout; see the [strategy loop playbook](../docs/agents/strategy-loop.md) (tested by `python3 tests/strategy-loop-eval.test.py`).
 
 Example:
 

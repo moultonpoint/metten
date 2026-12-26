@@ -5,5 +5,6 @@
 - **Script & example tests:**
   - `python3 tests/check-staged.test.py`
   - `python3 tests/paper-runner.test.py`
+  - `python3 tests/strategy-loop-eval.test.py`
   - `node --test tests/examples.test.mjs`
 - **Built binary verification:** `python3 scripts/verify-paper.py target/release/metten`.

@@ -42,7 +42,7 @@ for path in sorted(Path(sys.argv[2]).glob("*.json")):
         total_fees_usd="0.01", skip_reasons=dict(b=2, a=2, c=1)))
 failed = all(row["error"] for row in rows)
 print(json.dumps(dict(recording=dict(files_read=len(tapes) - tapes[0].get("lost", 0), frames_loaded=len(tapes), skipped_corrupt_lines=tapes[0].get("corrupt", 0),
-    first_utc_ms=times[0], last_utc_ms=tapes[-1].get("last", times[-1])), strategies=rows)))
+    first_utc_ms=times[0], last_utc_ms=times[-1]), strategies=rows)))
 sys.exit(1 if failed else 0)
 '''
 
@@ -62,11 +62,12 @@ class StrategyLoop(unittest.TestCase):
         self.settings = self.candidates / "paper-settings.json"
         self.settings.write_text("{}")
 
-    def tape(self, index, offset=0, **extra):
+    def tape(self, index, offset=0, last=None, **extra):
         # File names run opposite to recorded time, so name order would leak the future.
         frame = {"now_utc": index * QUARTER, "markets": [{"open_utc": index * QUARTER + offset}], **extra}
         path = self.tapes / f"frames-{99 - index:06}.jsonl"
-        path.write_text(json.dumps(frame) + "\n")
+        later = {"now_utc": last or index * QUARTER, "markets": []}
+        path.write_text(json.dumps(frame) + "\n" + json.dumps(later) + "\n")
         return path
 
     def candidate(self, name, tuning, holdout, **extra):
@@ -74,6 +75,8 @@ class StrategyLoop(unittest.TestCase):
             json.dumps({"format": 2, "tuning": tuning, "holdout": holdout, **extra}))
 
     def evaluate(self, **options):
+        # Each call grades a fresh round; the single opening has its own test.
+        (self.tapes / "holdout-opened.txt").unlink(missing_ok=True)
         return HARNESS["evaluate"](self.binary, self.candidates, self.settings, self.tapes, **options)
 
     def test_split_uses_recorded_time_and_newest_tapes_are_holdout(self):
@@ -125,7 +128,7 @@ class StrategyLoop(unittest.TestCase):
         self.assertEqual((broken["strategy"], broken["verdict"], broken["tuning"]), ("broken.json", "DISCARD", None))
         self.assertIn("rejected by metten validate: $: bad file", broken["reasons"][0])
         (self.candidates / "tight-settings.json").write_text("{}")
-        self.assertIn("tight-settings.json was skipped", self.evaluate()["flags"][0])
+        self.assertIn("tight-settings.json was skipped", " ".join(self.evaluate()["flags"]))
 
     def test_command_keeps_the_holdout_closed_unless_asked(self):
         for index in range(10):
@@ -140,7 +143,7 @@ class StrategyLoop(unittest.TestCase):
             board = json.loads((out / "scoreboard.json").read_text())
             self.assertEqual((board["strategies"][0]["verdict"], list(board["windows"])), (verdict, windows))
             self.assertIn("tuning: 2 corrupt lines skipped", board["flags"])
-        self.assertIn("Holdout closed: 3 tape(s) starting 1970-01-01 01:45 UTC",
+        self.assertIn("Holdout: 3 tape(s) starting 1970-01-01 01:45 UTC",
                       (self.root / "UNGRADED/scoreboard.md").read_text())
         self.tape(0, lost=1)
         done = subprocess.run([sys.executable, SCRIPT, "--metten", self.binary, self.candidates, self.settings, self.tapes],
@@ -169,14 +172,27 @@ class StrategyLoop(unittest.TestCase):
         self.tape(8, offset=2000)
         board = self.evaluate(open_holdout=True)
         self.assertEqual(board["strategies"][0]["reasons"], ["synthetic tape"])
-        self.assertIn("SYNTHETIC", board["flags"][0])
+        self.assertIn("SYNTHETIC", " ".join(board["flags"]))
 
-    def test_overlapping_windows_are_refused(self):
+    def test_overlapping_tapes_are_refused(self):
         self.candidate("steady", ["1.00", 40, 30], ["0.50", 16, 14])
+        # The long first tape reaches into the holdout although the last tuning tape does not.
         self.tape(0, last=9 * QUARTER)
+        self.tape(1)
         self.tape(8)
         with self.assertRaisesRegex(ValueError, "overlap"):
             self.evaluate()
+        self.tape(0, last=QUARTER + 5_000)
+        self.assertEqual(self.evaluate(open_holdout=True)["strategies"][0]["verdict"], "KEEP")
+
+    def test_holdout_opens_once(self):
+        self.candidate("steady", ["1.00", 40, 30], ["0.50", 16, 14])
+        self.tape(0)
+        self.tape(8)
+        self.evaluate(open_holdout=True)
+        self.assertEqual((self.tapes / "holdout-opened.txt").read_text(), "steady.json\n")
+        with self.assertRaisesRegex(ValueError, "already opened"):
+            HARNESS["evaluate"](self.binary, self.candidates, self.settings, self.tapes, open_holdout=True)
 
 
 if __name__ == "__main__":

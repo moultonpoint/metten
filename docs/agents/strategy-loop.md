@@ -61,7 +61,7 @@ A `KEEP` earns a proposal to the owner to add that exact file to the paper arena
 
 - At most 5 iterations of 8 candidates per round.
 - Stop early after 2 iterations without a better tuning net.
-- At most 3 finalists, and one holdout opening per round.
+- At most 3 finalists, and one holdout opening per round. The harness writes `holdout-opened.txt` beside the tapes and refuses a second opening; never delete that file.
 - After an opening, a new round may use only tapes recorded after the newest tape in the opened one. Adding tapes to an existing round does not reset its caps.
 - Never edit the harness, its thresholds or the settings file to rescue a candidate.
 - "Nothing kept" is a valid result. Report it and stop.

@@ -15,30 +15,34 @@ MARKET_MS = 900_000
 HOLDOUT_FRACTION = 0.3
 MIN_TRADES = 30
 MAX_FINALISTS = 3
+# Interleaved feeds can be recorded slightly out of order across a tape boundary.
+OVERLAP_MS = 60_000
+OPENED = "holdout-opened.txt"
 DISCLAIMER = (
     "Replay of recorded paper data. KEEP means eligible for the paper arena only; "
     "it is not evidence of live fills or profitability."
 )
 
 
-def tape_head(path):
-    """Return (first frame time, looks synthetic); the time is None when no frame is readable."""
-    first = None
+def scan_tape(path):
+    """Return (earliest frame time, latest frame time, looks synthetic); times are None without frames."""
+    first = last = None
+    synthetic = False
     with path.open(encoding="utf-8", errors="replace") as lines:
         for line in lines:
             try:
                 frame = json.loads(line)
-                if not isinstance(frame["now_utc"], int):
+                now, opens = frame["now_utc"], [market["open_utc"] for market in frame["markets"]]
+                if not isinstance(now, int):
                     continue
-                first = frame["now_utc"] if first is None else first
-                markets = frame["markets"]
-                if markets:
-                    # Real 15-minute markets open exactly on the quarter hour.
-                    # shortcut: misses fixtures with aligned opens, upgrade if recordings gain an origin field.
-                    return first, any(m["open_utc"] % MARKET_MS for m in markets)
+                # Real 15-minute markets open exactly on the quarter hour.
+                # shortcut: misses fixtures with aligned opens, upgrade if recordings gain an origin field.
+                synthetic |= any(open_utc % MARKET_MS for open_utc in opens)
+                first = now if first is None else min(first, now)
+                last = now if last is None else max(last, now)
             except (ValueError, KeyError, TypeError, RecursionError):
                 continue
-    return first, False
+    return first, last, synthetic
 
 
 def split_tapes(recording):
@@ -47,15 +51,21 @@ def split_tapes(recording):
         paths = sorted(recording.glob("frames-*.jsonl")) or sorted(recording.glob("*.jsonl"))
     else:
         paths = [recording]
-    heads = [(path, *tape_head(path)) for path in paths]
-    tapes = sorted((first, path.name, path) for path, first, _ in heads if first is not None)
+    scans = [(path, *scan_tape(path)) for path in paths]
+    tapes = sorted((first, path.name, last, path) for path, first, last, _ in scans if first is not None)
     if not tapes:
         raise ValueError(f"no readable recorded frames in {recording}")
-    flags = [f"{path.name} has no readable frames and was left out" for path, first, _ in heads if first is None]
-    synthetic = [path.name for path, _, fake in heads if fake]
-    ordered = [path for _, _, path in tapes]
+    flags = [f"{path.name} has no readable frames and was left out" for path, first, *_ in scans if first is None]
+    synthetic = [path.name for path, *_, fake in scans if fake]
+    for (*_, end, _), (first, name, *_) in zip(tapes, tapes[1:]):
+        if first + OVERLAP_MS < end:
+            raise ValueError(f"{name} overlaps an earlier tape in time; remove duplicate or parallel recordings")
+    ordered = [path for *_, path in tapes]
     count = 0 if len(ordered) < 2 else max(1, round(len(ordered) * HOLDOUT_FRACTION))
     cut = len(ordered) - count
+    if count:
+        start = datetime.fromtimestamp(tapes[cut][0] / 1000, timezone.utc)
+        flags.append(f"Holdout: {count} tape(s) starting {start:%Y-%m-%d %H:%M} UTC")
     return ordered[:cut], ordered[cut:], synthetic, flags
 
 
@@ -133,15 +143,15 @@ def evaluate(binary, candidates, settings, recording, open_holdout=False):
         raise ValueError(f"no candidate strategy JSON files in {candidates}")
     if open_holdout and len(files) > MAX_FINALISTS:
         raise ValueError(f"the holdout opens for at most {MAX_FINALISTS} finalists, found {len(files)}")
+    marker = recording / OPENED
+    if open_holdout and marker.exists():
+        raise ValueError(f"this holdout was already opened, see {marker}; start a new round with newer tapes")
     tuning_tapes, holdout_tapes, synthetic, flags = split_tapes(recording)
     flags += [f"{path.name} was skipped as a settings or scenario file" for path in helpers]
     if synthetic:
         flags.append(f"SYNTHETIC tape, so nothing can be kept: {', '.join(synthetic)}")
     if not holdout_tapes:
         flags.append("Only one tape, so there is no holdout and nothing can be kept")
-    elif not open_holdout:
-        start = datetime.fromtimestamp(tape_head(holdout_tapes[0])[0] / 1000, timezone.utc)
-        flags.append(f"Holdout closed: {len(holdout_tapes)} tape(s) starting {start:%Y-%m-%d %H:%M} UTC")
     rows, staged, windows, results = [], {}, {}, {}
     with tempfile.TemporaryDirectory(prefix="metten-strategy-loop-") as temporary:
         root = Path(temporary)
@@ -166,8 +176,8 @@ def evaluate(binary, candidates, settings, recording, open_holdout=False):
                     key: recorded[key] for key in ("frames_loaded", "skipped_corrupt_lines", "first_utc_ms", "last_utc_ms")}
                 if recorded["skipped_corrupt_lines"]:
                     flags.append(f"{name}: {recorded['skipped_corrupt_lines']} corrupt lines skipped")
-                if name == "tuning" and holdout_tapes and recorded["last_utc_ms"] > tape_head(holdout_tapes[0])[0]:
-                    raise ValueError("tuning and holdout tapes overlap in time; remove duplicate or parallel recordings")
+                if name == "holdout":
+                    marker.write_text("\n".join(staged.values()) + "\n", encoding="utf-8")
     for copy, strategy in staged.items():
         tuning = metrics(results["tuning"][copy])
         holdout = metrics(results["holdout"][copy]) if "holdout" in results else None

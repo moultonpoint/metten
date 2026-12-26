@@ -1,14 +1,17 @@
 //! Rolling observed tick recorder and fast deterministic strategy replay.
 //!
-//! Records observed `Frame` streams as compact, crash-resilient JSONL segments with strict disk
-//! size and age bounds, and replays recorded frames at full CPU speed through `metten-engine`
-//! using the exact same `Observed` / `Driver` state machine as live observed paper runs.
+//! Records observed `Frame` streams as compact, crash-resilient compressed segments (see `tape`)
+//! with strict disk size and age bounds, and replays recorded frames at full CPU speed through
+//! `metten-engine` using the exact same `Observed` / `Driver` state machine as live observed paper
+//! runs.
 
 use crate::{
     arena::{self, FrameSink, StrategyEntry},
     ledger,
     paper::{self, Frame, FrameMarket, FrameValue},
+    tape::{Encoder, Lines, Thinner},
 };
+use flate2::{Compression, write::GzEncoder};
 use metten_engine::{
     Engine,
     paper::{MarketReceipt, Request, decode_request},
@@ -19,7 +22,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, BufWriter, Write},
+    io::Write,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -36,16 +39,22 @@ pub const RECORDING_VERSION: u8 = 1;
 const SERIES_RECORDING_VERSION: u8 = 2;
 /// Default maximum disk budget across all rolling recording segments (512 MiB).
 pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
-/// Default target size per rolling JSONL segment (16 MiB).
-pub const DEFAULT_MAX_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
+/// Default target size per rolling compressed segment (4 MiB).
+pub const DEFAULT_MAX_SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
+/// Longest stretch of a tape a crash can lose, by its own clock.
+const FLUSH_MS: u64 = 1000;
 /// Default maximum retention age for closed recording segments (14 days).
 pub const DEFAULT_MAX_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 /// Default bounded in-memory frame queue separating live feed ingestion from disk I/O.
 pub const DEFAULT_QUEUE_CAPACITY: usize = 2048;
 
+/// The most reads a replay holds in memory (about 1.2 GB), however small their file.
+/// shortcut: a few hours of tape at most, lifted once replay streams from disk.
+const MAX_LOADED_FRAMES: usize = 250_000;
+
 const REPLAY_DISCLAIMER: &str = "Deterministic replay on recorded observed frames; never proves live exchange acceptance or fills.";
 
-fn is_false(v: &bool) -> bool {
+pub(crate) fn is_false(v: &bool) -> bool {
     !*v
 }
 
@@ -95,7 +104,7 @@ fn intern_field(field: &str) -> Result<&'static str, String> {
     }
 }
 
-fn parse_decimal_opt(text: Option<&str>) -> Result<Option<Decimal>, String> {
+pub(crate) fn parse_decimal_opt(text: Option<&str>) -> Result<Option<Decimal>, String> {
     match text {
         None => Ok(None),
         Some(raw) => Decimal::parse(raw)
@@ -105,7 +114,7 @@ fn parse_decimal_opt(text: Option<&str>) -> Result<Option<Decimal>, String> {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct WireMarket {
+pub(crate) struct WireMarket {
     ticker: String,
     contract: String,
     open_utc: i64,
@@ -197,20 +206,53 @@ struct WireChange {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct WireMetadata {
-    utc: i64,
-    market: WireMarket,
+pub(crate) struct WireMetadata {
+    pub(crate) utc: i64,
+    pub(crate) market: WireMarket,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct WireResult {
+pub(crate) struct WireResult {
     market: String,
     winner: String,
     close_utc: i64,
     accepted_utc: i64,
 }
 
-/// Compact exact-decimal JSONL representation of one observed `Frame`.
+impl From<&(i64, FrameMarket)> for WireMetadata {
+    fn from((utc, market): &(i64, FrameMarket)) -> Self {
+        Self {
+            utc: *utc,
+            market: market.into(),
+        }
+    }
+}
+
+impl From<&(String, Side, i64, i64)> for WireResult {
+    fn from((market, winner, close_utc, accepted_utc): &(String, Side, i64, i64)) -> Self {
+        Self {
+            market: market.clone(),
+            winner: side_to_str(*winner).into(),
+            close_utc: *close_utc,
+            accepted_utc: *accepted_utc,
+        }
+    }
+}
+
+impl TryFrom<WireResult> for (String, Side, i64, i64) {
+    type Error = String;
+
+    fn try_from(r: WireResult) -> Result<Self, Self::Error> {
+        Ok((
+            r.market,
+            str_to_side(&r.winner)?,
+            r.close_utc,
+            r.accepted_utc,
+        ))
+    }
+}
+
+/// Exact-decimal JSON representation of one whole observed `Frame`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RecordedFrame {
     v: u8,
@@ -271,14 +313,7 @@ impl RecordedFrame {
                 })
                 .collect(),
             confirmations: frame.confirmations.clone(),
-            metadata: frame
-                .metadata
-                .iter()
-                .map(|(utc, m)| WireMetadata {
-                    utc: *utc,
-                    market: WireMarket::from(m),
-                })
-                .collect(),
+            metadata: frame.metadata.iter().map(WireMetadata::from).collect(),
             seeds: frame
                 .seeds
                 .iter()
@@ -288,16 +323,7 @@ impl RecordedFrame {
                     values: values.iter().map(WireValue::from).collect(),
                 })
                 .collect(),
-            results: frame
-                .results
-                .iter()
-                .map(|(market, winner, close_utc, accepted_utc)| WireResult {
-                    market: market.clone(),
-                    winner: side_to_str(*winner).into(),
-                    close_utc: *close_utc,
-                    accepted_utc: *accepted_utc,
-                })
-                .collect(),
+            results: frame.results.iter().map(WireResult::from).collect(),
             rotated: frame.rotated,
         }
     }
@@ -358,14 +384,7 @@ impl RecordedFrame {
         let results = self
             .results
             .into_iter()
-            .map(|r| {
-                Ok((
-                    r.market,
-                    str_to_side(&r.winner)?,
-                    r.close_utc,
-                    r.accepted_utc,
-                ))
-            })
+            .map(TryInto::try_into)
             .collect::<Result<Vec<_>, String>>()?;
 
         Ok(Frame {
@@ -447,7 +466,7 @@ struct RecorderCounters {
     segments_pruned: AtomicU64,
 }
 
-/// Non-blocking rolling JSONL tick recorder that enforces disk size and age bounds automatically.
+/// Non-blocking rolling tick recorder that enforces disk size and age bounds automatically.
 pub struct TickRecorder {
     config: RecorderConfig,
     counters: Arc<RecorderCounters>,
@@ -464,9 +483,14 @@ pub(crate) fn unix_now_ms() -> u64 {
 
 fn parse_segment_timestamp_ms(path: &Path) -> Option<u64> {
     let name = path.file_name()?.to_str()?;
-    let rest = name.strip_prefix("frames-")?.strip_suffix(".jsonl")?;
-    let ts_part = rest.split('-').next()?;
+    let ts_part = name.strip_prefix("frames-")?.split(['-', '.']).next()?;
     ts_part.parse::<u64>().ok()
+}
+
+/// Whether a file name is a recording's: compressed, or uncompressed as older builds wrote it.
+pub(crate) fn is_recording(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.ends_with(".jsonl") || name.ends_with(".jsonl.gz")
 }
 
 fn list_segment_files(dir: &Path) -> Vec<PathBuf> {
@@ -480,7 +504,7 @@ fn list_segment_files(dir: &Path) -> Vec<PathBuf> {
                 && path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("frames-") && n.ends_with(".jsonl"))
+                    .is_some_and(|n| n.starts_with("frames-") && is_recording(n))
         })
         .collect();
     files.sort();
@@ -543,11 +567,18 @@ struct SegmentWriter {
     counters: Arc<RecorderCounters>,
     effective_segment_cap: u64,
     seq: u64,
-    active_path: Option<PathBuf>,
-    writer: Option<BufWriter<File>>,
-    active_bytes: u64,
-    /// Per series, the state its last written frame showed.
-    last_state_key: BTreeMap<&'static str, ([bool; 4], [u64; 6], usize)>,
+    active: Option<Segment>,
+}
+
+/// The segment being written. It starts from nothing, so it reads without any other.
+struct Segment {
+    path: PathBuf,
+    writer: GzEncoder<File>,
+    thinner: Thinner,
+    encoder: Encoder,
+    /// Compressed bytes on disk.
+    bytes: u64,
+    flushed_utc: i64,
 }
 
 impl SegmentWriter {
@@ -556,127 +587,118 @@ impl SegmentWriter {
             .max_segment_bytes
             .min((config.max_total_bytes / 2).max(1))
             .max(1);
-        let pruned = prune_recordings(&config.dir, config.max_total_bytes, config.max_age, None);
-        if pruned > 0 {
-            counters
-                .segments_pruned
-                .fetch_add(pruned, Ordering::Relaxed);
-        }
-        Self {
+        let writer = Self {
             config,
             counters,
             effective_segment_cap,
             seq: 0,
-            active_path: None,
-            writer: None,
-            active_bytes: 0,
-            last_state_key: BTreeMap::new(),
-        }
+            active: None,
+        };
+        writer.prune(writer.config.max_total_bytes);
+        writer
     }
 
-    fn rotate(&mut self) -> std::io::Result<()> {
-        if let Some(mut w) = self.writer.take() {
-            let _ = w.flush();
-        }
-        self.active_path = None;
-        self.active_bytes = 0;
-
+    fn prune(&self, max_total_bytes: u64) {
         let pruned = prune_recordings(
             &self.config.dir,
-            self.config.max_total_bytes,
+            max_total_bytes,
             self.config.max_age,
-            None,
+            self.active.as_ref().map(|s| s.path.as_path()),
         );
-        if pruned > 0 {
-            self.counters
-                .segments_pruned
-                .fetch_add(pruned, Ordering::Relaxed);
-        }
-
-        let name = format!("frames-{:016}-{:06}.jsonl", unix_now_ms(), self.seq);
-        self.seq = self.seq.saturating_add(1);
-        let path = self.config.dir.join(name);
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
-        self.writer = Some(BufWriter::new(file));
-        self.active_path = Some(path);
-        Ok(())
+        self.counters
+            .segments_pruned
+            .fetch_add(pruned, Ordering::Relaxed);
     }
 
-    fn write_frame(&mut self, frame: &Frame) {
+    fn open(&mut self, now_utc: i64) -> std::io::Result<Segment> {
+        // Leave room for the whole new segment, so the total never passes the cap.
+        let room = self.effective_segment_cap;
+        self.prune(self.config.max_total_bytes.saturating_sub(room));
+        let name = format!("frames-{:016}-{:06}.jsonl.gz", unix_now_ms(), self.seq);
+        self.seq = self.seq.saturating_add(1);
+        let path = self.config.dir.join(name);
+        let file = OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open(&path)?;
+        Ok(Segment {
+            path,
+            writer: GzEncoder::new(file, Compression::default()),
+            thinner: Thinner::default(),
+            encoder: Encoder::default(),
+            bytes: 0,
+            flushed_utc: now_utc,
+        })
+    }
+
+    fn write_frame(&mut self, frame: Frame) {
         if frame.deferred {
             return;
         }
-        let has_events = !frame.changes.is_empty()
-            || !frame.confirmations.is_empty()
-            || !frame.metadata.is_empty()
-            || !frame.results.is_empty()
-            || frame.lost.iter().any(|&l| l);
-        let state_key = (frame.open, frame.epochs, frame.markets.len());
-        // Always record the initial frame, any frame with events, or any connection/market change;
-        // skip completely idle no-event duplicates.
-        if !has_events && self.last_state_key.get(frame.series.ticker) == Some(&state_key) {
-            return;
+        if (self.active.as_ref()).is_some_and(|s| s.bytes >= self.effective_segment_cap) {
+            self.close();
         }
-        self.last_state_key.insert(frame.series.ticker, state_key);
-
-        let record = RecordedFrame::from_frame(frame);
-        let Ok(mut line) = serde_json::to_vec(&record) else {
-            return;
-        };
-        line.push(b'\n');
-
-        let line_len = line.len() as u64;
-        let needs_rotate = self.writer.is_none()
-            || (self.active_bytes > 0
-                && self.active_bytes.saturating_add(line_len) > self.effective_segment_cap);
-        if needs_rotate && self.rotate().is_err() {
-            self.counters.frames_dropped.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-
-        if let Some(writer) = self.writer.as_mut() {
-            if writer.write_all(&line).is_err() || writer.flush().is_err() {
-                self.counters.frames_dropped.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            self.active_bytes = self.active_bytes.saturating_add(line_len);
-            self.counters.frames_written.fetch_add(1, Ordering::Relaxed);
-            self.counters
-                .bytes_written
-                .fetch_add(line_len, Ordering::Relaxed);
-
-            if self.active_bytes >= self.effective_segment_cap {
-                let pruned = prune_recordings(
-                    &self.config.dir,
-                    self.config.max_total_bytes,
-                    self.config.max_age,
-                    self.active_path.as_deref(),
-                );
-                if pruned > 0 {
-                    self.counters
-                        .segments_pruned
-                        .fetch_add(pruned, Ordering::Relaxed);
+        let mut segment = match self.active.take() {
+            Some(segment) => segment,
+            None => match self.open(frame.now_utc) {
+                Ok(segment) => segment,
+                Err(_) => {
+                    self.counters.frames_dropped.fetch_add(1, Ordering::Relaxed);
+                    return;
                 }
-            }
+            },
+        };
+        let now_utc = frame.now_utc;
+        let frames = segment.thinner.push(frame);
+        let mut written = segment.write(&frames);
+        if written.is_ok() && now_utc.abs_diff(segment.flushed_utc) >= FLUSH_MS {
+            segment.flushed_utc = now_utc;
+            written = segment.writer.flush();
+        }
+        if self.count(&mut segment, frames.len(), written) {
+            self.active = Some(segment);
         }
     }
 
-    fn finish(&mut self) {
-        if let Some(mut w) = self.writer.take() {
-            let _ = w.flush();
+    /// Counts what a write did. After a failed one the segment ends there, and the next frame
+    /// starts a new one: later lines would build on a line that is not on disk.
+    fn count(&self, segment: &mut Segment, frames: usize, written: std::io::Result<()>) -> bool {
+        let bytes = segment.writer.get_ref().metadata().map_or(0, |m| m.len());
+        self.counters
+            .bytes_written
+            .fetch_add(bytes.saturating_sub(segment.bytes), Ordering::Relaxed);
+        segment.bytes = segment.bytes.max(bytes);
+        let counter = if written.is_ok() {
+            &self.counters.frames_written
+        } else {
+            &self.counters.frames_dropped
+        };
+        counter.fetch_add(frames as u64, Ordering::Relaxed);
+        if written.is_err() && bytes == 0 {
+            let _ = fs::remove_file(&segment.path);
         }
-        self.active_path = None;
-        let pruned = prune_recordings(
-            &self.config.dir,
-            self.config.max_total_bytes,
-            self.config.max_age,
-            None,
-        );
-        if pruned > 0 {
-            self.counters
-                .segments_pruned
-                .fetch_add(pruned, Ordering::Relaxed);
+        written.is_ok()
+    }
+
+    fn close(&mut self) {
+        if let Some(mut segment) = self.active.take() {
+            let frames = segment.thinner.finish();
+            let written = segment
+                .write(&frames)
+                .and_then(|()| segment.writer.try_finish());
+            self.count(&mut segment, frames.len(), written);
         }
+        self.prune(self.config.max_total_bytes);
+    }
+}
+
+impl Segment {
+    fn write(&mut self, frames: &[Frame]) -> std::io::Result<()> {
+        for frame in frames {
+            let line = (self.encoder.line(frame)).map_err(std::io::Error::other)?;
+            self.writer.write_all(&line)?;
+        }
+        Ok(())
     }
 }
 
@@ -702,9 +724,9 @@ impl TickRecorder {
             .spawn(move || {
                 let mut writer = SegmentWriter::new(worker_cfg, worker_counters);
                 while let Ok(frame) = rx.recv() {
-                    writer.write_frame(&frame);
+                    writer.write_frame(frame);
                 }
-                writer.finish();
+                writer.close();
             })
             .map_err(|e| format!("failed to spawn tick recorder thread: {e}"))?;
 
@@ -788,20 +810,20 @@ pub struct RecordingInfo {
     pub span_ms: u64,
 }
 
-/// Loads recorded frames from a single `.jsonl` file or a directory of `frames-*.jsonl` segments.
+/// Loads recorded frames from one `.jsonl.gz` or `.jsonl` file, or a directory of segments.
 pub fn load_recording(path: &Path) -> Result<(Vec<Frame>, RecordingInfo), String> {
     let files = if path.is_dir() {
         let mut list = list_segment_files(path);
         if list.is_empty() {
-            // Also accept any `.jsonl` files in a user-supplied directory.
+            // Also accept any recording files in a user-supplied directory.
             list = fs::read_dir(path)
                 .map_err(|e| format!("cannot read recording directory {}: {e}", path.display()))?
                 .filter_map(|e| e.ok().map(|d| d.path()))
                 .filter(|p| {
                     p.is_file()
-                        && p.extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(is_recording)
                 })
                 .collect();
             list.sort();
@@ -819,107 +841,50 @@ pub fn load_recording(path: &Path) -> Result<(Vec<Frame>, RecordingInfo), String
         return Err(format!("recording path does not exist: {}", path.display()));
     };
 
-    let mut frames = Vec::new();
-    let mut skipped_corrupt_lines = 0usize;
-    for file_path in &files {
-        let file = File::open(file_path)
-            .map_err(|e| format!("cannot open recording {}: {e}", file_path.display()))?;
-        let reader = BufReader::new(file);
-        for line_res in reader.lines() {
-            let line = match line_res {
-                Ok(l) => l,
-                Err(_) => {
-                    skipped_corrupt_lines += 1;
-                    continue;
-                }
-            };
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<RecordedFrame>(trimmed)
-                .map_err(|e| e.to_string())
-                .and_then(RecordedFrame::into_frame)
-            {
-                Ok(frame) => frames.push(frame),
-                Err(_) => skipped_corrupt_lines += 1,
-            }
-        }
-    }
-
-    if frames.is_empty() {
-        return Err(format!(
-            "recording {} contained no valid observed frames",
-            path.display()
-        ));
-    }
-
-    let first_utc_ms = frames.first().map(|f| f.now_utc);
-    let last_utc_ms = frames.last().map(|f| f.now_utc);
-    let span_ms = match (first_utc_ms, last_utc_ms) {
-        (Some(a), Some(b)) if b >= a => (b - a) as u64,
-        _ => 0,
-    };
-
-    let frames_loaded = frames.len();
-    Ok((
-        frames,
-        RecordingInfo {
-            path: path.display().to_string(),
-            files_read: files.len(),
-            frames_loaded,
-            skipped_corrupt_lines,
-            first_utc_ms,
-            last_utc_ms,
-            span_ms,
-        },
-    ))
+    let count = files.len();
+    load(&path.display().to_string(), Lines::Files(files), count)
 }
 
 /// Parses an in-memory JSONL observed recording (used for bundled sample replay in the dashboard).
 pub fn parse_recording_str(
     label: &str,
-    content: &str,
+    content: &'static str,
 ) -> Result<(Vec<Frame>, RecordingInfo), String> {
-    let mut frames = Vec::new();
-    let mut skipped_corrupt_lines = 0usize;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<RecordedFrame>(trimmed)
-            .map_err(|e| e.to_string())
-            .and_then(RecordedFrame::into_frame)
-        {
-            Ok(frame) => frames.push(frame),
-            Err(_) => skipped_corrupt_lines += 1,
-        }
-    }
-    if frames.is_empty() {
+    load(label, Lines::Text(content), 1)
+}
+
+fn load(
+    label: &str,
+    lines: Lines,
+    files_read: usize,
+) -> Result<(Vec<Frame>, RecordingInfo), String> {
+    let mut reader = lines.frames();
+    let frames: Vec<Frame> = reader.by_ref().take(MAX_LOADED_FRAMES + 1).collect();
+    if frames.len() > MAX_LOADED_FRAMES {
         return Err(format!(
-            "recording '{label}' contained no valid observed frames"
+            "recording {label} is too long to replay at once (over {MAX_LOADED_FRAMES} reads); \
+             replay fewer segments"
         ));
     }
-    let first_utc_ms = frames.first().map(|f| f.now_utc);
-    let last_utc_ms = frames.last().map(|f| f.now_utc);
-    let span_ms = match (first_utc_ms, last_utc_ms) {
-        (Some(a), Some(b)) if b >= a => (b - a) as u64,
-        _ => 0,
+    if let Some(error) = reader.error {
+        return Err(error);
+    }
+    let (Some(first), Some(last)) = (frames.first(), frames.last()) else {
+        return Err(format!(
+            "recording {label} contained no valid observed frames"
+        ));
     };
-    let frames_loaded = frames.len();
-    Ok((
-        frames,
-        RecordingInfo {
-            path: label.to_owned(),
-            files_read: 1,
-            frames_loaded,
-            skipped_corrupt_lines,
-            first_utc_ms,
-            last_utc_ms,
-            span_ms,
-        },
-    ))
+    let (first_utc_ms, last_utc_ms) = (first.now_utc, last.now_utc);
+    let info = RecordingInfo {
+        path: label.to_owned(),
+        files_read,
+        frames_loaded: frames.len(),
+        skipped_corrupt_lines: reader.skipped,
+        first_utc_ms: Some(first_utc_ms),
+        last_utc_ms: Some(last_utc_ms),
+        span_ms: last_utc_ms.saturating_sub(first_utc_ms).max(0) as u64,
+    };
+    Ok((frames, info))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1353,8 +1318,8 @@ mod tests {
 
         let recorder = TickRecorder::start(RecorderConfig {
             dir: dir.clone(),
-            max_total_bytes: 1_500,
-            max_segment_bytes: 600,
+            max_total_bytes: 800,
+            max_segment_bytes: 300,
             max_age: Duration::from_secs(60),
             queue_capacity: 128,
         })
@@ -1400,8 +1365,8 @@ mod tests {
             .map(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(0))
             .sum();
         assert!(
-            remaining_bytes <= 1_500,
-            "remaining bytes {remaining_bytes} exceeded max_total_bytes 1500"
+            remaining_bytes <= 800,
+            "remaining bytes {remaining_bytes} exceeded max_total_bytes 800"
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2049,7 +2014,8 @@ mod tests {
                 });
             }
         }
-        assert_eq!(recorder.flush_and_stop().frames_written, 2);
+        // The first and last of each series' five identical frames.
+        assert_eq!(recorder.flush_and_stop().frames_written, 4);
         let _ = fs::remove_dir_all(&dir);
     }
 

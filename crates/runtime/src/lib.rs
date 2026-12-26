@@ -9,6 +9,7 @@ pub mod paper;
 pub mod provider_credential;
 pub mod providers;
 pub mod replay;
+mod tape;
 
 use metten_engine::{
     Engine, paper as engine_paper,

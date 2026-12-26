@@ -739,7 +739,7 @@ impl Frame {
         }
     }
     /// Decision 7: the stream was heard within the last 10 seconds, and after `after_utc`.
-    fn heard(&self, stream: usize, after_utc: i64) -> bool {
+    pub(crate) fn heard(&self, stream: usize, after_utc: i64) -> bool {
         self.heard_utc[stream]
             .is_some_and(|h| h > after_utc && h <= self.read_utc && self.read_utc - h < HEARD_MS)
     }
@@ -767,8 +767,8 @@ pub struct FrameValue {
 }
 /// Decision 7: a price is usable while its feed is connected, in sequence and was heard from
 /// within the last 10 seconds.
-const HEARD_MS: i64 = 10_000;
-const WINDOW_MS: u64 = 900_000;
+pub(crate) const HEARD_MS: i64 = 10_000;
+pub(crate) const WINDOW_MS: u64 = 900_000;
 /// The longest an observed run waits between reads when no change arrives.
 const HEARTBEAT: Duration = Duration::from_millis(250);
 /// An opening read later than this was missed, and its market is not entered. Changes replay in
@@ -1029,7 +1029,77 @@ pub(crate) fn replay_observed_frames(
         }
     }
 
+    #[cfg(test)]
+    EVIDENCE.set(evidence(&driver.log));
     Ok((driver.summary, replayed))
+}
+#[cfg(test)]
+thread_local! {
+    /// What the last replay on this thread told the engine, for tests to compare tapes by.
+    pub(crate) static EVIDENCE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+/// Every fact given to the engine with its time, then the time each value was covered. Leaves out
+/// when a still-fresh value was renewed or the clock moved: those follow the reads themselves.
+#[cfg(test)]
+fn evidence(log: &[Input]) -> Vec<String> {
+    let mut facts = vec![];
+    let mut covered = std::collections::BTreeMap::<u32, Vec<(u64, u64)>>::new();
+    let mut leases = std::collections::BTreeMap::<u32, u64>::new();
+    for input in log {
+        let at = input.virtual_ms;
+        let (envelope, books) = match &input.payload {
+            Payload::Source(envelope) => (envelope, &[][..]),
+            Payload::SourceBook { envelope, books } => (envelope, &books[..]),
+            Payload::Advance => continue,
+            other => {
+                facts.push(format!("{at} {other:?}"));
+                continue;
+            }
+        };
+        match &envelope.event {
+            source::SourceEvent::Update {
+                updates, coverage, ..
+            } => {
+                for fact in coverage {
+                    let spans = covered.entry(fact.binding_id).or_default();
+                    match spans.last_mut() {
+                        Some(last) if fact.start_ms <= last.1 => last.1 = last.1.max(fact.end_ms),
+                        _ => spans.push((fact.start_ms, fact.end_ms)),
+                    }
+                }
+                for update in updates {
+                    let id = update.binding.binding_id;
+                    if leases.get(&id).is_some_and(|end| *end <= at) {
+                        facts.push(format!("{at} binding {id} had expired"));
+                    }
+                    leases.extend(update.valid_until_ms.map(|until| (id, until)));
+                    if let Some(value) = &update.value {
+                        let book = (books.iter().find(|b| b.binding_id == id))
+                            .map(|b| (b.ask, b.available_millionths, b.accepted_ms));
+                        facts.push(format!("{at} binding {id} {value:?} {book:?}"));
+                    }
+                }
+            }
+            source::SourceEvent::Metadata {
+                market_id,
+                verified,
+                ..
+            } => facts.push(format!("{at} {market_id} verified {verified}")),
+            source::SourceEvent::Connection {
+                provider, state, ..
+            } => facts.push(format!("{at} {provider:?} {state:?}")),
+            source::SourceEvent::RegisterMarket { descriptor, .. } => {
+                facts.push(format!("{at} {descriptor:?}"));
+            }
+            other => facts.push(format!("{at} {other:?}")),
+        }
+    }
+    facts.extend(
+        covered
+            .into_iter()
+            .map(|(id, spans)| format!("binding {id} covered {spans:?}")),
+    );
+    facts
 }
 fn market_of(binding: &strategy::BindingDescriptor) -> Option<&str> {
     match &binding.scope {

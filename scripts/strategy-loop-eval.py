@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Grade candidate strategies on recorded tapes: tune on the earlier ones, gate on the newest."""
 import argparse
+import contextlib
 from datetime import datetime, timezone
 from decimal import Decimal
+import gzip
 import json
 from pathlib import Path
 import shutil
@@ -10,6 +12,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import zlib
 
 MARKET_MS = 900_000
 HOLDOUT_FRACTION = 0.3
@@ -26,21 +29,27 @@ DISCLAIMER = (
 
 def scan_tape(path):
     """Return (earliest frame time, latest frame time, looks synthetic); times are None without frames."""
-    first = last = None
+    first = last = clock = None
     synthetic = False
-    with path.open(encoding="utf-8", errors="replace") as lines:
+    # A tape cut off by a crash is read up to where it ends, as `metten replay` does.
+    with contextlib.suppress(EOFError, gzip.BadGzipFile, zlib.error), (
+            gzip.open if path.suffix == ".gz" else open)(path, "rt", encoding="utf-8", errors="replace") as lines:
         for line in lines:
             try:
                 frame = json.loads(line)
-                now, opens = frame["now_utc"], [market["open_utc"] for market in frame["markets"]]
+                # A version 3 line gives its time after the line before it, and its markets only when they change.
+                delta = frame.get("v") == 3
+                now = clock + frame["n"] if delta else frame["now_utc"]
+                opens = [market["open_utc"] for market in (frame.get("markets", []) if delta else frame["markets"])]
                 if not isinstance(now, int):
                     continue
+                clock = now
                 # Real 15-minute markets open exactly on the quarter hour.
                 # shortcut: misses fixtures with aligned opens, upgrade if recordings gain an origin field.
                 synthetic |= any(open_utc % MARKET_MS for open_utc in opens)
                 first = now if first is None else min(first, now)
                 last = now if last is None else max(last, now)
-            except (ValueError, KeyError, TypeError, RecursionError):
+            except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
                 continue
     return first, last, synthetic
 
@@ -48,7 +57,8 @@ def scan_tape(path):
 def split_tapes(recording):
     """Order tapes by recorded time (not file name); the newest fraction is the holdout."""
     if recording.is_dir():
-        paths = sorted(recording.glob("frames-*.jsonl")) or sorted(recording.glob("*.jsonl"))
+        found = sorted(path for path in recording.iterdir() if path.name.endswith((".jsonl", ".jsonl.gz")))
+        paths = [path for path in found if path.name.startswith("frames-")] or found
     else:
         paths = [recording]
     scans = [(path, *scan_tape(path)) for path in paths]
@@ -81,7 +91,7 @@ def replay(binary, strategies, settings, tapes, work):
     """Replay one window; return its recording details and reports keyed by staged file name."""
     work.mkdir()
     for index, tape in enumerate(tapes):
-        (work / f"frames-{index:06}.jsonl").symlink_to(tape.resolve())
+        (work / f"frames-{index:06}.jsonl{tape.suffix if tape.suffix == '.gz' else ''}").symlink_to(tape.resolve())
     done = subprocess.run([binary, "replay", strategies, settings, work], capture_output=True, text=True)
     # metten exits 1 but still prints its report when every strategy errored.
     if not done.stdout.strip():
@@ -219,7 +229,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("candidates", type=Path, help="directory of candidate strategy JSON files")
     parser.add_argument("settings", type=Path, help="paper settings JSON")
-    parser.add_argument("recording", type=Path, help="one .jsonl tape or a directory of rolling tapes")
+    parser.add_argument("recording", type=Path, help="one tape (.jsonl.gz or .jsonl) or a directory of rolling tapes")
     parser.add_argument("--metten", type=Path, default=Path("target/release/metten"), help="built metten binary")
     parser.add_argument("--open-holdout", action="store_true", help=f"final grading, for at most {MAX_FINALISTS} finalists")
     parser.add_argument("--out", type=Path, help="directory for scoreboard.json and scoreboard.md")

@@ -6,7 +6,7 @@ Keep each round in its own new folder under `.scratch/strategy-loop/` (ignored b
 
 ## 1. Collect tapes
 
-`metten arena --record` writes rolling `frames-*.jsonl` tapes to `<workspace>/recordings`. The container records only when `METTEN_RECORD_TICKS=1` is set; the default is off. Tapes are pruned at 512 MiB or 14 days unless `METTEN_RECORD_MAX_MIB` or `METTEN_RECORD_MAX_AGE_DAYS` is raised.
+`metten arena --record` writes rolling `frames-*.jsonl.gz` tapes to `<workspace>/recordings`. The container records only when `METTEN_RECORD_TICKS=1` is set; the default is off. Tapes are compressed and hold only what changes a replay: BTC and ETH together take roughly 0.2–0.5 GB a day. They are pruned at 512 MiB or 14 days unless `METTEN_RECORD_MAX_MIB` or `METTEN_RECORD_MAX_AGE_DAYS` is raised, so raise the size cap to keep more than a day or two. Older uncompressed `.jsonl` tapes still replay.
 
 Always evaluate a copy, because the recorder can prune a tape mid-run. From the checkout that started the container:
 

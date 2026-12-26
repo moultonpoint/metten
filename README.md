@@ -70,13 +70,28 @@ cargo run --release --locked -p metten -- arena --record examples examples/paper
 cargo run --release --locked -p metten -- replay examples examples/paper-settings.example.json ./data/recordings
 ```
 
+## Back up, restore and export
+
+These commands read `METTEN_WORKSPACE` and print JSON. `storage`, `export` and `backup` are safe while Metten is running; `restore` refuses until it is stopped:
+
+```sh
+docker compose exec metten metten storage                       # database, WAL, recording, backup and free bytes
+docker compose exec -T metten metten export > history.json      # secret-free history; --strategy <slug> for one
+docker compose exec metten metten backup --keep 5               # writes /data/backups/backup-<utc_ms>-<seq>
+
+docker compose stop
+docker compose run --rm metten restore /data/backups/backup-<utc_ms>-<seq>
+```
+
+A restore checks the whole backup before changing anything and keeps the databases it replaced in `/data/replaced` (delete them yourself once you are sure). It starts nothing: restored runs are stopped, unresolved purchases still block new runs, and live trading in a restored workspace is refused, because orders sent after the backup are not in it. Backups on the same volume do not protect against losing that volume; copy them elsewhere.
+
 ## Architecture
 
 See [ADR 0003](docs/adr/0003-linux-container-runtime.md) and the [code map](docs/agents/code-map.md):
 
 - [`crates/engine/`](crates/engine/) — pure Rust strategy parser/evaluator (`metten_rules_2`), fixed-point accounting (`10^-8 USD`), daily risk limits, SQLite WAL persistence, and duplicate-order recovery. Zero network or OS-specific dependencies.
 - [`crates/runtime/`](crates/runtime/) — portable Tokio market-data adapters (Kalshi WS/REST, BRTI, Coinbase, Kraken), mounted-file/environment credential loader, and observed/controlled paper driver.
-- [`crates/metten/`](crates/metten/) — Linux container CLI daemon (`paper-run`, `arena`, `dashboard`, `replay`, `validate`, `check`) with graceful `SIGTERM`/`SIGINT` shutdown.
+- [`crates/metten/`](crates/metten/) — Linux container CLI daemon (`paper-run`, `arena`, `dashboard`, `replay`, `validate`, `check`, `storage`, `export`, `backup`, `restore`) with graceful `SIGTERM`/`SIGINT` shutdown.
 - [`Dockerfile`](Dockerfile) & [`docker-compose.yml`](docker-compose.yml) — multi-stage non-root Linux container packaging.
 - [`examples/`](examples/) — learning strategy JSON and paper settings template.
 - [`docs/`](docs/README.md) — ADRs, implementation plan, and strategy authoring guides.

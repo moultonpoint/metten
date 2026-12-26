@@ -1,6 +1,6 @@
-//! Coinbase Exchange BTC-USD matches, not Advanced Trade or a substitute index.
+//! Coinbase Exchange matches for one asset's USD product, not Advanced Trade or a substitute index.
 use super::{Failure, wire::*};
-use metten_engine::sources::Stream;
+use metten_engine::{sources::Stream, strategy::Asset};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 #[derive(Deserialize)]
@@ -20,11 +20,20 @@ struct Message<'a> {
     #[serde(borrow)]
     channels: Option<&'a RawValue>,
 }
-#[derive(Default)]
+pub fn product(asset: &Asset) -> String {
+    format!("{}-USD", asset.symbol)
+}
 pub struct Coinbase {
+    product: String,
     trades: Trades,
 }
 impl Coinbase {
+    pub fn new(asset: &Asset) -> Self {
+        Self {
+            product: product(asset),
+            trades: Trades::default(),
+        }
+    }
     pub fn reconnect(&mut self) {
         self.trades.reconnect()
     }
@@ -49,7 +58,7 @@ impl Coinbase {
                         channels
                             .0
                             .iter()
-                            .any(|c| c.name == *name && c.product_ids.0 == ["BTC-USD"])
+                            .any(|c| c.name == *name && c.product_ids.0 == [self.product.as_str()])
                     })
                 {
                     return Err(Failure::Protocol);
@@ -58,7 +67,7 @@ impl Coinbase {
             }
             "error" => Err(Failure::Protocol),
             "heartbeat" => {
-                if m.product_id != Some("BTC-USD") {
+                if m.product_id != Some(self.product.as_str()) {
                     return Err(Failure::Protocol);
                 }
                 let id = m.last_trade_id.ok_or(Failure::Protocol)?;
@@ -71,7 +80,7 @@ impl Coinbase {
                 emit(Event::Heartbeat)
             }
             "last_match" | "match" => {
-                if m.product_id != Some("BTC-USD") {
+                if m.product_id != Some(self.product.as_str()) {
                     return Err(Failure::Protocol);
                 }
                 if m.side.is_some_and(|s| !matches!(s, "buy" | "sell")) {
@@ -81,7 +90,7 @@ impl Coinbase {
                     quantity_text(q)?;
                 }
                 let id = m.trade_id.ok_or(Failure::Protocol)?;
-                // Coinbase numbers BTC-USD trades consecutively: a skipped ID is a gap, never continuity.
+                // Coinbase numbers a product's trades consecutively: a skipped ID is a gap, never continuity.
                 if m.kind == "match" && self.trades.skipped(id) {
                     return Err(Failure::Transport);
                 }
@@ -120,9 +129,10 @@ impl Coinbase {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use metten_engine::strategy::MarketSeries;
     #[test]
     fn initialization_equal_price_and_missing_trade() {
-        let mut p = Coinbase::default();
+        let mut p = Coinbase::new(<&MarketSeries>::default().asset);
         let mut kinds = vec![];
         for (kind, id) in [
             ("last_match", 10),
@@ -166,7 +176,7 @@ mod tests {
     /// a quiet interval.
     #[test]
     fn a_skipped_trade_id_is_a_gap_not_continuity() {
-        let mut p = Coinbase::default();
+        let mut p = Coinbase::new(<&MarketSeries>::default().asset);
         let trade = |kind: &str, id: u64| {
             format!(
                 r#"{{"type":"{kind}","product_id":"BTC-USD","price":"68000.12","trade_id":{id},"time":"2026-11-16T00:00:00Z"}}"#
@@ -198,9 +208,9 @@ mod tests {
     #[test]
     fn malformed_wrong_product_conflict_and_wrong_ack_are_rejected() {
         for bytes in [br#"{"type":"match","product_id":"ETH-USD","trade_id":1,"price":"1","time":"t"}"#.as_slice(),br#"{"type":"match","product_id":"BTC-USD","trade_id":1,"price":"1.1234567","time":"t"}"#,br#"{"type":"subscriptions","channels":[{"name":"matches","product_ids":["ETH-USD"]}]}"#,br#"{"type":"match","type":"match"}"#] {
-            assert!(Coinbase::default().decode(bytes,|_|Ok(())).is_err());
+            assert!(Coinbase::new(<&MarketSeries>::default().asset).decode(bytes,|_|Ok(())).is_err());
         }
-        let mut p = Coinbase::default();
+        let mut p = Coinbase::new(<&MarketSeries>::default().asset);
         for (price, ok) in [("1", true), ("2", false)] {
             let input = format!(
                 r#"{{"type":"match","product_id":"BTC-USD","trade_id":1,"price":"{price}","time":"t"}}"#

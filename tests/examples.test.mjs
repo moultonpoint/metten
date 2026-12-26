@@ -11,6 +11,7 @@ test('bundled example strategies are valid format-2 strategy JSON', () => {
     'examples/learning.json',
     'examples/learning-tight-cap.json',
     'examples/reversal-2tick.json',
+    'examples/eth15m-reversal-2tick.json',
   ]) {
     const raw = fs.readFileSync(path.join(root, name), 'utf8');
     const parsed = JSON.parse(raw);
@@ -19,6 +20,15 @@ test('bundled example strategies are valid format-2 strategy JSON', () => {
     assert.ok(Array.isArray(parsed.inputs) && parsed.inputs.length > 0);
     assert.ok(Array.isArray(parsed.purchase_options) && parsed.purchase_options.length > 0);
   }
+});
+
+test('the ETH example is the BTC reversal strategy on another series', () => {
+  const read = (name) => JSON.parse(fs.readFileSync(path.join(root, 'examples', name), 'utf8'));
+  const { series, name, ...rules } = read('eth15m-reversal-2tick.json');
+  const { name: btcName, ...btcRules } = read('reversal-2tick.json');
+  assert.equal(series, 'KXETH15M');
+  assert.notEqual(name, btcName);
+  assert.deepEqual(rules, btcRules);
 });
 
 test('examples/btc15m-reversal-sample.jsonl contains valid version-1 observed frames', () => {

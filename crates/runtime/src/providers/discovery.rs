@@ -54,7 +54,7 @@ pub async fn pair(
     let charge = transport.memory().reserve(2 * 512)?;
     let deadline = Instant::now() + Duration::from_secs(10);
     if startup {
-        for route in [Route::ExchangeStatus, Route::Series] {
+        for route in [Route::ExchangeStatus, Route::Series(transport.series())] {
             fetch(
                 transport, stop, fence, route, epoch, now, deadline, parser, token,
             )
@@ -70,6 +70,7 @@ pub async fn pair(
             stop,
             fence,
             Route::Markets {
+                series: transport.series(),
                 min_close_ts: now as u64 / 1000,
                 max_close_ts: (now as u64 / 1000)
                     .checked_add(3600)
@@ -186,7 +187,7 @@ pub fn parse(
             }
             Ok(Metadata::Validated)
         }
-        Route::Series => {
+        Route::Series(expected) => {
             #[derive(Deserialize)]
             struct Series<'a> {
                 #[serde(borrow)]
@@ -196,12 +197,12 @@ pub fn parse(
             struct Id<'a> {
                 ticker: &'a str,
             }
-            if decode::<Series<'_>>(bytes)?.series.ticker != "KXBTC15M" {
+            if decode::<Series<'_>>(bytes)?.series.ticker != expected.ticker {
                 return Err(Failure::Protocol);
             }
             Ok(Metadata::Validated)
         }
-        Route::Markets { .. } => {
+        Route::Markets { series, .. } => {
             let page: Page<'_> = decode(bytes)?;
             if page.cursor.as_ref().is_some_and(|c| c.len() > 1024) {
                 return Err(Failure::Capacity);
@@ -214,7 +215,11 @@ pub fn parse(
             for row in rows.0 {
                 // Kalshi's lower close-time cutoff is inclusive, in whole seconds.
                 if utc_ms(row.close_time)? > now {
-                    markets.push(descriptor(&row, epoch, now)?);
+                    let market = descriptor(&row, epoch, now)?;
+                    if market.series_id != series.ticker {
+                        return Err(Failure::Protocol);
+                    }
+                    markets.push(market);
                 }
             }
             Ok(Metadata::Page {
@@ -360,8 +365,8 @@ pub fn final_result(
 fn descriptor(row: &Market<'_>, epoch: i64, now: i64) -> Result<MarketDescriptor, Failure> {
     identity(row.ticker)?;
     identity(row.event_ticker)?;
-    if !row.ticker.starts_with("KXBTC15M-")
-        || !row.event_ticker.starts_with("KXBTC15M-")
+    let series = super::series_of(row.ticker).ok_or(Failure::Protocol)?;
+    if super::series_of(row.event_ticker) != Some(series)
         || !matches!(row.status, "initialized" | "active")
     {
         return Err(Failure::Protocol);
@@ -375,13 +380,13 @@ fn descriptor(row: &Market<'_>, epoch: i64, now: i64) -> Result<MarketDescriptor
     let close = utc_ms(row.close_time)?
         .checked_sub(epoch)
         .ok_or(Failure::Protocol)?;
-    if close.checked_sub(open) != Some(900000) {
+    if close.checked_sub(open) != Some(i64::from(series.window_seconds) * 1000) {
         return Err(Failure::Protocol);
     }
     let contract = row.market_id.unwrap_or(row.ticker);
     identity(contract)?;
     Ok(MarketDescriptor {
-        series_id: "KXBTC15M".into(),
+        series_id: series.ticker.into(),
         market_id: row.ticker.into(),
         contract_id: contract.into(),
         open_ms: open,
@@ -573,6 +578,7 @@ mod tests {
             {"ticker":"KXBTC15M-OLD","event_ticker":"KXBTC15M-OLD","open_time":"1970-01-01T00:00:00Z","close_time":"1970-01-01T00:15:00Z","status":"finalized"}
         ],"cursor":""}"#;
         let route = Route::Markets {
+            series: Default::default(),
             min_close_ts: 900,
             max_close_ts: 4500,
             cursor: None,
@@ -594,6 +600,46 @@ mod tests {
             parse(&route, bytes, 0, 899999, &memory),
             Err(Failure::Protocol)
         ));
+    }
+    #[test]
+    fn a_market_page_holds_only_the_series_it_asked_for() {
+        let page = |ticker: &str, event: &str, close: &str| {
+            format!(
+                r#"{{"markets":[{{"ticker":"{ticker}-A","event_ticker":"{event}-A","open_time":"1970-01-01T00:15:00Z","close_time":"{close}","status":"active"}}]}}"#
+            )
+        };
+        let read = |asked: &str, body: String| {
+            let route = Route::Markets {
+                series: metten_engine::strategy::MarketSeries::find(asked).unwrap(),
+                min_close_ts: 900,
+                max_close_ts: 4500,
+                cursor: None,
+            };
+            let memory = super::super::memory::Memory::default();
+            match parse(&route, body.as_bytes(), 0, 900000, &memory)?.data {
+                Metadata::Page { markets, .. } => Ok(markets[0].series_id.clone()),
+                _ => panic!("market page"),
+            }
+        };
+        const CLOSE: &str = "1970-01-01T00:30:00Z";
+        for series in ["KXBTC15M", "KXETH15M", "KXSOL15M"] {
+            assert_eq!(read(series, page(series, series, CLOSE)).unwrap(), series);
+        }
+        for (asked, ticker, event, close) in [
+            ("KXETH15M", "KXBTC15M", "KXBTC15M", CLOSE),
+            ("KXBTC15M", "KXETH15M", "KXETH15M", CLOSE),
+            ("KXETH15M", "KXETH15M", "KXBTC15M", CLOSE),
+            ("KXETH15M", "KXDOGE15M", "KXDOGE15M", CLOSE),
+            ("KXETH15M", "KXETH15M", "KXETH15M", "1970-01-01T01:15:00Z"),
+        ] {
+            assert!(
+                matches!(
+                    read(asked, page(ticker, event, close)),
+                    Err(Failure::Protocol)
+                ),
+                "{asked} given {ticker} {event} {close}"
+            );
+        }
     }
     #[test]
     fn initialized_future_can_prepare_but_elapsed_initialized_market_is_unavailable() {
@@ -673,7 +719,7 @@ mod tests {
     fn parsed_metadata_reservation_survives_handoff_and_releases_on_caller_cancel() {
         let memory = super::super::memory::Memory::default();
         let parsed = parse(
-            &Route::Series,
+            &Route::Series(Default::default()),
             br#"{"series":{"ticker":"KXBTC15M"}}"#,
             0,
             0,
@@ -690,7 +736,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             parse(
-                &Route::Series,
+                &Route::Series(Default::default()),
                 br#"{"series":{"ticker":"KXBTC15M"}}"#,
                 0,
                 0,
@@ -705,6 +751,7 @@ mod tests {
         let memory = super::super::memory::Memory::default();
         let result = parse(
             &Route::Markets {
+                series: Default::default(),
                 min_close_ts: 1,
                 max_close_ts: 2,
                 cursor: None,
@@ -719,6 +766,7 @@ mod tests {
             panic!("page")
         };
         let path = Route::Markets {
+            series: Default::default(),
             min_close_ts: 1,
             max_close_ts: 2,
             cursor,

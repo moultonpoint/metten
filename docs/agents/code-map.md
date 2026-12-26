@@ -13,16 +13,17 @@ Use this map to find a change's entry point, boundaries, and existing tests.
 | Live provider adapters (Kalshi, BRTI, Coinbase, Kraken) & transport | `crates/runtime/src/providers/{kalshi,kalshi_orders,coinbase,kraken,discovery,signing,transport,source,budget,memory,wire}.rs` | `crates/runtime/src/providers/tests.rs` and inline `kalshi_orders::tests` (V2 single-book `bid`/`ask` IOC schema, hard HTTP 400 refusal, training-wheels caps, lost-reply paginated reconciliation) |
 | Mounted-file/env Kalshi credentials | [crates/runtime/src/provider_credential.rs](../../crates/runtime/src/provider_credential.rs) | Inline tests in `provider_credential.rs` |
 | Observed paper driver, restart loop, controlled check | [crates/runtime/src/paper.rs](../../crates/runtime/src/paper.rs), [crates/runtime/src/lib.rs](../../crates/runtime/src/lib.rs) | Inline tests in `paper.rs`; [scripts/verify-paper.py](../../scripts/verify-paper.py) |
-| Parallel Strategy Arena & shared feed fan-out | [crates/runtime/src/arena.rs](../../crates/runtime/src/arena.rs) | Inline `arena::tests` (fan-out, overflow isolation, parallel accounting, workspace lock) |
+| Parallel Strategy Arena & shared feed fan-out | [crates/runtime/src/arena.rs](../../crates/runtime/src/arena.rs) | Inline `arena::tests` (fan-out, overflow isolation, parallel accounting, pause held across runs, workspace lock) |
 | Observed tick recorder & fast deterministic replay | [crates/runtime/src/replay.rs](../../crates/runtime/src/replay.rs) | Inline `replay::tests` (exact decimal roundtrip, disk/age pruning, live-vs-replay parity) |
 | Strategy loop evaluator (chronological holdout, KEEP/DISCARD) | [scripts/strategy-loop-eval.py](../../scripts/strategy-loop-eval.py) | [tests/strategy-loop-eval.test.py](../../tests/strategy-loop-eval.test.py); [playbook](strategy-loop.md) |
 | Workspace backup rotation, restore, storage inspection & history export | [crates/runtime/src/backup.rs](../../crates/runtime/src/backup.rs); consistent copy and restore fence in [crates/engine/src/storage.rs](../../crates/engine/src/storage.rs) | [crates/runtime/tests/backup.rs](../../crates/runtime/tests/backup.rs); live fence in `crates/engine/src/lib.rs` tests |
 | Container HTTP API & Strategy Arena web dashboard | [crates/runtime/src/http.rs](../../crates/runtime/src/http.rs), `crates/runtime/src/dashboard/` | Inline `http::tests` (endpoints, validation, pause/stop fencing, secret-free guarantee); [tests/dashboard.test.mjs](../../tests/dashboard.test.mjs) |
 | Linux container CLI daemon (`paper-run`, `arena`, `dashboard`, `replay`, `validate`, `check`, `storage`, `export`, `backup`, `restore`) | [crates/metten/src/main.rs](../../crates/metten/src/main.rs) | `scripts/verify-paper.py`, [Dockerfile](../../Dockerfile), [docker-compose.yml](../../docker-compose.yml) |
-| CI & verification helpers | [.github/workflows/checks.yml](../../.github/workflows/checks.yml), [.github/workflows/codeql.yml](../../.github/workflows/codeql.yml), [scripts/check-staged.py](../../scripts/check-staged.py) | `tests/{check-staged.test.py,paper-runner.test.py,examples.test.mjs}` |
+| CI & verification helpers | [.github/workflows/checks.yml](../../.github/workflows/checks.yml), [.github/workflows/codeql.yml](../../.github/workflows/codeql.yml), [scripts/check-staged.py](../../scripts/check-staged.py), [scripts/code-loop-gate.sh](../../scripts/code-loop-gate.sh) ([code loop](code-loop.md)) | `tests/{check-staged.test.py,paper-runner.test.py,examples.test.mjs}` |
 
 ## Key symbols in `crates/engine/src/strategy.rs`
 
+- Series & assets: `MarketSeries` and `Asset`, the one table of supported Kalshi series; every provider name, window and saved series ID is looked up from it
 - Grammar & validation: `Document`, `Decimal`, `StrictJson`, `ValidatedStrategy`, `resolve_measurement`, `validate_option`
 - Explanation & history sizing: `explain`, `Requirements`, `history_bytes`
 - Evaluator & lifecycle: `RunContext`, `AdvanceBatch`, `EvidenceChange`, `Evaluator`, `SliceControl`, `SliceResult`
@@ -31,4 +32,5 @@ Use this map to find a change's entry point, boundaries, and existing tests.
 ## Connected boundaries
 
 - **Observed paper run:** `metten paper-run` → `ContainerSession::open` → `Engine::strategies(Save)` → `ContainerSession::connect_source` → `paper::paper_run_with_stop` → `NativePaper` / `Observed::step` → `Engine::paper_input` → SQLite WAL commit → `SIGTERM`/stop file → `ContainerSession::shutdown`.
+- **Several series at once:** `SourceFeed` holds one isolated feed (connections, books, schedule, memory) per series, the arena one `FeedHub` per series, and each `Frame` and recorded line names its series; `paper::replay_observed_frames` keeps only the strategy's own.
 - **Kalshi metadata resilience:** `Kalshi::decode` (`crates/runtime/src/providers/kalshi.rs`) enforces outer envelope, `sid`, and `seq` continuity on `market_lifecycle_v2`, logs & ignores unknown informational event types as `Event::Heartbeat`, and bounds per-market trade dedup entries (`MAX_MARKET_TRADES`).

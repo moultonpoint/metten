@@ -1,6 +1,6 @@
 //! Kraken v2 lexical prices and ordered individual trades.
 use super::{Failure, wire::*};
-use metten_engine::sources::Stream;
+use metten_engine::{sources::Stream, strategy::Asset};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 #[derive(Deserialize)]
@@ -26,11 +26,20 @@ struct Trade<'a> {
     qty: Option<&'a RawValue>,
     side: Option<&'a str>,
 }
-#[derive(Default)]
+pub fn symbol(asset: &Asset) -> String {
+    format!("{}/USD", asset.symbol)
+}
 pub struct Kraken {
+    symbol: String,
     trades: Trades,
 }
 impl Kraken {
+    pub fn new(asset: &Asset) -> Self {
+        Self {
+            symbol: symbol(asset),
+            trades: Trades::default(),
+        }
+    }
     pub fn reconnect(&mut self) {
         self.trades.reconnect()
     }
@@ -49,7 +58,7 @@ impl Kraken {
                     snapshot: bool,
                 }
                 let result: Ack<'_> = decode(m.result.ok_or(Failure::Protocol)?.get().as_bytes())?;
-                if result.channel != "trade" || result.symbol != "BTC/USD" || !result.snapshot {
+                if result.channel != "trade" || result.symbol != self.symbol || !result.snapshot {
                     return Err(Failure::Protocol);
                 }
                 emit(Event::Acknowledged(Stream::Kraken, 0))
@@ -69,7 +78,7 @@ impl Kraken {
                     decode(m.data.ok_or(Failure::Protocol)?.get().as_bytes())?;
                 // Validate every member before exposing any part of a malformed provider batch.
                 for t in &trades.0 {
-                    if t.symbol != "BTC/USD" {
+                    if t.symbol != self.symbol {
                         return Err(Failure::Protocol);
                     }
                     usd(t.price)?;
@@ -131,9 +140,10 @@ impl Kraken {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use metten_engine::strategy::MarketSeries;
     #[test]
     fn snapshot_then_ordered_same_price_events() {
-        let mut p = Kraken::default();
+        let mut p = Kraken::new(<&MarketSeries>::default().asset);
         let mut seen = vec![];
         for (kind, ids) in [("snapshot", vec![10, 11]), ("update", vec![12, 13])] {
             let rows:Vec<_>=ids.iter().map(|id|format!(r#"{{"symbol":"BTC/USD","price":68000.123456,"trade_id":{id},"timestamp":"2026-11-16T00:00:00Z"}}"#)).collect();
@@ -164,7 +174,7 @@ mod tests {
     }
     #[test]
     fn descending_snapshot_initializes_latest_and_invalid_batch_emits_nothing() {
-        let mut p = Kraken::default();
+        let mut p = Kraken::new(<&MarketSeries>::default().asset);
         let mut ids = Vec::new();
         p.decode(br#"{"channel":"trade","type":"snapshot","data":[{"symbol":"BTC/USD","price":1,"trade_id":13,"timestamp":"t"},{"symbol":"BTC/USD","price":1,"trade_id":12,"timestamp":"t"}]}"#,|e|{if let Event::Prices(p)=e {ids.push(p.identity)}Ok(())}).unwrap();
         assert_eq!(ids, ["13"]);

@@ -649,7 +649,7 @@
       const nameSpan = el("span", { class: "feed-name" });
       const dotCls = cls.state === "open" ? "dot dot--open" : cls.state === "refused" ? "dot dot--loss" : cls.state === "warn" ? "dot dot--warn" : "dot";
       nameSpan.appendChild(el("span", { class: dotCls }));
-      const label = key === "brti" ? "BRTI" : key.charAt(0).toUpperCase() + key.slice(1);
+      const label = key === "brti" ? "CF index" : key.charAt(0).toUpperCase() + key.slice(1);
       nameSpan.appendChild(document.createTextNode(label));
       row.appendChild(nameSpan);
       row.appendChild(el("span", { class: "feed-state" }, cls.label));
@@ -687,7 +687,7 @@
       $("active-market-clock").textContent = `${mm}:${ss}`;
     } else {
       $("active-market-ticker").textContent =
-        data.runtime_state === "live_arena" ? "Subscribing to BTC 15m…" : "Standby · Offline Replay Ready";
+        data.runtime_state === "live_arena" ? "Subscribing to markets…" : "Standby · Offline Replay Ready";
       $("window-progress").value = 0;
       $("active-market-clock").textContent = "--:--";
     }

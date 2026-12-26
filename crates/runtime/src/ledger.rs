@@ -37,7 +37,11 @@ pub fn parse_i64(text: &str) -> i64 {
 }
 
 pub fn format_source_req(req: &strategy::SourceRequirement) -> String {
-    format!("{:?}.{}.{}", req.source, req.instrument, req.field)
+    let source = match req.index_id() {
+        Some(id) if id != "BRTI" => id.into(),
+        _ => format!("{:?}", req.source),
+    };
+    format!("{source}.{}.{}", req.instrument, req.field)
 }
 
 pub fn format_first_validation_error(errors: &[RuleError]) -> String {
@@ -137,6 +141,7 @@ pub struct StrategyEntry {
     pub slug: String,
     pub name: String,
     pub path: PathBuf,
+    pub series: &'static strategy::MarketSeries,
     pub sources: Vec<strategy::Source>,
     pub streams: [bool; 6],
 }
@@ -180,6 +185,7 @@ pub fn load_strategy_entry(path: &Path) -> Result<StrategyEntry, String> {
         slug,
         name: parsed.name().to_owned(),
         path: path.to_path_buf(),
+        series: parsed.series(),
         sources,
         streams,
     })
@@ -254,6 +260,7 @@ pub fn discover_strategies_with_warnings(
             slug,
             name: parsed.name().to_owned(),
             path,
+            series: parsed.series(),
             sources,
             streams,
         });

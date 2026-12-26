@@ -148,6 +148,7 @@ impl DashboardState {
                 slug: slug.clone(),
                 name,
                 path: PathBuf::from(format!("{slug}.json")),
+                series: Default::default(),
                 sources: Vec::new(),
                 streams: [false; 6],
             };
@@ -1657,6 +1658,7 @@ mod tests {
             slug: "buyer".into(),
             name: "Live Control Buyer".into(),
             path: strat_path,
+            series: Default::default(),
             sources: Vec::new(),
             streams: [false; 6],
         };

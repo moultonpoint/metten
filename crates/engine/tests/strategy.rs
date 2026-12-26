@@ -3567,3 +3567,140 @@ fn paper_temporal_witnesses_retain_actual_duration_count_and_counting_input() {
     assert_eq!(w.binding_id, Some(1));
     assert_eq!(w.observation_number.as_deref(), Some("2"));
 }
+
+/// A rule on one asset's index, spot price and opening reference.
+fn asset_rule(series: Option<&str>, source: &str, instrument: &str, unit: &str) -> Value {
+    let mut rule = json!({
+        "format": 2,
+        "name": "Index against its opening reference",
+        "inputs": [
+            {"id":"index","source":source,"instrument":instrument,"field":"index_value","unit":unit},
+            {"id":"spot","source":"coinbase","instrument":instrument,"field":"last_trade","unit":unit},
+            {"id":"open","source":"kalshi","instrument":"current_market","field":"opening_reference","unit":unit}
+        ],
+        "purchase_options": [{
+            "id": "buy",
+            "side": {"type":"fixed","side":"yes"},
+            "when": {"type":"compare","left":{"reference":"index"},"comparison":"greater_than","right":{"reference":"open"}}
+        }]
+    });
+    if let Some(series) = series {
+        rule["series"] = series.into();
+    }
+    rule
+}
+fn rejection(rule: &Value) -> RuleError {
+    ValidatedStrategy::parse(&rule.to_string())
+        .unwrap_err()
+        .remove(0)
+}
+
+#[test]
+fn a_strategy_without_a_series_is_still_bitcoin_fifteen_minutes() {
+    for text in [
+        include_str!("../../../examples/learning.json"),
+        include_str!("../../../examples/learning-tight-cap.json"),
+        include_str!("../../../examples/reversal-2tick.json"),
+        &asset_rule(None, "brti", "btc_usd", "usd_per_btc").to_string(),
+    ] {
+        let strategy = ValidatedStrategy::parse(text).unwrap();
+        assert_eq!(strategy.series().ticker, "KXBTC15M");
+        assert_eq!(strategy.series().record_id, "btc15m");
+        assert!(!strategy.explanation().contains("KXBTC15M"));
+        assert!(*strategy.deadlines().last().unwrap() <= 900_000);
+    }
+    // Declaring the default changes only what the explanation says.
+    let declared = asset_rule(Some("KXBTC15M"), "brti", "btc_usd", "usd_per_btc");
+    let declared = ValidatedStrategy::parse(&declared.to_string()).unwrap();
+    assert!(declared.explanation().contains("Series KXBTC15M"));
+}
+
+#[test]
+fn each_series_validates_with_its_own_asset_window_and_explanation() {
+    for (series, source, instrument, unit, asset, minutes) in [
+        (
+            "KXETH15M",
+            "ethusd_rti",
+            "eth_usd",
+            "usd_per_eth",
+            "ETH",
+            15,
+        ),
+        (
+            "KXSOL15M",
+            "solusd_rti",
+            "sol_usd",
+            "usd_per_sol",
+            "SOL",
+            15,
+        ),
+        ("KXBTCD", "brti", "btc_usd", "usd_per_btc", "BTC", 60),
+        ("KXETHD", "ethusd_rti", "eth_usd", "usd_per_eth", "ETH", 60),
+        ("KXSOLD", "solusd_rti", "sol_usd", "usd_per_sol", "SOL", 60),
+    ] {
+        let mut rule = asset_rule(Some(series), source, instrument, unit);
+        let strategy = ValidatedStrategy::parse(&rule.to_string()).unwrap();
+        assert_eq!(strategy.series().ticker, series);
+        assert!(strategy.explanation().contains(&format!(
+            "Series {series}: Kalshi {asset} markets of {minutes} minutes each."
+        )));
+        // An omitted `during` is the whole window, and no window may run past it.
+        assert_eq!(strategy.deadlines(), [0, minutes * 60_000]);
+        assert_eq!(strategy.series().run_refusal().is_some(), minutes == 60);
+        rule["purchase_options"][0]["during"] =
+            json!({"start_seconds":0,"end_seconds":minutes * 60 + 1});
+        assert_eq!(rejection(&rule).code, "interval");
+    }
+}
+
+#[test]
+fn assets_never_stand_in_for_each_other() {
+    // Every asset's own names, on every other asset's series.
+    let assets = [
+        (Some("KXETH15M"), "ethusd_rti", "eth_usd", "usd_per_eth"),
+        (Some("KXSOL15M"), "solusd_rti", "sol_usd", "usd_per_sol"),
+        (None, "brti", "btc_usd", "usd_per_btc"),
+    ];
+    for (series, ..) in assets {
+        for (own, source, instrument, unit) in assets {
+            if series != own {
+                let error = rejection(&asset_rule(series, source, instrument, unit));
+                assert_eq!(
+                    (error.path.as_str(), error.code),
+                    ("$.inputs[0]", "series_mismatch")
+                );
+            }
+        }
+    }
+    // One wrong name out of three never binds.
+    for (source, instrument, unit) in [
+        ("brti", "eth_usd", "usd_per_eth"),
+        ("ethusd_rti", "btc_usd", "usd_per_eth"),
+        ("ethusd_rti", "eth_usd", "usd_per_btc"),
+        ("ETHUSD_RTI", "eth_usd", "usd_per_eth"),
+    ] {
+        let error = rejection(&asset_rule(Some("KXETH15M"), source, instrument, unit));
+        assert_eq!(
+            (error.path.as_str(), error.code),
+            ("$.inputs[0]", "unsupported_binding")
+        );
+    }
+    // A literal keeps its unit too.
+    let mut rule = asset_rule(Some("KXETH15M"), "ethusd_rti", "eth_usd", "usd_per_eth");
+    rule["purchase_options"][0]["when"]["right"] = json!({"value":"3000","unit":"usd_per_btc"});
+    assert_eq!(rejection(&rule).code, "incompatible_units");
+}
+
+#[test]
+fn an_unsupported_series_names_the_supported_ones() {
+    for series in [json!("KXDOGE15M"), json!("kxeth15m"), json!(""), json!(15)] {
+        let mut rule = asset_rule(None, "brti", "btc_usd", "usd_per_btc");
+        rule["series"] = series;
+        let error = rejection(&rule);
+        assert_eq!(
+            (error.path.as_str(), error.code),
+            ("$.series", "unknown_series")
+        );
+        assert!(error.accepted_form.contains("KXETH15M, KXSOL15M, KXBTCD"));
+    }
+}

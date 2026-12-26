@@ -22,6 +22,7 @@ Use this map to find a change's entry point, boundaries, and existing tests.
 
 ## Key symbols in `crates/engine/src/strategy.rs`
 
+- Series & assets: `MarketSeries` and `Asset`, the one table of supported Kalshi series; every provider name, window and saved series ID is looked up from it
 - Grammar & validation: `Document`, `Decimal`, `StrictJson`, `ValidatedStrategy`, `resolve_measurement`, `validate_option`
 - Explanation & history sizing: `explain`, `Requirements`, `history_bytes`
 - Evaluator & lifecycle: `RunContext`, `AdvanceBatch`, `EvidenceChange`, `Evaluator`, `SliceControl`, `SliceResult`
@@ -30,4 +31,5 @@ Use this map to find a change's entry point, boundaries, and existing tests.
 ## Connected boundaries
 
 - **Observed paper run:** `metten paper-run` → `ContainerSession::open` → `Engine::strategies(Save)` → `ContainerSession::connect_source` → `paper::paper_run_with_stop` → `NativePaper` / `Observed::step` → `Engine::paper_input` → SQLite WAL commit → `SIGTERM`/stop file → `ContainerSession::shutdown`.
+- **Several series at once:** `SourceFeed` holds one isolated feed (connections, books, schedule, memory) per series, the arena one `FeedHub` per series, and each `Frame` and recorded line names its series; `paper::replay_observed_frames` keeps only the strategy's own.
 - **Kalshi metadata resilience:** `Kalshi::decode` (`crates/runtime/src/providers/kalshi.rs`) enforces outer envelope, `sid`, and `seq` continuity on `market_lifecycle_v2`, logs & ignores unknown informational event types as `Event::Heartbeat`, and bounds per-market trade dedup entries (`MAX_MARKET_TRADES`).

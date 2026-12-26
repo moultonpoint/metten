@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -34,12 +35,15 @@ window = "holdout" if times[0] >= {HOLDOUT_START} else "tuning"
 rows = []
 for path in sorted(Path(sys.argv[2]).glob("*.json")):
     net, wins, losses, unsettled = (json.loads(path.read_text())[window] + [0])[:4]
-    rows.append(dict(strategy_file=str(path), starting_balance_usd="100.00", ending_cash_usd=str(100 + Decimal(net)),
+    error = json.loads(path.read_text()).get("error")
+    rows.append(dict(error=error, strategy_file=str(path), starting_balance_usd="100.00", ending_cash_usd=str(100 + Decimal(net)),
         settled_net_usd="999.00", max_drawdown_usd="0.10", full_fills=wins + losses + unsettled,
         partial_fills=0, attempts=wins + losses + unsettled + 1, wins=wins, losses=losses, unsettled_markets=unsettled, win_rate_pct="50.00",
-        total_fees_usd="0.01", skip_reasons=dict(b=2, a=2, c=1), error=None))
+        total_fees_usd="0.01", skip_reasons=dict(b=2, a=2, c=1)))
+failed = all(row["error"] for row in rows)
 print(json.dumps(dict(recording=dict(files_read=len(tapes) - tapes[0].get("lost", 0), frames_loaded=len(tapes), skipped_corrupt_lines=tapes[0].get("corrupt", 0),
     first_utc_ms=times[0], last_utc_ms=tapes[-1].get("last", times[-1])), strategies=rows)))
+sys.exit(1 if failed else 0)
 '''
 
 
@@ -65,8 +69,9 @@ class StrategyLoop(unittest.TestCase):
         path.write_text(json.dumps(frame) + "\n")
         return path
 
-    def candidate(self, name, tuning, holdout):
-        (self.candidates / f"{name}.json").write_text(json.dumps({"format": 2, "tuning": tuning, "holdout": holdout}))
+    def candidate(self, name, tuning, holdout, **extra):
+        (self.candidates / f"{name}.json").write_text(
+            json.dumps({"format": 2, "tuning": tuning, "holdout": holdout, **extra}))
 
     def evaluate(self, **options):
         return HARNESS["evaluate"](self.binary, self.candidates, self.settings, self.tapes, **options)
@@ -109,9 +114,14 @@ class StrategyLoop(unittest.TestCase):
         ):
             self.candidate("only", tuning, holdout)
             self.assertEqual(self.evaluate(open_holdout=True)["strategies"][0]["reasons"], [reason])
+        self.candidate("only", ["1.00", 40, 30], ["0.50", 16, 14], error="series_not_recorded")
+        self.assertEqual(self.evaluate(open_holdout=True)["strategies"][0]["reasons"], [
+            "tuning replay error: series_not_recorded", "holdout replay error: series_not_recorded"])
+        row = self.evaluate()["strategies"][0]
+        self.assertEqual((row["verdict"], row["reasons"]), ("DISCARD", ["tuning replay error: series_not_recorded"]))
         (self.candidates / "broken.json").write_text('{"format": 2,')
         board = self.evaluate(open_holdout=True)
-        broken = board["strategies"][-1]
+        broken = board["strategies"][0]
         self.assertEqual((broken["strategy"], broken["verdict"], broken["tuning"]), ("broken.json", "DISCARD", None))
         self.assertIn("rejected by metten validate: $: bad file", broken["reasons"][0])
         (self.candidates / "tight-settings.json").write_text("{}")
@@ -143,7 +153,9 @@ class StrategyLoop(unittest.TestCase):
         lines = (ROOT / "examples/btc15m-reversal-sample.jsonl").read_text().splitlines(keepends=True)
         (self.tapes / "frames-1.jsonl").write_text("".join(lines[:51]))
         (self.tapes / "frames-2.jsonl").write_text("".join(lines[51:]))
-        board = HARNESS["evaluate"](REAL_METTEN, ROOT / "examples", ROOT / "examples/paper-settings.example.json",
+        for name in ("learning.json", "reversal-2tick.json"):
+            shutil.copy(ROOT / "examples" / name, self.candidates)
+        board = HARNESS["evaluate"](REAL_METTEN, self.candidates, ROOT / "examples/paper-settings.example.json",
                                     self.tapes, open_holdout=True)
         row = next(row for row in board["strategies"] if row["strategy"] == "learning.json")
         self.assertEqual((row["tuning"]["settled"], row["holdout"]["settled"]), (3, 2))

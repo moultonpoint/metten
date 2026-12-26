@@ -27,7 +27,7 @@ jobs:
       - run: python3 tests/check-staged.test.py
       - run: python3 tests/paper-runner.test.py
       - run: python3 tests/strategy-loop-eval.test.py
-      - run: python3 scripts/strategy-loop-eval.py --open-holdout examples examples/paper-settings.example.json examples/btc15m-reversal-sample.jsonl
+      - run: python3 scripts/strategy-loop-eval.py examples examples/paper-settings.example.json examples/btc15m-reversal-sample.jsonl
       - run: node --test tests/examples.test.mjs tests/dashboard.test.mjs
       - name: Build and smoke-test Linux container
         run: |

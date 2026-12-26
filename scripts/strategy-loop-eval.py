@@ -104,6 +104,8 @@ def grade(tuning, holdout, synthetic):
     """Return every reason to discard; an empty list means KEEP."""
     reasons = [f"{name} replay error: {window['error']}"
                for name, window in (("tuning", tuning), ("holdout", holdout)) if window and window["error"]]
+    if reasons:
+        return reasons
     if synthetic:
         reasons.append("synthetic tape")
     if Decimal(tuning["net_usd"]) <= 0:
@@ -169,7 +171,7 @@ def evaluate(binary, candidates, settings, recording, open_holdout=False):
     for copy, strategy in staged.items():
         tuning = metrics(results["tuning"][copy])
         holdout = metrics(results["holdout"][copy]) if "holdout" in results else None
-        if not open_holdout:
+        if not open_holdout and not tuning["error"]:
             verdict, reasons = "UNGRADED", ["holdout not opened"]
         else:
             reasons = grade(tuning, holdout, synthetic)

@@ -19,6 +19,7 @@ pub use source::{PaperReader, SourceHandle, SourceWorker};
 #[cfg(test)]
 use source::{ScheduleLoss, source_envelope};
 mod wire;
+use metten_engine::strategy::MarketSeries;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -98,8 +99,9 @@ impl Provider {
 #[derive(Clone, Debug)]
 pub enum Route {
     ExchangeStatus,
-    Series,
+    Series(&'static MarketSeries),
     Markets {
+        series: &'static MarketSeries,
         min_close_ts: u64,
         max_close_ts: u64,
         cursor: Option<String>,
@@ -110,12 +112,18 @@ pub enum Route {
 fn machine(s: &str) -> bool {
     !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
+/// The supported series a market or event ticker names.
+fn series_of(ticker: &str) -> Option<&'static MarketSeries> {
+    let (series, _) = ticker.split_once('-').filter(|_| machine(ticker))?;
+    MarketSeries::find(series)
+}
 impl Route {
     pub fn path(&self) -> Result<String, Failure> {
         Ok(match self {
             Self::ExchangeStatus => "/trade-api/v2/exchange/status".into(),
-            Self::Series => "/trade-api/v2/series/KXBTC15M".into(),
+            Self::Series(series) => format!("/trade-api/v2/series/{}", series.ticker),
             Self::Markets {
+                series,
                 min_close_ts,
                 max_close_ts,
                 cursor,
@@ -129,7 +137,8 @@ impl Route {
                     return Err(Failure::InvalidRequest);
                 }
                 format!(
-                    "/trade-api/v2/markets?series_ticker=KXBTC15M&min_close_ts={min_close_ts}&max_close_ts={max_close_ts}&limit=200{}",
+                    "/trade-api/v2/markets?series_ticker={}&min_close_ts={min_close_ts}&max_close_ts={max_close_ts}&limit=200{}",
+                    series.ticker,
                     cursor
                         .as_ref()
                         .map(|c| format!(
@@ -145,7 +154,8 @@ impl Route {
                         .unwrap_or_default()
                 )
             }
-            Self::Market(ticker) if machine(ticker) && ticker.starts_with("KXBTC15M-") => {
+            // Any supported series: a run also settles a holding an earlier run left on another one.
+            Self::Market(ticker) if series_of(ticker).is_some() => {
                 format!("/trade-api/v2/markets/{ticker}")
             }
             Self::Socket => "/trade-api/ws/v2".into(),
@@ -640,7 +650,7 @@ pub enum Control {
     },
 }
 impl Control {
-    pub fn encode(&self, provider: Provider) -> Result<String, Failure> {
+    pub fn encode(&self, provider: Provider, series: &MarketSeries) -> Result<String, Failure> {
         use serde_json::json;
         let value = match (provider, self) {
             (
@@ -651,10 +661,8 @@ impl Control {
                     markets,
                 },
             ) if *id > 0 && markets.len() <= 2 => {
-                for market in markets {
-                    if !machine(market) || !market.starts_with("KXBTC15M-") {
-                        return Err(Failure::InvalidRequest);
-                    }
+                if markets.iter().any(|m| series_of(m) != Some(series)) {
+                    return Err(Failure::InvalidRequest);
                 }
                 let (name, scoped) = match channel {
                     Channel::Book => ("orderbook_delta", true),
@@ -668,7 +676,7 @@ impl Control {
                 let params = if scoped {
                     json!({"channels":[name],"market_tickers":markets})
                 } else if matches!(channel, Channel::Brti) {
-                    json!({"channels":[name],"index_ids":["BRTI"]})
+                    json!({"channels":[name],"index_ids":[series.asset.index_id]})
                 } else {
                     json!({"channels":[name]})
                 };
@@ -694,9 +702,7 @@ impl Control {
                 && *sid > 0
                 && !markets.is_empty()
                 && markets.len() <= 2
-                && markets
-                    .iter()
-                    .all(|m| machine(m) && m.starts_with("KXBTC15M-")) =>
+                && markets.iter().all(|m| series_of(m) == Some(series)) =>
             {
                 if matches!(
                     self,
@@ -726,13 +732,13 @@ impl Control {
                 json!({"id":id,"cmd":"unsubscribe","params":{"sids":subscriptions}})
             }
             (Provider::Coinbase, Self::Coinbase { subscribe }) => {
-                json!({"type":if *subscribe {"subscribe"} else {"unsubscribe"},"product_ids":["BTC-USD"],"channels":["matches","heartbeat"]})
+                json!({"type":if *subscribe {"subscribe"} else {"unsubscribe"},"product_ids":[coinbase::product(series.asset)],"channels":["matches","heartbeat"]})
             }
             (Provider::Kraken, Self::Kraken { subscribe }) => {
                 if *subscribe {
-                    json!({"method":"subscribe","params":{"channel":"trade","symbol":["BTC/USD"],"snapshot":true}})
+                    json!({"method":"subscribe","params":{"channel":"trade","symbol":[kraken::symbol(series.asset)],"snapshot":true}})
                 } else {
-                    json!({"method":"unsubscribe","params":{"channel":"trade","symbol":["BTC/USD"]}})
+                    json!({"method":"unsubscribe","params":{"channel":"trade","symbol":[kraken::symbol(series.asset)]}})
                 }
             }
             _ => return Err(Failure::InvalidRequest),

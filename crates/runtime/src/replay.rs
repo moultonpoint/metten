@@ -12,7 +12,7 @@ use crate::{
 use metten_engine::{
     Engine,
     paper::{MarketReceipt, Request, decode_request},
-    strategy::{Decimal, Side, Source},
+    strategy::{Decimal, MarketSeries, Side, Source},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -32,6 +32,8 @@ use std::{
 
 /// Current JSONL recording frame schema version.
 pub const RECORDING_VERSION: u8 = 1;
+/// A frame that names its series. Older builds skip it instead of reading it as BTC 15m.
+const SERIES_RECORDING_VERSION: u8 = 2;
 /// Default maximum disk budget across all rolling recording segments (512 MiB).
 pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 /// Default target size per rolling JSONL segment (16 MiB).
@@ -212,6 +214,9 @@ struct WireResult {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RecordedFrame {
     v: u8,
+    /// Absent, in version 1, for the default series.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    series: Option<String>,
     read_utc: i64,
     now_utc: i64,
     open: [bool; 4],
@@ -241,8 +246,14 @@ fn all_false_6(arr: &[bool; 6]) -> bool {
 
 impl RecordedFrame {
     pub fn from_frame(frame: &Frame) -> Self {
+        let named = frame.series != <&MarketSeries>::default();
         Self {
-            v: RECORDING_VERSION,
+            v: if named {
+                SERIES_RECORDING_VERSION
+            } else {
+                RECORDING_VERSION
+            },
+            series: named.then(|| frame.series.ticker.into()),
             read_utc: frame.read_utc,
             now_utc: frame.now_utc,
             open: frame.open,
@@ -292,9 +303,13 @@ impl RecordedFrame {
     }
 
     pub fn into_frame(self) -> Result<Frame, String> {
-        if self.v != RECORDING_VERSION {
-            return Err(format!("unsupported recording frame version {}", self.v));
-        }
+        let series = match (self.v, self.series.as_deref()) {
+            (RECORDING_VERSION, None) => Default::default(),
+            (SERIES_RECORDING_VERSION, Some(ticker)) => {
+                MarketSeries::find(ticker).ok_or_else(|| format!("unknown series '{ticker}'"))?
+            }
+            _ => return Err(format!("unsupported recording frame version {}", self.v)),
+        };
         let markets = self
             .markets
             .into_iter()
@@ -354,6 +369,7 @@ impl RecordedFrame {
             .collect::<Result<Vec<_>, String>>()?;
 
         Ok(Frame {
+            series,
             read_utc: self.read_utc,
             now_utc: self.now_utc,
             deferred: false,
@@ -530,8 +546,8 @@ struct SegmentWriter {
     active_path: Option<PathBuf>,
     writer: Option<BufWriter<File>>,
     active_bytes: u64,
-    wrote_initial: bool,
-    last_state_key: Option<([bool; 4], [u64; 6], usize)>,
+    /// Per series, the state its last written frame showed.
+    last_state_key: BTreeMap<&'static str, ([bool; 4], [u64; 6], usize)>,
 }
 
 impl SegmentWriter {
@@ -554,8 +570,7 @@ impl SegmentWriter {
             active_path: None,
             writer: None,
             active_bytes: 0,
-            wrote_initial: false,
-            last_state_key: None,
+            last_state_key: BTreeMap::new(),
         }
     }
 
@@ -599,11 +614,10 @@ impl SegmentWriter {
         let state_key = (frame.open, frame.epochs, frame.markets.len());
         // Always record the initial frame, any frame with events, or any connection/market change;
         // skip completely idle no-event duplicates.
-        if self.wrote_initial && !has_events && self.last_state_key == Some(state_key) {
+        if !has_events && self.last_state_key.get(frame.series.ticker) == Some(&state_key) {
             return;
         }
-        self.wrote_initial = true;
-        self.last_state_key = Some(state_key);
+        self.last_state_key.insert(frame.series.ticker, state_key);
 
         let record = RecordedFrame::from_frame(frame);
         let Ok(mut line) = serde_json::to_vec(&record) else {
@@ -1228,6 +1242,7 @@ mod tests {
     #[test]
     fn recorded_frame_roundtrips_exact_decimals_and_events() {
         let original = Frame {
+            series: Default::default(),
             read_utc: 1_700_000_000_123,
             now_utc: 1_700_000_000_120,
             deferred: false,
@@ -1391,6 +1406,109 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn asks(ticker: &str, yes: &str, no: &str, quantity: &str) -> Vec<FrameValue> {
+        [(Side::Yes, yes), (Side::No, no)]
+            .map(|(side, price)| FrameValue {
+                source: Source::Kalshi,
+                field: "buyable_ask",
+                side: Some(side),
+                market: Some(ticker.into()),
+                value: Some(Decimal::parse(price).unwrap()),
+                quantity: Some(Decimal::parse(quantity).unwrap()),
+                identity: format!("{price}-{quantity}"),
+            })
+            .into()
+    }
+
+    /// One series' feed holding one market: asks of 55/45 before `open_utc`, `opened` (YES, NO)
+    /// half a second after it, then `winner` once the market has closed. It stays before the
+    /// opening until `run_script` starts it by moving `phase` off zero.
+    fn scripted_market(
+        series: &'static MarketSeries,
+        ticker: &'static str,
+        base_utc: i64,
+        open_utc: i64,
+        opened: (&'static str, &'static str),
+        winner: Side,
+        phase: Arc<AtomicUsize>,
+    ) -> paper::Observe {
+        let close_utc = open_utc + 900_000;
+        Arc::new(move |wanted| {
+            // The arena asks this feed only about its own series' markets.
+            for (asked, _) in wanted.into_iter().flatten() {
+                assert_eq!(asked, ticker);
+            }
+            let mut step = phase.load(Ordering::SeqCst);
+            if wanted.is_some() && step > 0 {
+                step = phase.fetch_add(1, Ordering::SeqCst);
+            }
+            let t = match step {
+                0 => base_utc,
+                1..=4 => base_utc + 1_000,
+                5 => open_utc + 500,
+                _ => close_utc + 2_000,
+            };
+            let mut frame = Frame {
+                series,
+                read_utc: t,
+                now_utc: t,
+                open: [true, false, false, false],
+                epochs: [1; 6],
+                markets: vec![FrameMarket {
+                    ticker: ticker.into(),
+                    contract: format!("{ticker}-C"),
+                    open_utc,
+                    verified: true,
+                    opening: Some(Decimal::parse("85000").unwrap()),
+                }],
+                confirmations: vec![(t, Stream::Book as usize)],
+                ..Default::default()
+            };
+            frame.heard_utc[Stream::Book as usize] = Some(t);
+            match step {
+                0..=4 => {
+                    frame.seeds = vec![(t, Stream::Book as usize, asks(ticker, "55", "45", "20"))];
+                }
+                5 => {
+                    frame.changes = vec![(
+                        t,
+                        Stream::Book as usize,
+                        asks(ticker, opened.0, opened.1, "10"),
+                    )];
+                }
+                _ => {
+                    frame.results = vec![(ticker.into(), winner, close_utc, close_utc + 1_000)];
+                    frame.rotated = true;
+                }
+            }
+            Some(frame)
+        })
+    }
+
+    /// Starts the scripted feeds once every strategy is waiting for an opening, so none can miss it
+    /// on a busy machine, and stops the arena when `traders` strategies have a settled result.
+    fn run_script(
+        phases: Vec<Arc<AtomicUsize>>,
+        traders: usize,
+    ) -> Box<dyn FnOnce(Arc<arena::ArenaControl>) + Send> {
+        Box::new(move |control| {
+            thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                let wait = |done: &dyn Fn(&[arena::StrategyScore]) -> bool| {
+                    while Instant::now() < deadline && !done(&control.scorecard().strategies) {
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                };
+                wait(&|all| all.iter().all(|s| s.control_state == "waiting"));
+                for phase in &phases {
+                    phase.store(1, Ordering::SeqCst);
+                }
+                wait(&|all| all.iter().filter(|s| s.wins + s.losses == 1).count() == traders);
+                control.stop_all();
+            });
+        })
+    }
+
     #[test]
     fn live_observed_arena_and_recorded_replay_produce_identical_decisions() {
         let root = unique_temp_dir("parity");
@@ -1479,158 +1597,28 @@ mod tests {
         .unwrap();
 
         let base_utc = unix_now_ms() as i64 - 1_200_000;
-        let open_utc = base_utc + 2_000;
-        let close_utc = open_utc + 900_000;
-        let market = FrameMarket {
-            ticker: "KXBTC15M-REPLAY0".into(),
-            contract: "KXBTC15M-REPLAY0-C".into(),
-            open_utc,
-            verified: true,
-            opening: Some(Decimal::parse("85000").unwrap()),
-        };
-        let seed_yes = FrameValue {
-            source: Source::Kalshi,
-            field: "buyable_ask",
-            side: Some(Side::Yes),
-            market: Some("KXBTC15M-REPLAY0".into()),
-            value: Some(Decimal::parse("55").unwrap()),
-            quantity: Some(Decimal::parse("20").unwrap()),
-            identity: "seed-yes".into(),
-        };
-        let seed_no = FrameValue {
-            source: Source::Kalshi,
-            field: "buyable_ask",
-            side: Some(Side::No),
-            market: Some("KXBTC15M-REPLAY0".into()),
-            value: Some(Decimal::parse("45").unwrap()),
-            quantity: Some(Decimal::parse("20").unwrap()),
-            identity: "seed-no".into(),
-        };
-
         let phase = Arc::new(AtomicUsize::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let phase_obs = phase.clone();
-        let market_obs = market.clone();
-        let seed_yes_obs = seed_yes.clone();
-        let seed_no_obs = seed_no.clone();
-
-        let upstream: paper::Observe = Arc::new(move |wanted| {
-            let step = if wanted.is_some() {
-                phase_obs.fetch_add(1, Ordering::SeqCst)
-            } else {
-                phase_obs.load(Ordering::SeqCst)
-            };
-            let mut frame = Frame {
-                open: [true, false, false, false],
-                epochs: [1; 6],
-                markets: vec![market_obs.clone()],
-                ..Default::default()
-            };
-            match step {
-                0..=3 => {
-                    frame.read_utc = base_utc;
-                    frame.now_utc = base_utc;
-                    frame.heard_utc[Stream::Book as usize] = Some(base_utc);
-                    frame.confirmations = vec![(base_utc, Stream::Book as usize)];
-                    frame.seeds = vec![(
-                        base_utc,
-                        Stream::Book as usize,
-                        vec![seed_yes_obs.clone(), seed_no_obs.clone()],
-                    )];
-                }
-                4..=5 => {
-                    let t = base_utc + 1_000;
-                    frame.read_utc = t;
-                    frame.now_utc = t;
-                    frame.heard_utc[Stream::Book as usize] = Some(t);
-                    frame.confirmations = vec![(t, Stream::Book as usize)];
-                    frame.seeds = vec![(
-                        t,
-                        Stream::Book as usize,
-                        vec![seed_yes_obs.clone(), seed_no_obs.clone()],
-                    )];
-                }
-                6 => {
-                    let t = open_utc + 500;
-                    frame.read_utc = t;
-                    frame.now_utc = t;
-                    frame.heard_utc[Stream::Book as usize] = Some(t);
-                    frame.confirmations = vec![(t, Stream::Book as usize)];
-                    frame.changes = vec![(
-                        t,
-                        Stream::Book as usize,
-                        vec![
-                            FrameValue {
-                                source: Source::Kalshi,
-                                field: "buyable_ask",
-                                side: Some(Side::Yes),
-                                market: Some("KXBTC15M-REPLAY0".into()),
-                                value: Some(Decimal::parse("35").unwrap()),
-                                quantity: Some(Decimal::parse("10").unwrap()),
-                                identity: "yes-35".into(),
-                            },
-                            FrameValue {
-                                source: Source::Kalshi,
-                                field: "buyable_ask",
-                                side: Some(Side::No),
-                                market: Some("KXBTC15M-REPLAY0".into()),
-                                value: Some(Decimal::parse("65").unwrap()),
-                                quantity: Some(Decimal::parse("10").unwrap()),
-                                identity: "no-65".into(),
-                            },
-                        ],
-                    )];
-                }
-                _ => {
-                    let t = close_utc + 2_000;
-                    frame.read_utc = t;
-                    frame.now_utc = t;
-                    frame.heard_utc[Stream::Book as usize] = Some(t);
-                    frame.confirmations = vec![(t, Stream::Book as usize)];
-                    frame.results = vec![(
-                        "KXBTC15M-REPLAY0".into(),
-                        Side::Yes,
-                        close_utc,
-                        close_utc + 1_000,
-                    )];
-                    frame.rotated = true;
-                }
-            }
-            Some(frame)
-        });
+        let upstream = scripted_market(
+            Default::default(),
+            "KXBTC15M-REPLAY0",
+            base_utc,
+            base_utc + 2_000,
+            ("35", "65"),
+            Side::Yes,
+            phase.clone(),
+        );
 
         let entries = discover_strategies(&strats_dir, &settings_path).unwrap();
-        let stop_watch = stop.clone();
-        let phase_watch = phase.clone();
         let live_scorecard = run_arena_with_feed(
             &root.join("live-ws"),
             entries,
             &settings_path,
-            upstream,
-            stop,
+            &|_| upstream.clone(),
+            Arc::new(AtomicBool::new(false)),
             Some(recorder.frame_sink()),
-            Arc::new(|| None),
+            Arc::new(|_| None),
             None,
-            Some(Box::new(move |ctrl| {
-                thread::spawn(move || {
-                    let deadline = Instant::now() + Duration::from_secs(15);
-                    while Instant::now() < deadline {
-                        let sc = ctrl.scorecard();
-                        let settled = sc
-                            .strategies
-                            .iter()
-                            .any(|s| s.slug == "01-buyer" && s.wins == 1);
-                        if settled && phase_watch.load(Ordering::SeqCst) >= 8 {
-                            stop_watch.store(true, Ordering::SeqCst);
-                            ctrl.stop_all();
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(50));
-                    }
-                    stop_watch.store(true, Ordering::SeqCst);
-                    ctrl.stop_all();
-                });
-            })),
+            Some(run_script(vec![phase], 1)),
         )
         .unwrap();
 
@@ -1686,6 +1674,272 @@ mod tests {
         assert_eq!(replay.strategies[1].slug, "02-strict");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn two_series_share_one_arena_and_one_recording_without_mixing() {
+        let root = unique_temp_dir("two-series");
+        let strats_dir = root.join("strategies");
+        fs::create_dir_all(&strats_dir).unwrap();
+        let settings_path = root.join("settings.json");
+        fs::write(
+            &settings_path,
+            r#"{"quantity":"5","minimum_price":"1","maximum_price":"99","starting_balance":"1000","maximum_loss":"100","profit_target":null,"resume_next_day":true}"#,
+        )
+        .unwrap();
+        // Both rules hold for the other series' prices too, on the other side of the book.
+        for (slug, series, side) in [
+            ("btc", None, "yes"),
+            ("eth", Some("KXETH15M"), "no"),
+            ("hourly", Some("KXBTCD"), "yes"),
+        ] {
+            let mut strategy = json!({
+                "format": 2,
+                "name": slug,
+                "inputs": [{
+                    "id": "ask",
+                    "source": "kalshi",
+                    "instrument": "current_contract",
+                    "field": "buyable_ask",
+                    "unit": "contract_cents",
+                    "side": "selected_side"
+                }],
+                "purchase_options": [{
+                    "id": "buy",
+                    "side": { "type": "fixed", "side": side },
+                    "when": {
+                        "type": "compare",
+                        "left": { "reference": "ask" },
+                        "comparison": "less_than",
+                        "right": { "value": "40", "unit": "contract_cents" }
+                    }
+                }]
+            });
+            if let Some(series) = series {
+                strategy["series"] = series.into();
+            }
+            fs::write(
+                strats_dir.join(format!("{slug}.json")),
+                strategy.to_string(),
+            )
+            .unwrap();
+        }
+        // The hourly strategy is valid but cannot run yet, and does not stop the other two.
+        let entries = discover_strategies(&strats_dir, &settings_path).unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|e| (e.slug.as_str(), e.series.ticker))
+                .collect::<Vec<_>>(),
+            [("btc", "KXBTC15M"), ("eth", "KXETH15M")]
+        );
+
+        let recordings = root.join("recordings");
+        let recorder = TickRecorder::start(RecorderConfig {
+            dir: recordings.clone(),
+            max_total_bytes: 10 * 1024 * 1024,
+            max_segment_bytes: 1024 * 1024,
+            max_age: Duration::from_secs(3600),
+            queue_capacity: 512,
+        })
+        .unwrap();
+
+        // Different schedules, prices and outcomes: BTC opens YES 35 and YES wins, ETH opens five
+        // minutes later at NO 30 and YES wins.
+        let base_utc = unix_now_ms() as i64 - 1_500_000;
+        let opens = [base_utc + 2_000, base_utc + 302_000];
+        let phases = [(); 2].map(|_| Arc::new(AtomicUsize::new(0)));
+        let eth = MarketSeries::find("KXETH15M").unwrap();
+        let btc_feed = scripted_market(
+            Default::default(),
+            "KXBTC15M-TWO0",
+            base_utc,
+            opens[0],
+            ("35", "65"),
+            Side::Yes,
+            phases[0].clone(),
+        );
+        let eth_feed = scripted_market(
+            eth,
+            "KXETH15M-TWO0",
+            base_utc,
+            opens[1],
+            ("70", "30"),
+            Side::Yes,
+            phases[1].clone(),
+        );
+        let workspace = root.join("workspace");
+        let live = run_arena_with_feed(
+            &workspace,
+            entries,
+            &settings_path,
+            &|series| {
+                if series == eth {
+                    eth_feed.clone()
+                } else {
+                    btc_feed.clone()
+                }
+            },
+            Arc::new(AtomicBool::new(false)),
+            Some(recorder.frame_sink()),
+            Arc::new(|_| None),
+            None,
+            Some(run_script(phases.into(), 2)),
+        )
+        .unwrap();
+        recorder.flush_and_stop();
+
+        // Each strategy's own history holds only its own series' market, bought and settled there.
+        for (slug, series_id, market, open_utc, side, price, net_is_gain) in [
+            ("btc", "btc15m", "KXBTC15M-TWO0", opens[0], "yes", 35, true),
+            (
+                "eth",
+                "KXETH15M",
+                "KXETH15M-TWO0",
+                opens[1],
+                "no",
+                30,
+                false,
+            ),
+        ] {
+            let engine =
+                Engine::open(workspace.join(format!("arena/{slug}/session.sqlite"))).unwrap();
+            let rows = engine.paper_history(Some(1), None).unwrap().markets;
+            assert_eq!(rows.len(), 1, "{slug}");
+            let row = &rows[0];
+            assert_eq!(row.series_id, series_id);
+            assert_eq!(row.source_market_id, market);
+            assert_eq!(row.open_utc_ms, open_utc.to_string());
+            assert_eq!(row.side.as_deref(), Some(side));
+            assert_eq!(row.winning_side.as_deref(), Some("yes"));
+            let cost: i64 = row.cost.as_deref().unwrap().parse().unwrap();
+            assert_eq!(cost, 5 * price * 1_000_000, "{slug} paid its own ask");
+            let net: i64 = row.settled_net.as_deref().unwrap().parse().unwrap();
+            assert_eq!(net > 0, net_is_gain, "{slug} net {net}");
+        }
+
+        // The one tape holds both series, each frame naming only its own markets.
+        let (frames, info) = load_recording(&recordings).unwrap();
+        assert_eq!(info.skipped_corrupt_lines, 0);
+        for series in [<&MarketSeries>::default(), eth] {
+            assert!(frames.iter().any(|f| f.series == series));
+        }
+        for frame in &frames {
+            assert!(
+                frame
+                    .markets
+                    .iter()
+                    .all(|m| m.ticker.starts_with(frame.series.ticker))
+            );
+        }
+
+        let replay = replay_path(&strats_dir, &settings_path, &recordings).unwrap();
+        assert_eq!(replay.strategy_count, 2);
+        for live in &live.strategies {
+            let replayed = replay
+                .strategies
+                .iter()
+                .find(|s| s.slug == live.slug)
+                .unwrap();
+            assert_eq!(replayed.error, None);
+            assert_eq!(replayed.markets_seen, 1);
+            assert_eq!(replayed.filled_contracts, 5);
+            assert_eq!(
+                (replayed.wins, replayed.losses),
+                (live.wins, live.losses),
+                "{}",
+                live.slug
+            );
+            assert_eq!(replayed.settled_net_usd, live.settled_net_usd);
+            assert_eq!(replayed.total_fees_usd, live.total_fees_usd);
+            assert_eq!(replayed.ending_cash_usd, live.cash_usd);
+        }
+
+        // A tape without a strategy's series is an error for it, never the other series' prices.
+        let btc_only: Vec<Frame> = frames
+            .into_iter()
+            .filter(|f| f.series == <&MarketSeries>::default())
+            .collect();
+        let settings: Value = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+        let eth_json = fs::read_to_string(strats_dir.join("eth.json")).unwrap();
+        let (_, outcome) =
+            replay_strategy_json("eth", "eth", "eth.json", &eth_json, &settings, &btc_only);
+        assert!(
+            outcome
+                .report
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("series_not_recorded")
+        );
+        assert!(outcome.markets.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_recorded_frame_names_any_series_but_the_default() {
+        let eth = MarketSeries::find("KXETH15M").unwrap();
+        let wire = |series| {
+            serde_json::to_value(RecordedFrame::from_frame(&Frame {
+                series,
+                ..Default::default()
+            }))
+            .unwrap()
+        };
+        let read = |v: Value| {
+            serde_json::from_value::<RecordedFrame>(v)
+                .map_err(|e| e.to_string())
+                .and_then(RecordedFrame::into_frame)
+                .map(|f| f.series.ticker)
+        };
+        let btc = wire(Default::default());
+        assert_eq!((&btc["v"], btc.get("series")), (&json!(1), None));
+        assert_eq!(read(btc.clone()), Ok("KXBTC15M"));
+        let named = wire(eth);
+        assert_eq!(
+            (&named["v"], &named["series"]),
+            (&json!(2), &json!("KXETH15M"))
+        );
+        assert_eq!(read(named.clone()), Ok("KXETH15M"));
+        // A frame that does not say plainly which series it holds is never read as BTC.
+        let with = |mut frame: Value, key: &str, value: Value| {
+            frame[key] = value;
+            frame
+        };
+        for bad in [
+            with(btc, "series", json!("KXETH15M")),
+            with(named.clone(), "v", json!(1)),
+            with(named.clone(), "series", Value::Null),
+            with(named, "series", json!("KXDOGE15M")),
+        ] {
+            assert!(read(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn one_quiet_series_does_not_make_the_recorder_repeat_another() {
+        let dir = unique_temp_dir("quiet-series");
+        let recorder = TickRecorder::start(RecorderConfig {
+            dir: dir.clone(),
+            max_total_bytes: 1024 * 1024,
+            max_segment_bytes: 1024 * 1024,
+            max_age: Duration::from_secs(3600),
+            queue_capacity: 64,
+        })
+        .unwrap();
+        let eth = MarketSeries::find("KXETH15M").unwrap();
+        for at in 0..5 {
+            for (series, epoch) in [(<&MarketSeries>::default(), 1), (eth, 2)] {
+                recorder.record(&Frame {
+                    series,
+                    now_utc: at,
+                    epochs: [epoch; 6],
+                    ..Default::default()
+                });
+            }
+        }
+        assert_eq!(recorder.flush_and_stop().frames_written, 2);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -315,6 +315,7 @@ pub struct SourceState {
     owner: u64,
     requirements: Vec<SourceRequirement>,
     bindings: Vec<Bound>,
+    series: &'static strategy::MarketSeries,
     markets: Vec<Market>,
     connections: [Connection; 3],
     streams: [(u64, Subscription); 6],
@@ -342,6 +343,7 @@ impl SourceState {
             return Err(failure("resource_limit"));
         }
         Self::with_requirements(
+            strategy.series(),
             strategy.source_requirements(),
             markets,
             bindings,
@@ -349,7 +351,8 @@ impl SourceState {
         )
     }
     /// Fixed read-only catalog; no strategy, evaluator or capability authorization is created.
-    pub fn display() -> Result<Self, SourceFailure> {
+    pub fn display(series: &'static strategy::MarketSeries) -> Result<Self, SourceFailure> {
+        let asset = series.asset;
         let mut requirements = Vec::new();
         for field in ["bid", "buyable_ask", "last_trade"] {
             requirements.push(SourceRequirement {
@@ -369,7 +372,7 @@ impl SourceState {
                 source: Source::Kalshi,
                 instrument: "current_market".into(),
                 field: field.into(),
-                unit: RuleUnit::UsdPerBtc,
+                unit: asset.unit,
                 side: None,
                 startup_ms: 0,
                 implicit: false,
@@ -383,9 +386,9 @@ impl SourceState {
             requirements.push(SourceRequirement {
                 input_id: id.into(),
                 source,
-                instrument: "btc_usd".into(),
+                instrument: asset.instrument.into(),
                 field: field.into(),
-                unit: RuleUnit::UsdPerBtc,
+                unit: asset.unit,
                 side: None,
                 startup_ms: 0,
                 implicit: false,
@@ -393,7 +396,7 @@ impl SourceState {
         }
         let bindings: Vec<_> = requirements
             .iter()
-            .filter(|r| r.instrument == "btc_usd")
+            .filter(|r| r.is_underlying())
             .enumerate()
             .map(|(i, r)| BindingDescriptor {
                 binding_id: i as u32 + 1,
@@ -401,7 +404,7 @@ impl SourceState {
                 scope: BindingScope::Underlying,
             })
             .collect();
-        Self::with_requirements(requirements, &[], &bindings, &[])
+        Self::with_requirements(series, requirements, &[], &bindings, &[])
     }
     /// Observed paper monitors a verified exact opening while its required data warms up.
     pub(crate) fn wait_for_data_at_open(&mut self) {
@@ -414,10 +417,14 @@ impl SourceState {
                 && i128::from(m.descriptor.open_ms) == i128::from(at_ms)
         })
     }
+    pub fn series(&self) -> &'static strategy::MarketSeries {
+        self.series
+    }
     pub fn requirements(&self) -> &[SourceRequirement] {
         &self.requirements
     }
     fn with_requirements(
+        series: &'static strategy::MarketSeries,
         requirements: Vec<SourceRequirement>,
         markets: &[MarketDescriptor],
         bindings: &[BindingDescriptor],
@@ -430,6 +437,7 @@ impl SourceState {
             owner: NEXT_OWNER
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                 .map_err(|_| failure("resource_limit"))?,
+            series,
             requirements,
             bindings: Vec::new(),
             markets: Vec::new(),
@@ -780,7 +788,7 @@ impl SourceState {
                         };
                         let n = v.millionths();
                         if (u.unit == RuleUnit::ContractCents && !(0..=100_000_000).contains(&n))
-                            || (u.unit == RuleUnit::UsdPerBtc && n <= 0)
+                            || (u.unit.is_asset_price() && n <= 0)
                         {
                             let revoked = self.invalidate(
                                 Scope::Stream(stream),

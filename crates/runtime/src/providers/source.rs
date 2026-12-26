@@ -323,6 +323,7 @@ impl SourceWorker {
         let _initial_view_charge = memory.reserve(256 * 1024)?;
         let view = state.snapshot(0).map_err(|_| Failure::InvalidRequest)?;
         let requirements = state.requirements().to_vec();
+        let asset = state.series().asset;
         let tickers = view
             .markets
             .iter()
@@ -335,9 +336,9 @@ impl SourceWorker {
             schedule: watch::channel(None).0,
             _base_charge: Arc::new(base_charge),
             worker_signal: None,
-            kalshi: kalshi::Kalshi::new(memory.clone()),
-            coinbase: coinbase::Coinbase::default(),
-            kraken: kraken::Kraken::default(),
+            kalshi: kalshi::Kalshi::new(memory.clone(), asset),
+            coinbase: coinbase::Coinbase::new(asset),
+            kraken: kraken::Kraken::new(asset),
             memory,
             tickers,
             requirements,
@@ -385,6 +386,7 @@ impl SourceWorker {
         }
         let charge = self.memory.reserve(256 * 1024)?;
         Ok(SourceView {
+            series: self.state.series(),
             requirements: self.requirements.clone(),
             blocked: self.blocked,
             enabled: self.enabled,
@@ -1151,6 +1153,7 @@ impl SourceWorker {
     }
 }
 pub struct SourceView {
+    series: &'static MarketSeries,
     epoch_utc_ms: i64,
     blocked: [bool; 6],
     enabled: [bool; 4],
@@ -1494,10 +1497,7 @@ impl SourceView {
     }
     /// Recheck permissions at use, including a stop after this view was constructed.
     pub fn wire_snapshot(&self, now_ms: u64) -> serde_json::Value {
-        use metten_engine::{
-            sources::*,
-            strategy::{BindingScope, RuleUnit},
-        };
+        use metten_engine::{sources::*, strategy::BindingScope};
         use serde_json::json;
         let sources: Vec<_> = self.snapshot.sources.iter().map(|(source, state)| {
             let i = *source as usize;
@@ -1545,7 +1545,7 @@ impl SourceView {
                 b.reason.map(Unavailable::code)
             };
             json!({"id":b.binding.binding_id.to_string(), "source":source_name(b.requirement.source),
-                "field":b.requirement.field,"unit":match b.requirement.unit {RuleUnit::ContractCents=>"contract_cents",RuleUnit::UsdPerBtc=>"usd_per_btc",RuleUnit::Percent=>"percent"},
+                "field":b.requirement.field,"unit":b.requirement.unit,
                 "market_id":market,"side":side,"value":b.value.map(|v|v.to_string()),"identity":b.provider_identity,
                 "provider_time_utc":b.provider_time_utc,"age_ms":b.age_ms.map(|age|age.saturating_add(now_ms.saturating_sub(self.snapshot.at_ms)).to_string()),
                 "generation":b.generation.to_string(),"usable":permitted && market_unexpired && b.usable && now_ms < b.valid_until_ms,
@@ -1611,7 +1611,7 @@ impl SourceView {
                             sequence,
                             block,
                         } => {
-                            json!({"kind":"trade","sid":sid.map(|v|v.to_string()),"sending_ts_ms":sending_ts_ms.map(|v|v.to_string()),"quantity_unit":if source==0 {"contracts"}else{"btc"},"quantity":quantity,"direction":direction,"role":role,"sequence":sequence.map(|v|v.to_string()),"block":block})
+                            json!({"kind":"trade","sid":sid.map(|v|v.to_string()),"sending_ts_ms":sending_ts_ms.map(|v|v.to_string()),"quantity_unit":if source==0 {"contracts".to_owned()}else{self.series.asset.symbol.to_lowercase()},"quantity":quantity,"direction":direction,"role":role,"sequence":sequence.map(|v|v.to_string()),"block":block})
                         }
                         wire::Details::Brti {
                             sid,
@@ -1622,7 +1622,7 @@ impl SourceView {
                             final_minute,
                         } => {
                             let average = |a: &Option<wire::Average>| {
-                                a.as_ref().map(|a|json!({"value":a.value,"unit":"usd_per_btc","count":a.count.to_string(),"start":a.start.map(|v|v.to_string()),"end_exclusive":a.end_exclusive.map(|v|v.to_string()),"reference_usable":false}))
+                                a.as_ref().map(|a|json!({"value":a.value,"unit":self.series.asset.unit,"count":a.count.to_string(),"start":a.start.map(|v|v.to_string()),"end_exclusive":a.end_exclusive.map(|v|v.to_string()),"reference_usable":false}))
                             };
                             json!({"kind":"brti","sid":sid.to_string(),"sequence":sequence.to_string(),"received_at":received_at.map(|v|v.to_string()),"sending_ts_ms":sending_ts_ms.map(|v|v.to_string()),"trailing":average(trailing),"provisional_final_minute":average(final_minute)})
                         }
@@ -1744,6 +1744,7 @@ impl SourceView {
         };
         let deferred = |paper: &mut Paper| -> Result<crate::paper::Frame, Failure> {
             let mut frame = crate::paper::Frame {
+                series: self.series,
                 deferred: true,
                 ..Default::default()
             };
@@ -1876,6 +1877,7 @@ impl SourceView {
             }
         }
         let mut frame = crate::paper::Frame {
+            series: self.series,
             read_utc,
             now_utc: utc(now),
             open: [
@@ -2674,11 +2676,7 @@ impl SourceWorker {
                     .max()
                     .unwrap_or(0);
                 let mut bindings = Vec::new();
-                for requirement in self
-                    .requirements
-                    .iter()
-                    .filter(|r| r.instrument != "btc_usd")
-                {
+                for requirement in self.requirements.iter().filter(|r| !r.is_underlying()) {
                     use metten_engine::strategy::{BindingDescriptor, Side, SourceSide};
                     let scopes = if requirement.instrument == "current_market" {
                         vec![BindingScope::Market {
@@ -3345,9 +3343,13 @@ impl Coordinator {
 }
 
 impl SourceWorker {
-    pub fn prepare_display(memory: memory::Memory) -> Result<Self, Failure> {
+    pub fn prepare_display(
+        memory: memory::Memory,
+        series: &'static MarketSeries,
+    ) -> Result<Self, Failure> {
         let mut source = Self::new(
-            metten_engine::sources::SourceState::display().map_err(|_| Failure::InvalidRequest)?,
+            metten_engine::sources::SourceState::display(series)
+                .map_err(|_| Failure::InvalidRequest)?,
             memory,
         )?;
         source.enabled = [false; 4];
@@ -3376,7 +3378,7 @@ impl SourceWorker {
         let count: usize = requirements
             .iter()
             .map(|r| {
-                if r.instrument == "btc_usd" {
+                if r.is_underlying() {
                     1
                 } else {
                     markets.len()
@@ -3393,7 +3395,7 @@ impl SourceWorker {
         }
         let mut bindings = Vec::with_capacity(count);
         for requirement in requirements {
-            if requirement.instrument == "btc_usd" {
+            if requirement.is_underlying() {
                 bindings.push(BindingDescriptor {
                     binding_id: bindings.len() as u32 + 1,
                     input_id: requirement.input_id,
@@ -3819,7 +3821,8 @@ mod tests {
     use super::*;
     #[test]
     fn a_new_result_page_is_not_already_tried() {
-        let worker = SourceWorker::prepare_display(memory::Memory::default()).unwrap();
+        let worker =
+            SourceWorker::prepare_display(memory::Memory::default(), Default::default()).unwrap();
         let frame = worker
             .snapshot(0)
             .unwrap()
@@ -4509,7 +4512,7 @@ mod tests {
     fn metadata_reference_receipts_are_not_backdated() {
         use metten_engine::sources::Stream;
         let mut worker = SourceWorker::new(
-            metten_engine::sources::SourceState::display().unwrap(),
+            metten_engine::sources::SourceState::display(Default::default()).unwrap(),
             memory::Memory::default(),
         )
         .unwrap();
@@ -4581,7 +4584,8 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let transport = transport::Transport::controlled(listener.local_addr().unwrap());
-        let mut worker = SourceWorker::prepare_display(transport.memory().clone()).unwrap();
+        let mut worker =
+            SourceWorker::prepare_display(transport.memory().clone(), Default::default()).unwrap();
         worker.epoch_utc_ms -= worker.epoch_utc_ms % 1000;
         let expected = worker.epoch_utc_ms - 60_000;
         let wanted = ("KXBTC15M-OLD".to_owned(), expected);
@@ -4749,7 +4753,8 @@ mod tests {
         let transport = Arc::new(transport::Transport::controlled(
             listener.local_addr().unwrap(),
         ));
-        let mut worker = SourceWorker::prepare_display(transport.memory().clone()).unwrap();
+        let mut worker =
+            SourceWorker::prepare_display(transport.memory().clone(), Default::default()).unwrap();
         worker.epoch_utc_ms -= worker.epoch_utc_ms % 1000;
         let epoch = worker.epoch_utc_ms;
         let clock = (worker.epoch, epoch);
@@ -4875,7 +4880,8 @@ mod tests {
             }
             paths
         });
-        let worker = SourceWorker::prepare_display(transport.memory().clone()).unwrap();
+        let worker =
+            SourceWorker::prepare_display(transport.memory().clone(), Default::default()).unwrap();
         let clock = (worker.epoch, worker.epoch_utc_ms);
         let mut owner = Coordinator::new();
         let handle = owner.start_sources(worker).unwrap();
@@ -4937,7 +4943,8 @@ mod tests {
     #[tokio::test]
     async fn reconnect_publishes_its_clock_before_capturing_the_open_notice() {
         use metten_engine::sources::{Connection, Stream};
-        let mut worker = SourceWorker::prepare_display(memory::Memory::default()).unwrap();
+        let mut worker =
+            SourceWorker::prepare_display(memory::Memory::default(), Default::default()).unwrap();
         worker.epoch_utc_ms -= 65_000;
         let mut owner = Coordinator::new();
         let handle = owner.start_sources(worker).unwrap();
@@ -5034,7 +5041,8 @@ mod tests {
         let transport = Arc::new(transport::Transport::controlled(
             listener.local_addr().unwrap(),
         ));
-        let mut worker = SourceWorker::prepare_display(transport.memory().clone()).unwrap();
+        let mut worker =
+            SourceWorker::prepare_display(transport.memory().clone(), Default::default()).unwrap();
         // Whole seconds: Kalshi's times carry no milliseconds.
         worker.epoch_utc_ms -= worker.epoch_utc_ms % 1000;
         if stale_anchor {

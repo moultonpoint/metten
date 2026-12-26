@@ -55,6 +55,8 @@ fn rule_error(path: &str, code: &'static str) -> RuleError {
             }
             "cycle" => "References must form an acyclic dependency graph.",
             "unknown" => "This object contains an unsupported field.",
+            "unknown_series" => "This Kalshi series is not supported.",
+            "series_mismatch" => "This input belongs to a different asset than the strategy's series.",
             _ => "Rule is outside the supported contract.",
         },
         accepted_form: match code {
@@ -64,6 +66,9 @@ fn rule_error(path: &str, code: &'static str) -> RuleError {
             }
             "incompatible_units" => {
                 "Use operands with the same physical quantity, unit and compatible instrument identity."
+            }
+            "series_mismatch" => {
+                "Use the series' own asset: instrument, unit and index source must all name it."
             }
             "unknown" => {
                 "Remove unsupported fields; use only the documented fields for this object."
@@ -77,7 +82,106 @@ fn rule_error(path: &str, code: &'static str) -> RuleError {
 pub enum RuleUnit {
     ContractCents,
     UsdPerBtc,
+    UsdPerEth,
+    UsdPerSol,
     Percent,
+}
+impl RuleUnit {
+    /// A dollar price for one asset; always positive.
+    pub fn is_asset_price(self) -> bool {
+        ASSETS.iter().any(|a| a.unit == self)
+    }
+}
+
+/// One asset supported series settle on, and the only names its inputs may use.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Asset {
+    pub symbol: &'static str,
+    pub instrument: &'static str,
+    pub unit: RuleUnit,
+    /// The CF Benchmarks index ID Kalshi publishes; in lowercase, the input `source` naming it.
+    pub index_id: &'static str,
+}
+static BTC: Asset = Asset {
+    symbol: "BTC",
+    instrument: "btc_usd",
+    unit: RuleUnit::UsdPerBtc,
+    index_id: "BRTI",
+};
+static ETH: Asset = Asset {
+    symbol: "ETH",
+    instrument: "eth_usd",
+    unit: RuleUnit::UsdPerEth,
+    index_id: "ETHUSD_RTI",
+};
+static SOL: Asset = Asset {
+    symbol: "SOL",
+    instrument: "sol_usd",
+    unit: RuleUnit::UsdPerSol,
+    index_id: "SOLUSD_RTI",
+};
+static ASSETS: [&Asset; 3] = [&BTC, &ETH, &SOL];
+
+/// One supported Kalshi series: the asset its markets settle on and how long each is open.
+#[derive(Debug, PartialEq, Eq)]
+pub struct MarketSeries {
+    pub ticker: &'static str,
+    /// The `series_id` saved with this series' markets. BTC 15m keeps the one its history has.
+    pub record_id: &'static str,
+    pub asset: &'static Asset,
+    pub window_seconds: u32,
+}
+const FIFTEEN_MINUTES: u32 = 900;
+const fn series(
+    ticker: &'static str,
+    record_id: &'static str,
+    asset: &'static Asset,
+    window_seconds: u32,
+) -> MarketSeries {
+    MarketSeries {
+        ticker,
+        record_id,
+        asset,
+        window_seconds,
+    }
+}
+/// The first is the default. One new entry here adds a series on a supported asset.
+static SERIES: [MarketSeries; 6] = [
+    series("KXBTC15M", "btc15m", &BTC, FIFTEEN_MINUTES),
+    series("KXETH15M", "KXETH15M", &ETH, FIFTEEN_MINUTES),
+    series("KXSOL15M", "KXSOL15M", &SOL, FIFTEEN_MINUTES),
+    series("KXBTCD", "KXBTCD", &BTC, 3600),
+    series("KXETHD", "KXETHD", &ETH, 3600),
+    series("KXSOLD", "KXSOLD", &SOL, 3600),
+];
+impl MarketSeries {
+    pub fn find(ticker: &str) -> Option<&'static Self> {
+        SERIES.iter().find(|s| s.ticker == ticker)
+    }
+    /// Why no strategy on this series can run yet, or None when it can.
+    /// shortcut: hourly series only validate; running one needs a declared rule for choosing
+    /// among its many strikes, and a workspace schema that accepts one-hour markets.
+    pub fn run_refusal(&self) -> Option<&'static str> {
+        (self.window_seconds != FIFTEEN_MINUTES).then_some(
+            "Hourly series list many strikes per hour, and Metten has no rule yet for choosing which one to trade. This strategy can be validated but not run.",
+        )
+    }
+    fn window(&self) -> Interval {
+        Interval {
+            start_seconds: 0,
+            end_seconds: self.window_seconds,
+        }
+    }
+}
+/// The series a strategy trades when it declares none.
+impl Default for &'static MarketSeries {
+    fn default() -> Self {
+        &SERIES[0]
+    }
+}
+/// Whether an input is the asset itself, shared by every market, not one market's or contract's.
+pub(crate) fn is_underlying(instrument: &str) -> bool {
+    ASSETS.iter().any(|a| a.instrument == instrument)
 }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
@@ -224,20 +328,11 @@ struct Interval {
     start_seconds: u32,
     end_seconds: u32,
 }
-impl Default for Interval {
-    fn default() -> Self {
-        Self {
-            start_seconds: 0,
-            end_seconds: 900,
-        }
-    }
-}
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CheckpointSpec {
     id: String,
     when: Predicate,
-    #[serde(default)]
     during: Interval,
     remember_side: Option<Selector>,
 }
@@ -246,7 +341,6 @@ struct CheckpointSpec {
 struct OptionSpec {
     id: String,
     when: Predicate,
-    #[serde(default)]
     during: Interval,
     options: Option<Vec<OptionSpec>>,
     side: Option<Selector>,
@@ -254,6 +348,9 @@ struct OptionSpec {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
+    /// Read from the document before the rest, which depends on it.
+    #[serde(skip)]
+    series: &'static MarketSeries,
     format: u32,
     name: String,
     inputs: Vec<InputSpec>,
@@ -425,6 +522,17 @@ pub struct SourceRequirement {
     pub startup_ms: u64,
     pub implicit: bool,
 }
+impl SourceRequirement {
+    /// Whether this input is the asset itself, not one market's or contract's.
+    pub fn is_underlying(&self) -> bool {
+        is_underlying(&self.instrument)
+    }
+    /// The CF Benchmarks index this input reads, when it reads one.
+    pub fn index_id(&self) -> Option<&'static str> {
+        let asset = ASSETS.iter().find(|a| a.instrument == self.instrument)?;
+        (self.source == Source::Brti).then_some(asset.index_id)
+    }
+}
 struct InputIdentity {
     source: Source,
     instrument: &'static str,
@@ -495,6 +603,9 @@ impl ValidatedStrategy {
     pub fn explanation(&self) -> &str {
         &self.explanation
     }
+    pub fn series(&self) -> &'static MarketSeries {
+        self.document.series
+    }
     pub fn requirements(&self) -> &Requirements {
         &self.requirements
     }
@@ -526,10 +637,10 @@ impl ValidatedStrategy {
                 input_id: i.id.clone(),
                 source: match i.source.as_str() {
                     "kalshi" => Source::Kalshi,
-                    "brti" => Source::Brti,
                     "coinbase" => Source::Coinbase,
                     "kraken" => Source::Kraken,
-                    _ => unreachable!("validated binding"),
+                    // Validated: the only other source is the asset's own index.
+                    _ => Source::Brti,
                 },
                 instrument: i.instrument.clone(),
                 field: i.field.clone(),
@@ -596,8 +707,29 @@ impl ValidatedStrategy {
                 "malformed"
             })
         })?;
-        validate_shape(&strict.0, "document", "$")?;
-        let document: Document = serde_json::from_value(strict.0).map_err(|_| err("malformed"))?;
+        let mut value = strict.0;
+        validate_shape(&value, "document", "$")?;
+        let declared = value.as_object_mut().and_then(|o| o.remove("series"));
+        let series = match &declared {
+            None => <&MarketSeries>::default(),
+            Some(ticker) => ticker
+                .as_str()
+                .and_then(MarketSeries::find)
+                .ok_or_else(|| {
+                    let mut error = rule_error("$.series", "unknown_series");
+                    error.accepted_form = format!(
+                        "Use one of {}, or omit series for {}.",
+                        SERIES.each_ref().map(|s| s.ticker).join(", "),
+                        <&MarketSeries>::default().ticker
+                    )
+                    .into();
+                    error
+                })?,
+        };
+        fill_during(value.get_mut("checkpoints"), series);
+        fill_during(value.get_mut("purchase_options"), series);
+        let mut document: Document = serde_json::from_value(value).map_err(|_| err("malformed"))?;
+        document.series = series;
         if document.format != 2 {
             return Err(rule_error("$.format", "unsupported_format"));
         }
@@ -619,38 +751,16 @@ impl ValidatedStrategy {
         for (i, input) in document.inputs.iter().enumerate() {
             let p = format!("$.inputs[{i}]");
             check_id(&input.id, &mut ids, &p)?;
-            let valid = matches!(
-                (
-                    input.source.as_str(),
-                    input.instrument.as_str(),
-                    input.field.as_str(),
-                    input.unit,
-                    input.side.as_deref(),
-                ),
-                (
-                    "kalshi",
-                    "current_contract",
-                    "buyable_ask" | "bid" | "last_trade",
-                    RuleUnit::ContractCents,
-                    Some("yes" | "no" | "selected_side"),
-                ) | ("brti", "btc_usd", "index_value", RuleUnit::UsdPerBtc, None)
-                    | (
-                        "coinbase" | "kraken",
-                        "btc_usd",
-                        "last_trade",
-                        RuleUnit::UsdPerBtc,
-                        None
-                    )
-                    | (
-                        "kalshi",
-                        "current_market",
-                        "opening_reference" | "settlement_reference",
-                        RuleUnit::UsdPerBtc,
-                        None,
-                    )
-            );
-            if !valid {
-                return Err(rule_error(&p, "unsupported_binding"));
+            if !binding_supported(input, series.asset) {
+                let other = ASSETS.iter().any(|a| binding_supported(input, a));
+                return Err(rule_error(
+                    &p,
+                    if other {
+                        "series_mismatch"
+                    } else {
+                        "unsupported_binding"
+                    },
+                ));
             }
         }
         for (i, m) in document.measurements.iter().enumerate() {
@@ -755,7 +865,7 @@ impl ValidatedStrategy {
         for (i, o) in document.purchase_options.iter().enumerate() {
             validate_option(
                 o,
-                Interval::default(),
+                series.window(),
                 0,
                 &format!("$.purchase_options[{i}]"),
                 &document,
@@ -769,7 +879,7 @@ impl ValidatedStrategy {
         for (i, o) in document.purchase_options.iter().enumerate() {
             option_selector_reachability(
                 o,
-                Interval::default(),
+                series.window(),
                 &[],
                 &format!("$.purchase_options[{i}]"),
                 &document,
@@ -792,7 +902,7 @@ impl ValidatedStrategy {
                     unit: input.unit,
                     dependencies: 1u32 << i,
                     horizons: [0; 32],
-                    market: input.instrument != "btc_usd",
+                    market: !is_underlying(&input.instrument),
                     selected: input.side.as_deref() == Some("selected_side"),
                 },
             );
@@ -859,7 +969,7 @@ impl ValidatedStrategy {
             per_market_bytes,
             implicit_buyable_asks,
         };
-        let explanation = explain(&document, &requirements);
+        let explanation = explain(&document, &requirements, declared.is_some());
         if explanation.len() > 128 * 1024 {
             return Err(err("resource_limit"));
         }
@@ -878,6 +988,45 @@ impl ValidatedStrategy {
             requirements,
             explanation,
         })
+    }
+}
+fn binding_supported(input: &InputSpec, asset: &Asset) -> bool {
+    match (
+        input.source.as_str(),
+        input.instrument.as_str(),
+        input.field.as_str(),
+        input.side.as_deref(),
+    ) {
+        (
+            "kalshi",
+            "current_contract",
+            "buyable_ask" | "bid" | "last_trade",
+            Some("yes" | "no" | "selected_side"),
+        ) => input.unit == RuleUnit::ContractCents,
+        ("kalshi", "current_market", "opening_reference" | "settlement_reference", None) => {
+            input.unit == asset.unit
+        }
+        ("coinbase" | "kraken", instrument, "last_trade", None) => {
+            instrument == asset.instrument && input.unit == asset.unit
+        }
+        (source, instrument, "index_value", None) => {
+            source == asset.index_id.to_ascii_lowercase()
+                && instrument == asset.instrument
+                && input.unit == asset.unit
+        }
+        _ => false,
+    }
+}
+/// An omitted `during` covers the series' whole window.
+fn fill_during(entries: Option<&mut serde_json::Value>, series: &MarketSeries) {
+    let entries = entries.and_then(serde_json::Value::as_array_mut);
+    for entry in entries.into_iter().flatten() {
+        if let Some(entry) = entry.as_object_mut() {
+            entry.entry("during").or_insert_with(
+                || serde_json::json!({"start_seconds": 0, "end_seconds": series.window_seconds}),
+            );
+            fill_during(entry.get_mut("options"), series);
+        }
     }
 }
 fn check_id(id: &str, ids: &mut BTreeSet<String>, p: &str) -> Result<(), RuleError> {
@@ -1031,8 +1180,13 @@ fn source_horizons(
     }
     Ok(())
 }
-fn interval(i: Interval, parent: Interval, p: &str) -> Result<Interval, RuleError> {
-    if i.start_seconds >= i.end_seconds || i.end_seconds > 900 {
+fn interval(
+    i: Interval,
+    parent: Interval,
+    series: &MarketSeries,
+    p: &str,
+) -> Result<Interval, RuleError> {
+    if i.start_seconds >= i.end_seconds || i.end_seconds > series.window_seconds {
         return Err(rule_error(p, "interval"));
     }
     let x = Interval {
@@ -1240,7 +1394,7 @@ fn checkpoint_earliest(
     if let Some(s) = &c.remember_side {
         selector_valid(s, d, &p)?;
     }
-    let window = interval(c.during, Interval::default(), &p)?;
+    let window = interval(c.during, d.series.window(), d.series, &p)?;
     let earliest = predicate_bound(
         &c.when,
         d,
@@ -1279,7 +1433,7 @@ fn validate_option(
     if depth >= 8 {
         return Err(rule_error(p, "resource_limit"));
     }
-    let w = interval(o.during, parent, p)?;
+    let w = interval(o.during, parent, d.series, p)?;
     predicate_bound(
         &o.when,
         d,
@@ -1327,7 +1481,7 @@ fn option_selector_reachability(
     resolved: &Resolved,
     cp: &std::collections::BTreeMap<String, u64>,
 ) -> Result<(), RuleError> {
-    let window = interval(o.during, parent, path)?;
+    let window = interval(o.during, parent, d.series, path)?;
     let mut conditions = ancestors.to_vec();
     conditions.push((&o.when, window, path.into()));
     if let Some(children) = &o.options {
@@ -1442,11 +1596,21 @@ fn explain_condition(c: &Predicate) -> String {
 fn explain_selector(s: &Selector) -> String {
     match s {Selector::Fixed{side}=>format!("fixed {side:?}"),Selector::CheckpointSide{checkpoint,relation}=>format!("the {} side of {checkpoint}",if matches!(relation,RuleRelation::Same){"same"}else{"opposite"}),Selector::UniqueSide=>"exactly one qualifying side with the other false; both true is ambiguous and either unavailable prevents selection".into()}
 }
-fn explain(d: &Document, r: &Requirements) -> String {
+fn explain(d: &Document, r: &Requirements, series_declared: bool) -> String {
     let mut s = format!(
         "{} — metten_rules_2. Calculations use six decimal places and one-millisecond time steps. Each named calculation rounds to nearest with ties to even. Source access is unverified.\n",
         d.name
     );
+    if series_declared {
+        let MarketSeries { ticker, asset, .. } = d.series;
+        s.push_str(&format!(
+            "Series {ticker}: Kalshi {} markets of {} minutes each. Every price, index and reference input is {} and no other asset.\n",
+            asset.symbol, d.series.window_seconds / 60, asset.symbol
+        ));
+        if let Some(reason) = d.series.run_refusal() {
+            s.push_str(&format!("{reason}\n"));
+        }
+    }
     for i in &d.inputs {
         s.push_str(&format!(
             "{}: {} {} {}, {:?}, side {:?}. Required post-Go history {} milliseconds.\n",
@@ -2414,7 +2578,12 @@ fn condition_plans(strategy: &ValidatedStrategy) -> Vec<ConditionPlan> {
         });
     }
     for o in &strategy.document.purchase_options {
-        options(o, Interval::default(), &mut Vec::new(), &mut out);
+        options(
+            o,
+            strategy.document.series.window(),
+            &mut Vec::new(),
+            &mut out,
+        );
     }
     out
 }
@@ -5353,7 +5522,7 @@ pub(crate) fn validate_binding_scope(
 ) -> Result<(), EvidenceError> {
     validate_binding_text(b)?;
     match (&b.scope, instrument, side) {
-        (BindingScope::Underlying, "btc_usd", None) => (),
+        (BindingScope::Underlying, i, None) if is_underlying(i) => (),
         (BindingScope::Market { market_id }, "current_market", None)
             if markets
                 .iter()
@@ -5687,7 +5856,7 @@ fn validate_shape(v: &serde_json::Value, kind: &str, p: &str) -> Result<(), Rule
     let (required, optional): (&[&str], &[&str]) = match kind {
         "document" => (
             &["format", "name", "inputs", "purchase_options"],
-            &["measurements", "checkpoints"],
+            &["series", "measurements", "checkpoints"],
         ),
         "input" => (&["id", "source", "instrument", "field", "unit"], &["side"]),
         "value" if object.contains_key("reference") => (&["reference"], &[]),

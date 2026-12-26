@@ -9,7 +9,7 @@ use crate::{
 use metten_engine::{
     Engine, ValidatedStrategy,
     paper::{Control, MarketReceipt, RunSummary},
-    strategy,
+    strategy::{self, MarketSeries},
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -381,12 +381,37 @@ impl WorkspaceLock {
 /// file and any non-strategy JSON helpers (such as `*-settings*.json` or `*-scenario*.json`).
 /// Invalid strategy files are logged and skipped instead of aborting valid strategies in the
 /// folder; returns `Err` only if zero valid strategies are found.
+/// A valid strategy whose series cannot run yet is skipped the same way.
 pub fn discover_strategies(dir: &Path, settings_path: &Path) -> Result<Vec<StrategyEntry>, String> {
-    let (entries, warnings) = ledger::discover_strategies_with_warnings(dir, Some(settings_path))?;
-    for warning in warnings {
+    let (mut entries, mut warnings) =
+        ledger::discover_strategies_with_warnings(dir, Some(settings_path))?;
+    entries.retain(|entry| {
+        let refusal = entry.series.run_refusal();
+        warnings.extend(refusal.map(|why| format!("skipped {}: {why}", entry.path.display())));
+        refusal.is_none()
+    });
+    for warning in &warnings {
         eprintln!("warning: {warning}");
     }
+    if entries.is_empty() {
+        return Err(format!(
+            "no strategy in {} can run ({})",
+            dir.display(),
+            warnings.join("; ")
+        ));
+    }
     Ok(entries)
+}
+
+/// Each series the entries trade, once.
+fn series_of(entries: &[StrategyEntry]) -> Vec<&'static MarketSeries> {
+    let mut all: Vec<&'static MarketSeries> = Vec::new();
+    for entry in entries {
+        if !all.contains(&entry.series) {
+            all.push(entry.series);
+        }
+    }
+    all
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -659,14 +684,14 @@ impl ArenaControl {
     }
 }
 
-/// Runs multiple validated strategies in parallel on ONE shared `Observe` feed (used by both live
-/// `SourceFeed` containers and controlled multi-strategy arena tests).
+/// Runs multiple validated strategies in parallel, each on its own series' shared feed (used by
+/// both live `SourceFeed` containers and controlled multi-strategy arena tests).
 #[allow(clippy::too_many_arguments)]
 pub fn run_arena_with_feed(
     workspace: &Path,
     entries: Vec<StrategyEntry>,
     settings_path: &Path,
-    upstream: Observe,
+    upstream: &dyn Fn(&'static MarketSeries) -> Observe,
     stop_signal: Arc<AtomicBool>,
     frame_sink: Option<FrameSink>,
     access_refused: Arc<dyn Fn() -> Option<String> + Send + Sync>,
@@ -687,14 +712,15 @@ pub fn run_arena_with_feed(
     )
 }
 
-type SourceReconnectFn = Arc<dyn Fn(strategy::Source) -> Result<(), String> + Send + Sync>;
+type SourceReconnectFn =
+    Arc<dyn Fn(&'static MarketSeries, strategy::Source) -> Result<(), String> + Send + Sync>;
 
 #[allow(clippy::too_many_arguments)]
 fn run_arena_inner(
     workspace: &Path,
     entries: Vec<StrategyEntry>,
     settings_path: &Path,
-    upstream: Observe,
+    upstream: &dyn Fn(&'static MarketSeries) -> Observe,
     stop_signal: Arc<AtomicBool>,
     frame_sink: Option<FrameSink>,
     access_refused: Arc<dyn Fn() -> Option<String> + Send + Sync>,
@@ -708,17 +734,6 @@ fn run_arena_inner(
         && e.kind() != std::io::ErrorKind::NotFound
     {
         return Err(format!("cannot remove {}: {e}", stop_file.display()));
-    }
-
-    let mut union_streams = if frame_sink.is_some() {
-        [true; 6]
-    } else {
-        [false; 6]
-    };
-    for entry in &entries {
-        for i in 0..6 {
-            union_streams[i] |= entry.streams[i];
-        }
     }
 
     // Open each strategy's isolated SQLite workspace up front so any storage failure aborts cleanly.
@@ -743,7 +758,18 @@ fn run_arena_inner(
         callback(control.clone());
     }
 
-    let hub = FeedHub::start_with_sink(upstream, union_streams, frame_sink);
+    // One hub per series: its frames reach only the strategies trading that series.
+    let mut hubs = BTreeMap::new();
+    for series in series_of(&entries) {
+        let mut union_streams = [frame_sink.is_some(); 6];
+        for entry in entries.iter().filter(|e| e.series == series) {
+            for (read, needed) in union_streams.iter_mut().zip(entry.streams) {
+                *read |= needed;
+            }
+        }
+        let hub = FeedHub::start_with_sink(upstream(series), union_streams, frame_sink.clone());
+        hubs.insert(series.ticker, hub);
+    }
 
     // Watch the root stop file so `touch <workspace>/stop-after-market` stops all arena runners.
     let watcher_stop = stop_signal.clone();
@@ -771,7 +797,7 @@ fn run_arena_inner(
         .zip(workspaces)
         .enumerate()
     {
-        let observe = hub.subscribe();
+        let observe = hubs[entry.series.ticker].subscribe();
         let settings = settings_path.to_path_buf();
         let stop = stop_signal.clone();
         let refused = access_refused.clone();
@@ -790,8 +816,8 @@ fn run_arena_inner(
                     &engine_res,
                     &files,
                     &stop,
-                    &mut |source| match &reconnect {
-                        Some(cb) => cb(source),
+                    &mut |series, source| match &reconnect {
+                        Some(cb) => cb(series, source),
                         None => Ok(()),
                     },
                     &|| refused(),
@@ -817,7 +843,9 @@ fn run_arena_inner(
     }
     watcher_done.store(true, Ordering::SeqCst);
     let _ = watcher.join();
-    hub.stop();
+    for hub in hubs.values() {
+        hub.stop();
+    }
 
     let scorecard = control.scorecard();
     let scorecard_path = workspace.join("arena-scorecard.json");
@@ -830,7 +858,8 @@ fn run_arena_inner(
     Ok(scorecard)
 }
 
-/// Runs a live observed Strategy Arena using a single shared `SourceFeed` connection.
+/// Runs a live observed Strategy Arena on one shared `SourceFeed`, connecting every series its
+/// strategies trade.
 pub fn run_live_arena(
     workspace: &Path,
     strategies_dir: &Path,
@@ -841,43 +870,47 @@ pub fn run_live_arena(
     on_ready: Option<Box<dyn FnOnce(Arc<ArenaControl>) + Send>>,
 ) -> Result<ArenaScorecard, String> {
     let entries = discover_strategies(strategies_dir, settings_path)?;
-    let mut required_sources = Vec::new();
-    for entry in &entries {
-        for source in &entry.sources {
-            if !required_sources.contains(source) {
-                required_sources.push(*source);
+    for series in series_of(&entries) {
+        let mut required_sources = Vec::new();
+        for entry in entries.iter().filter(|e| e.series == series) {
+            for source in &entry.sources {
+                if !required_sources.contains(source) {
+                    required_sources.push(*source);
+                }
+            }
+        }
+        for source in &required_sources {
+            feed.connect_source(series, *source)?;
+        }
+        // When recording ticks, connect all remaining public/auxiliary feeds best-effort so future
+        // strategies using the index, Coinbase, or Kraken can replay against the captured tape.
+        if frame_sink.is_some() {
+            for extra in [
+                strategy::Source::Brti,
+                strategy::Source::Coinbase,
+                strategy::Source::Kraken,
+            ] {
+                if !required_sources.contains(&extra)
+                    && let Err(err) = feed.connect_source(series, extra)
+                {
+                    eprintln!(
+                        "warning: recording auxiliary {} feed {extra:?} skipped: {err}",
+                        series.ticker
+                    );
+                }
             }
         }
     }
-    for source in &required_sources {
-        feed.connect_source(*source)?;
-    }
-    // When recording ticks, connect all remaining public/auxiliary feeds best-effort so future
-    // strategies using BRTI, Coinbase, or Kraken can replay against the captured tape.
-    if frame_sink.is_some() {
-        for extra in [
-            strategy::Source::Brti,
-            strategy::Source::Coinbase,
-            strategy::Source::Kraken,
-        ] {
-            if !required_sources.contains(&extra)
-                && let Err(err) = feed.connect_source(extra)
-            {
-                eprintln!("warning: recording auxiliary feed {extra:?} skipped: {err}");
-            }
-        }
-    }
-    let upstream = feed.observe();
     let refused = feed.access_refused_fn();
     let snapshot_fn = feed.snapshot_fn();
     let reconnect_feed = feed.clone();
     let reconnect: SourceReconnectFn =
-        Arc::new(move |source| reconnect_feed.connect_source(source));
+        Arc::new(move |series, source| reconnect_feed.connect_source(series, source));
     run_arena_inner(
         workspace,
         entries,
         settings_path,
-        upstream,
+        &|series| feed.observe(series),
         stop_signal,
         frame_sink,
         refused,
@@ -1260,7 +1293,7 @@ mod tests {
                 workspace,
                 entries.clone(),
                 &settings_path,
-                upstream,
+                &|_| upstream.clone(),
                 stop_signal,
                 None,
                 Arc::new(|| None),

@@ -2083,7 +2083,7 @@ fn changed_descriptor_stops_attached_pending_evaluator_and_explicit_recovery_sta
 
 #[test]
 fn display_catalog_is_fixed_disconnected_and_grants_no_capabilities() {
-    let s = SourceState::display().unwrap();
+    let s = SourceState::display(<&MarketSeries>::default()).unwrap();
     let v = s.snapshot(0).unwrap();
     assert!(v.markets.is_empty());
     assert_eq!(v.sources.len(), 4);

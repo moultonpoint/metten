@@ -607,6 +607,8 @@ fn settlements(
 /// Native facts in UTC ms, with a separate wall-UTC read stamp.
 #[derive(Clone, Default)]
 pub struct Frame {
+    /// The one series every market, price and result here belongs to.
+    pub series: &'static strategy::MarketSeries,
     /// Wall UTC when the read began; Go eligibility uses this command time.
     pub read_utc: i64,
     /// Evidence processed through this source-clock time, held behind pending receipts.
@@ -648,6 +650,7 @@ impl Frame {
     /// Clones frame data without transferring upstream memory-pool permits or reader ownership.
     pub fn clone_payload(&self) -> Self {
         Self {
+            series: self.series,
             read_utc: self.read_utc,
             now_utc: self.now_utc,
             deferred: self.deferred,
@@ -670,6 +673,7 @@ impl Frame {
     /// Clones current state for a quiet heartbeat or Go peek without re-delivering edge events.
     pub fn clone_state_snapshot(&self) -> Self {
         Self {
+            series: self.series,
             read_utc: self.read_utc,
             now_utc: self.now_utc,
             deferred: self.deferred,
@@ -780,6 +784,7 @@ struct Sent {
 /// decides purchases.
 struct Observed {
     go_utc: i64,
+    series: &'static strategy::MarketSeries,
     requirements: Vec<strategy::SourceRequirement>,
     /// Rule window edges, ms after each market's open: evaluated there with no new evidence.
     deadlines: Vec<u64>,
@@ -874,7 +879,16 @@ pub(crate) fn replay_observed_frames(
     settings: Settings,
     frames: &[Frame],
 ) -> Result<(RunSummary, usize), Failure> {
-    let reqs = rules(engine, version_id)?.source_requirements();
+    let rules = rules(engine, version_id)?;
+    let reqs = rules.source_requirements();
+    // One tape can hold several series; a strategy sees only its own.
+    let frames: Vec<_> = frames
+        .iter()
+        .filter(|f| f.series == rules.series())
+        .collect();
+    if frames.is_empty() {
+        return Err(Failure::new("series_not_recorded"));
+    }
     let mut last_missing: Option<&'static str> = None;
     let mut go_idx = None;
     for (idx, frame) in frames.iter().enumerate() {
@@ -893,7 +907,7 @@ pub(crate) fn replay_observed_frames(
         return Err(Failure::new(last_missing.unwrap_or("sources_unavailable")));
     };
 
-    let go_frame = &frames[go_idx];
+    let go_frame = frames[go_idx];
     let start = Start {
         start_uuid: "00000000-0000-4000-8000-000000000001".into(),
         strategy_version_id: version_id,
@@ -998,6 +1012,7 @@ impl Observed {
         let rules = rules(engine, positive_id(&run.strategy_version_id)?)?;
         Ok(Self {
             go_utc: run.go_utc_ms.parse().map_err(|_| Failure::new("storage"))?,
+            series: rules.series(),
             requirements: rules.source_requirements(),
             deadlines: rules.deadlines(),
             catalog: engine.paper_catalog(positive_id(&run.run_id)?)?,
@@ -1203,7 +1218,7 @@ impl Observed {
                 source::SourceEvent::RegisterMarket {
                     token: driver.context.tokens[METADATA],
                     descriptor: strategy::MarketDescriptor {
-                        series_id: "btc15m".into(),
+                        series_id: self.series.record_id.into(),
                         market_id: m.ticker.clone(),
                         contract_id: m.contract.clone(),
                         open_ms: open as i64,
@@ -2182,7 +2197,10 @@ pub fn paper_run(
     workspace: &std::path::Path,
     engine: &Result<Arc<Engine>, String>,
     files: &[std::path::PathBuf; 2],
-    connect: &mut dyn FnMut(strategy::Source) -> Result<(), String>,
+    connect: &mut dyn FnMut(
+        &'static strategy::MarketSeries,
+        strategy::Source,
+    ) -> Result<(), String>,
     refused: &dyn Fn() -> Option<String>,
     paper: &mut dyn FnMut(Request) -> Result<Value, Failure>,
 ) -> Result<Value, String> {
@@ -2197,7 +2215,10 @@ pub fn paper_run_with_stop(
     engine: &Result<Arc<Engine>, String>,
     [strategy, settings]: &[std::path::PathBuf; 2],
     stop_signal: &AtomicBool,
-    connect: &mut dyn FnMut(strategy::Source) -> Result<(), String>,
+    connect: &mut dyn FnMut(
+        &'static strategy::MarketSeries,
+        strategy::Source,
+    ) -> Result<(), String>,
     refused: &dyn Fn() -> Option<String>,
     paper: &mut dyn FnMut(Request) -> Result<Value, Failure>,
 ) -> Result<Value, String> {
@@ -2255,16 +2276,13 @@ pub fn paper_run_with_stop(
         Ok(_) => return Err("strategy file rejected".into()),
         Err(e) => return Err(format!("strategy file rejected: {}", e.message)),
     };
-    // Every observed run buys from Kalshi's book.
-    let mut sources = vec![strategy::Source::Kalshi];
-    for r in rules(engine, version)
-        .map_err(|e| e.code)?
-        .source_requirements()
-    {
-        if !sources.contains(&r.source) {
-            sources.push(r.source);
-        }
+    let rules = rules(engine, version).map_err(|e| e.code)?;
+    let series = rules.series();
+    if let Some(reason) = series.run_refusal() {
+        return Err(format!("paper run not started: {reason}"));
     }
+    let connect = &mut |source| connect(series, source);
+    let (sources, _) = crate::ledger::streams_for_strategy(&rules);
     for source in sources {
         connect(source)?;
     }
@@ -2354,7 +2372,9 @@ pub fn paper_run_with_stop(
                     Err(e) if e.code.ends_with("_disconnected") || e.code == "busy" => {
                         let (name, source) = match e.code {
                             "kalshi_disconnected" => ("Kalshi", Some(strategy::Source::Kalshi)),
-                            "brti_disconnected" => ("BRTI", Some(strategy::Source::Brti)),
+                            "brti_disconnected" => {
+                                (series.asset.index_id, Some(strategy::Source::Brti))
+                            }
                             "coinbase_disconnected" => {
                                 ("Coinbase", Some(strategy::Source::Coinbase))
                             }
@@ -3032,8 +3052,11 @@ mod tests {
     impl Sources {
         fn new() -> Self {
             let memory = Memory::default();
-            let worker =
-                SourceWorker::new(source::SourceState::display().unwrap(), memory.clone()).unwrap();
+            let worker = SourceWorker::new(
+                source::SourceState::display(Default::default()).unwrap(),
+                memory.clone(),
+            )
+            .unwrap();
             let mut sources = Self {
                 worker,
                 memory,
@@ -5514,7 +5537,7 @@ mod tests {
             workspace,
             engine,
             &files,
-            &mut |source| {
+            &mut |_, source| {
                 connected.push(source);
                 connect(source)
             },
@@ -5810,6 +5833,32 @@ mod tests {
             };
             assert_eq!(version.json.as_deref(), Some(text.as_str()));
         }
+    }
+    #[test]
+    fn paper_run_refuses_a_series_that_cannot_run_before_connecting_anything() {
+        let workspace = Workspace::new();
+        let engine = Engine::open(workspace.0.join("session.sqlite")).map(Arc::new);
+        let hourly = include_str!("../../../examples/learning.json").replacen(
+            '{',
+            r#"{"series":"KXBTCD","#,
+            1,
+        );
+        let (result, connected, requests) = headless(
+            &engine,
+            &workspace.0,
+            [&hourly, RUN_SETTINGS],
+            after(0, kalshi_frame()),
+            |_| Ok(()),
+            None,
+            0,
+            any,
+        );
+        let error = result.unwrap_err();
+        assert!(
+            error.starts_with("paper run not started: Hourly series"),
+            "{error}"
+        );
+        assert!(connected.is_empty() && requests.is_empty());
     }
     /// A feed that is merely late is waited for: Go is retried until the data arrives.
     #[test]
@@ -6533,7 +6582,7 @@ mod tests {
             &workspace.0,
             &engine,
             &files,
-            &mut |_| Ok(()),
+            &mut |_, _| Ok(()),
             &|| None,
             &mut |request| {
                 if quitting {

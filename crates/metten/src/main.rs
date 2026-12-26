@@ -233,7 +233,7 @@ fn paper_run_command(strategy: PathBuf, settings: PathBuf, record: bool) -> Resu
         &engine_result,
         &files,
         &SHUTDOWN_SIGNAL,
-        &mut |source| session.connect_source(source),
+        &mut |series, source| session.connect_source(series, source),
         &|| session.access_refused_reason(),
         &mut |request| session.paper_request(request),
     );

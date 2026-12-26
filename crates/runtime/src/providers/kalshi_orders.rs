@@ -1,10 +1,13 @@
 //! Kalshi Trade API V2 IOC order execution and reconciliation adapter (`metten_engine::paper::Venue`).
 //!
-//! Encodes the current Kalshi V2 buy-only IOC order contract (`POST /trade-api/v2/portfolio/events/orders`
-//! with exact fixed-point `count_fp` and `yes_price_dollars`/`no_price_dollars`), reconciles lost
-//! replies through paginated order and fill lookups (`GET /trade-api/v2/portfolio/orders` and
-//! `GET /trade-api/v2/portfolio/fills`), and enforces explicit small-size live safety caps before
-//! any outbound network call.
+//! Encodes buy-only IOC orders for Kalshi's V2 single book (`POST /trade-api/v2/portfolio/events/orders`):
+//! BUY YES is a `bid` and BUY NO is an `ask`, both priced on the YES side. Confirmed fills are costed
+//! from per-fill records (`GET /trade-api/v2/portfolio/fills`), lost replies are reconciled through
+//! paginated order lookups (`GET /trade-api/v2/portfolio/orders`), and explicit small-size live
+//! safety caps apply before any outbound network call.
+//!
+//! Only an acknowledged terminal order with nothing filled is a zero fill. Every HTTP error leaves
+//! the attempt unresolved, which blocks further purchases.
 //!
 //! No live credentials, account access, or real-money orders are authorized by this module alone.
 
@@ -105,38 +108,55 @@ impl LiveSafetyCaps {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SafetyRefusal {
     LiveNotAuthorized,
-    QuantityExceedsCap { requested: u64, max: u64 },
-    PriceExceedsCap { price: String, max: String },
+    QuantityExceedsCap {
+        requested: u64,
+        max: u64,
+    },
+    PriceExceedsCap {
+        price: String,
+        max: String,
+    },
     InvalidPrice,
-    OrderDebitExceedsCap { debit_1e8: i64, max_1e8: i64 },
-    SessionSpendExceedsCap { projected_1e8: i64, max_1e8: i64 },
+    OrderDebitExceedsCap {
+        debit_1e8: i64,
+        max_1e8: i64,
+    },
+    SessionSpendExceedsCap {
+        projected_1e8: i64,
+        max_1e8: i64,
+    },
+    /// Kalshi answered the order POST with an HTTP error; never evidence of missing liquidity.
+    ExchangeError {
+        status: u16,
+        code: String,
+    },
 }
 
-/// Exact Kalshi Trade API V2 buy-only IOC limit order payload.
+/// Exact Kalshi Trade API V2 single-book IOC order payload.
 ///
-/// Never encodes `action: "sell"`, never encodes resting/GTC time-in-force, and never emits
-/// `expiration_time` alongside `immediate_or_cancel`.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+/// `side` names the YES book: `bid` buys YES, `ask` buys NO. `price` is the YES price for both.
+/// Never emits `expiration_time`, which Kalshi rejects alongside `immediate_or_cancel`.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct KalshiOrderRequest {
-    pub client_order_id: String,
     pub ticker: String,
-    #[serde(rename = "type")]
-    pub order_type: &'static str,
-    pub action: &'static str,
+    pub client_order_id: String,
     pub side: &'static str,
+    pub count: String,
+    pub price: String,
     pub time_in_force: &'static str,
-    pub count_fp: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub yes_price_dollars: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub no_price_dollars: Option<String>,
+    pub self_trade_prevention_type: &'static str,
+    pub post_only: bool,
+    pub reduce_only: bool,
+    pub cancel_order_on_pause: bool,
+    pub subaccount: u32,
+    pub exchange_index: i32,
 }
 
 impl KalshiOrderRequest {
-    /// Encodes an engine `Order` into the documented Kalshi V2 buy-only IOC schema with exact
-    /// fixed-point contract quantity (`count_fp`) and 4-decimal dollar limit price.
+    /// Encodes an engine `Order` with exact fixed-point whole-contract quantity and YES-side price.
     pub fn from_order(order: &Order) -> Result<Self, String> {
-        if !is_safe_token(&order.client_order_id, 128) {
+        // Kalshi accepts at most 64 characters.
+        if !is_safe_token(&order.client_order_id, 64) {
             return Err("invalid client_order_id".into());
         }
         if !is_safe_token(&order.source_market_id, 128) {
@@ -145,21 +165,23 @@ impl KalshiOrderRequest {
         if order.quantity == 0 || order.quantity > 1_000_000 {
             return Err("order quantity out of bounds".into());
         }
-        let price_dollars = cents_decimal_to_dollars_4dp(order.price)?;
-        let (side, yes_price_dollars, no_price_dollars) = match order.side {
-            Side::Yes => ("yes", Some(price_dollars), None),
-            Side::No => ("no", None, Some(price_dollars)),
-        };
         Ok(Self {
-            client_order_id: order.client_order_id.clone(),
             ticker: order.source_market_id.clone(),
-            order_type: "limit",
-            action: "buy",
-            side,
+            client_order_id: order.client_order_id.clone(),
+            side: match order.side {
+                Side::Yes => "bid",
+                Side::No => "ask",
+            },
+            count: format!("{}.00", order.quantity),
+            price: yes_price_dollars_4dp(order.side, order.price)?,
             time_in_force: "immediate_or_cancel",
-            count_fp: format!("{}.00", order.quantity),
-            yes_price_dollars,
-            no_price_dollars,
+            self_trade_prevention_type: "taker_at_cross",
+            post_only: false,
+            reduce_only: false,
+            cancel_order_on_pause: true,
+            subaccount: 0,
+            // Require Kalshi to route by ticker.
+            exchange_index: -1,
         })
     }
 }
@@ -172,9 +194,9 @@ fn is_safe_token(text: &str, max_len: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-/// Converts a contract-cents `Decimal` (`1..=99` cents, exact to $0.0001) to a 4-decimal Kalshi
-/// dollar string (e.g., `35` cents -> `"0.3500"`, `35.25` cents -> `"0.3525"`).
-pub fn cents_decimal_to_dollars_4dp(price: Decimal) -> Result<String, String> {
+/// Converts the limit price of the contract being bought (`1..=99` cents, exact to $0.0001) to
+/// Kalshi's 4-decimal YES price: YES at `35` cents is `"0.3500"`, NO at `35` cents is `"0.6500"`.
+pub fn yes_price_dollars_4dp(side: Side, price: Decimal) -> Result<String, String> {
     let p = price.millionths();
     // 1 cent = 1_000_000 (1e-8 USD = 0.01 USD); 99 cents = 99_000_000 ($0.99).
     if !(1_000_000..=99_000_000).contains(&p) {
@@ -187,7 +209,11 @@ pub fn cents_decimal_to_dollars_4dp(price: Decimal) -> Result<String, String> {
             "contract price {price} cents exceeds Kalshi $0.0001 precision"
         ));
     }
-    let ten_thousandths = p / 10_000;
+    let yes = match side {
+        Side::Yes => p,
+        Side::No => i128::from(DOLLAR) - p,
+    };
+    let ten_thousandths = yes / 10_000;
     Ok(format!(
         "{}.{:04}",
         ten_thousandths / 10_000,
@@ -235,21 +261,6 @@ pub fn parse_dollars_to_1e8(text: &str) -> Result<i64, String> {
     i64::try_from(total).map_err(|_| format!("dollar amount overflow '{text}'"))
 }
 
-/// Converts a Kalshi dollar string (e.g., `"0.3500"` or `"0.3525"`) into an exact contract-cents
-/// `Decimal` (e.g., `35` or `35.25`).
-pub fn parse_dollars_to_cents_decimal(text: &str) -> Result<Decimal, String> {
-    let raw_1e8 = parse_dollars_to_1e8(text)?;
-    let whole_cents = raw_1e8 / 1_000_000;
-    let frac_millionths = raw_1e8 % 1_000_000;
-    let cents_str = if frac_millionths == 0 {
-        whole_cents.to_string()
-    } else {
-        let frac = format!("{frac_millionths:06}");
-        format!("{whole_cents}.{}", frac.trim_end_matches('0'))
-    };
-    Decimal::parse(&cents_str).map_err(|_| format!("invalid contract price '{text}'"))
-}
-
 /// Parses a Kalshi V2 fixed-point contract count (`"10.00"`, `"0.00"`, `"1"`) requiring an exact
 /// whole-contract integer.
 pub fn parse_count_fp_whole(text: &str) -> Result<u64, String> {
@@ -278,9 +289,39 @@ pub fn parse_count_fp_whole(text: &str) -> Result<u64, String> {
         .map_err(|_| format!("count_fp overflow '{text}'"))
 }
 
+/// Flat create acknowledgement. It carries no direction or per-fill price.
 #[derive(Debug, Deserialize)]
-struct CreateOrderEnvelope {
-    order: WireOrder,
+struct CreateOrderAck {
+    order_id: String,
+    client_order_id: Option<String>,
+    fill_count: String,
+    remaining_count: String,
+    status: Option<String>,
+}
+
+/// Returns the exchange order id and filled quantity of a finished IOC, or `None` when the reply
+/// does not prove this order finished.
+fn parse_terminal_ack(bytes: &[u8], order: &Order) -> Option<(String, u64)> {
+    let ack: CreateOrderAck = serde_json::from_slice(bytes).ok()?;
+    let filled = parse_count_fp_whole(&ack.fill_count).ok()?;
+    let remaining = parse_count_fp_whole(&ack.remaining_count).ok()?;
+    // Kalshi reports an IOC's remaining count after canceling the unfilled part, so a finished
+    // partial fill also has 0 remaining. Anything else is left for `lookup` to settle by status.
+    let finished = remaining == 0
+        && filled <= order.quantity
+        && ack.status.as_deref().is_none_or(is_terminal_ioc_status);
+    let matches = is_safe_token(&ack.order_id, 128)
+        && ack
+            .client_order_id
+            .is_none_or(|id| id == order.client_order_id);
+    (finished && matches).then_some((ack.order_id, filled))
+}
+
+/// Kalshi's machine-readable error code, for diagnostics only.
+fn error_code(bytes: &[u8]) -> String {
+    let body: serde_json::Value = serde_json::from_slice(bytes).unwrap_or_default();
+    let code = body["error"]["code"].as_str().or(body["code"].as_str());
+    code.unwrap_or("unknown").chars().take(128).collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -299,56 +340,77 @@ struct ListFillsEnvelope {
     cursor: Option<String>,
 }
 
+/// Direction and price fields shared by order and fill records.
+#[derive(Debug, Deserialize)]
+struct WireContract {
+    outcome_side: Option<String>,
+    book_side: Option<String>,
+    /// Deprecated by Kalshi in favor of `outcome_side`/`book_side`.
+    side: Option<String>,
+    /// Deprecated by Kalshi in favor of `outcome_side`/`book_side`.
+    action: Option<String>,
+    yes_price_dollars: Option<String>,
+    no_price_dollars: Option<String>,
+}
+
+impl WireContract {
+    /// The contract bought. Selling YES is buying NO, so an `ask` can read back as `sell`/`yes`.
+    fn bought(&self) -> Option<Side> {
+        if let Some(direction) = self.outcome_side.as_deref().or(self.book_side.as_deref()) {
+            return match direction {
+                "yes" | "bid" => Some(Side::Yes),
+                "no" | "ask" => Some(Side::No),
+                _ => None,
+            };
+        }
+        match (self.side.as_deref()?, self.action.as_deref()) {
+            ("bid", _) | ("yes", Some("buy")) | ("no", Some("sell")) => Some(Side::Yes),
+            ("ask", _) | ("no", Some("buy")) | ("yes", Some("sell")) => Some(Side::No),
+            _ => None,
+        }
+    }
+
+    /// The bought contract's price in 10^-8 USD, from its own price or the other side's complement.
+    fn price_1e8(&self, bought: Side) -> Option<i64> {
+        let parse = |text: &Option<String>| text.as_deref().map(parse_dollars_to_1e8).transpose();
+        let yes = parse(&self.yes_price_dollars).ok()?;
+        let no = parse(&self.no_price_dollars).ok()?;
+        let (own, other) = match bought {
+            Side::Yes => (yes, no),
+            Side::No => (no, yes),
+        };
+        let price = own.or(other.map(|p| DOLLAR - p))?;
+        let consistent = other.is_none_or(|p| p + price == DOLLAR);
+        (consistent && (0..=DOLLAR).contains(&price)).then_some(price)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct WireOrder {
     order_id: String,
-    #[serde(default)]
     client_order_id: Option<String>,
     ticker: String,
-    action: String,
-    side: String,
     status: String,
-    #[serde(default)]
     initial_count_fp: Option<String>,
-    #[serde(default)]
     count_fp: Option<String>,
-    #[serde(default)]
     fill_count_fp: Option<String>,
-    #[serde(default)]
-    yes_price_dollars: Option<String>,
-    #[serde(default)]
-    no_price_dollars: Option<String>,
-    #[serde(default)]
+    fill_count: Option<String>,
     taker_fill_cost_dollars: Option<String>,
-    #[serde(default)]
     taker_fees_dollars: Option<String>,
+    #[serde(flatten)]
+    contract: WireContract,
 }
 
 #[derive(Debug, Deserialize)]
 struct WireFill {
     fill_id: String,
     order_id: String,
-    #[serde(default)]
     ticker: Option<String>,
-    #[serde(default)]
     market_ticker: Option<String>,
-    action: String,
-    side: String,
     count_fp: String,
-    #[serde(default)]
-    yes_price_dollars: Option<String>,
-    #[serde(default)]
-    no_price_dollars: Option<String>,
-    #[serde(default)]
-    fee_cost: Option<String>,
-}
-
-fn parse_side(s: &str) -> Result<Side, String> {
-    match s {
-        "yes" => Ok(Side::Yes),
-        "no" => Ok(Side::No),
-        other => Err(format!("unknown side '{other}'")),
-    }
+    fee_cost: String,
+    #[serde(flatten)]
+    contract: WireContract,
 }
 
 fn is_terminal_ioc_status(status: &str) -> bool {
@@ -540,24 +602,14 @@ impl KalshiIocVenue {
                     continue;
                 }
                 let fill_ticker = fill.ticker.as_deref().or(fill.market_ticker.as_deref())?;
-                if fill_ticker != expected_ticker
-                    || fill.action != "buy"
-                    || parse_side(&fill.side).ok()? != expected_side
-                {
+                if fill_ticker != expected_ticker || fill.contract.bought()? != expected_side {
                     return None;
                 }
                 let qty = parse_count_fp_whole(&fill.count_fp).ok()?;
-                let price_str = match expected_side {
-                    Side::Yes => fill.yes_price_dollars.as_deref()?,
-                    Side::No => fill.no_price_dollars.as_deref()?,
-                };
-                let unit_cost_1e8 = parse_dollars_to_1e8(price_str).ok()?;
+                let unit_cost_1e8 = fill.contract.price_1e8(expected_side)?;
                 let fill_cost =
                     i64::try_from(i128::from(qty).checked_mul(i128::from(unit_cost_1e8))?).ok()?;
-                let fee_1e8 = match fill.fee_cost.as_deref() {
-                    Some(f) => parse_dollars_to_1e8(f).ok()?,
-                    None => 0,
-                };
+                let fee_1e8 = parse_dollars_to_1e8(&fill.fee_cost).ok()?;
                 total_qty = total_qty.checked_add(qty)?;
                 total_cost = total_cost.checked_add(fill_cost)?;
                 total_fee = total_fee.checked_add(fee_1e8)?;
@@ -578,98 +630,69 @@ impl KalshiIocVenue {
         ))
     }
 
-    async fn reconcile_wire_order(
-        &self,
-        wire: &WireOrder,
-        expected_qty: u64,
-        available_millionths: u64,
-        verify_via_fills: bool,
-    ) -> Option<(Order, Fill)> {
-        if wire.action != "buy" || !is_terminal_ioc_status(&wire.status) {
+    /// Builds the engine outcome of a finished IOC, costed only from its per-fill records. `None`
+    /// until those records account for exactly the `filled` quantity.
+    async fn confirmed_fill(&self, order_id: &str, order: &Order, filled: u64) -> Option<Fill> {
+        if filled == 0 {
+            return Some(Fill::Zero {
+                available_millionths: order.available_millionths,
+            });
+        }
+        let (quantity, charge) = self
+            .fetch_order_fills(order_id, &order.source_market_id, order.side)
+            .await?;
+        if quantity != filled || filled > order.quantity {
             return None;
         }
-        let side = parse_side(&wire.side).ok()?;
-        let initial_str = wire
-            .initial_count_fp
-            .as_deref()
-            .or(wire.count_fp.as_deref())?;
-        let initial_qty = parse_count_fp_whole(initial_str).ok()?;
-        if expected_qty > 0 && initial_qty != expected_qty {
-            return None;
-        }
-        let price_str = match side {
-            Side::Yes => wire.yes_price_dollars.as_deref()?,
-            Side::No => wire.no_price_dollars.as_deref()?,
-        };
-        let price = parse_dollars_to_cents_decimal(price_str).ok()?;
-        let fill_qty = match wire.fill_count_fp.as_deref() {
-            Some(s) => parse_count_fp_whole(s).ok()?,
-            None => 0,
-        };
-        if fill_qty > initial_qty {
-            return None;
-        }
+        Some(if filled == order.quantity {
+            Fill::Full { quantity, charge }
+        } else {
+            Fill::Partial { quantity, charge }
+        })
+    }
 
+    async fn reconcile_wire_order(&self, wire: &WireOrder) -> Option<(Order, Fill)> {
+        if !is_terminal_ioc_status(&wire.status) {
+            return None;
+        }
+        let side = wire.contract.bought()?;
+        let count = wire.initial_count_fp.as_ref().or(wire.count_fp.as_ref())?;
+        let filled = wire.fill_count_fp.as_ref().or(wire.fill_count.as_ref())?;
+        let price = wire.contract.price_1e8(side)?;
         let reported = Order {
             client_order_id: wire.client_order_id.clone()?,
             source_market_id: wire.ticker.clone(),
             source_contract_id: String::new(),
             side,
-            quantity: initial_qty,
-            price,
-            available_millionths,
+            quantity: parse_count_fp_whole(count).ok()?,
+            price: Decimal::parse(&format!("{}.{:06}", price / 1_000_000, price % 1_000_000))
+                .ok()?,
+            available_millionths: 0,
         };
-
-        if fill_qty == 0 {
-            return Some((
-                reported,
-                Fill::Zero {
-                    available_millionths,
-                },
-            ));
+        let filled = parse_count_fp_whole(filled).ok()?;
+        // An executed order that reports no fills contradicts itself; it is not a zero fill.
+        if filled == 0 && wire.status == "executed" {
+            return None;
         }
+        let fill = self
+            .confirmed_fill(&wire.order_id, &reported, filled)
+            .await?;
 
-        let order_charge = match (
-            wire.taker_fill_cost_dollars.as_deref(),
-            wire.taker_fees_dollars.as_deref(),
-        ) {
-            (Some(cost_s), Some(fee_s)) => {
-                let cost = parse_dollars_to_1e8(cost_s).ok()?;
-                let fee = parse_dollars_to_1e8(fee_s).ok()?;
-                let debit = cost.checked_add(fee)?;
-                Some(Charge { cost, fee, debit })
-            }
-            _ => None,
-        };
-
-        let final_charge = if verify_via_fills || order_charge.is_none() {
-            let (fills_qty, fills_charge) = self
-                .fetch_order_fills(&wire.order_id, &wire.ticker, side)
-                .await?;
-            if fills_qty != fill_qty {
-                return None;
-            }
-            if let Some(oc) = order_charge
-                && oc != fills_charge
+        if let Fill::Full { charge, .. } | Fill::Partial { charge, .. } = fill {
+            // Kalshi does not document whether an ask's order-level cost is in YES or NO terms, so
+            // only a bid's is comparable with the per-fill records.
+            if let Some(cost) = wire.taker_fill_cost_dollars.as_deref()
+                && side == Side::Yes
+                && parse_dollars_to_1e8(cost).ok()? != charge.cost
             {
                 return None;
             }
-            fills_charge
-        } else {
-            order_charge?
-        };
-
-        let fill = if fill_qty == initial_qty {
-            Fill::Full {
-                quantity: fill_qty,
-                charge: final_charge,
+            if let Some(fee) = wire.taker_fees_dollars.as_deref()
+                && parse_dollars_to_1e8(fee).ok()? != charge.fee
+            {
+                return None;
             }
-        } else {
-            Fill::Partial {
-                quantity: fill_qty,
-                charge: final_charge,
-            }
-        };
+        }
         Some((reported, fill))
     }
 
@@ -689,33 +712,20 @@ impl KalshiIocVenue {
         }
         let (status, bytes) = self.signed_post(CREATE_ORDER_PATH, &body).await?;
 
-        // Explicit exchange pre-execution rejections (never 409 Conflict, which may indicate a
-        // prior accepted duplicate, and never 429/5xx which are ambiguous).
-        if matches!(status.as_u16(), 400 | 403 | 404 | 422) {
-            return Some(Fill::Zero {
-                available_millionths: order.available_millionths,
-            });
-        }
+        // Kalshi reports an IOC that found no liquidity as a successful create, so an HTTP error is
+        // a refused or uncertain order. Reporting no outcome keeps the engine from buying again.
         if !status.is_success() {
+            if let Ok(mut d) = self.diagnostics.lock() {
+                d.last_refusal = Some(SafetyRefusal::ExchangeError {
+                    status: status.as_u16(),
+                    code: error_code(&bytes),
+                });
+            }
             return None;
         }
 
-        let envelope: CreateOrderEnvelope = serde_json::from_slice(&bytes).ok()?;
-        let (reported, fill) = self
-            .reconcile_wire_order(
-                &envelope.order,
-                order.quantity,
-                order.available_millionths,
-                false,
-            )
-            .await?;
-        if reported.client_order_id != order.client_order_id
-            || reported.source_market_id != order.source_market_id
-            || reported.side != order.side
-            || reported.price != order.price
-        {
-            return None;
-        }
+        let (order_id, filled) = parse_terminal_ack(&bytes, order)?;
+        let fill = self.confirmed_fill(&order_id, order, filled).await?;
         if let Fill::Full { charge, .. } | Fill::Partial { charge, .. } = fill
             && let Ok(mut d) = self.diagnostics.lock()
         {
@@ -747,7 +757,7 @@ impl KalshiIocVenue {
             let page: ListOrdersEnvelope = serde_json::from_slice(&bytes).ok()?;
             for wire in page.orders {
                 if wire.client_order_id.as_deref() == Some(client_order_id) {
-                    let (reported, fill) = self.reconcile_wire_order(&wire, 0, 0, true).await?;
+                    let (reported, fill) = self.reconcile_wire_order(&wire).await?;
                     if let Fill::Full { charge, .. } | Fill::Partial { charge, .. } = fill
                         && let Ok(mut d) = self.diagnostics.lock()
                     {
@@ -829,7 +839,8 @@ mod tests {
 
     #[derive(Clone)]
     struct MockScriptedBehavior {
-        /// Queue of POST actions: "full", "partial_1", "zero", "reject_422", "drop_after_exec_2"
+        /// Queue of POST actions: "full", "partial_1", "partial_1_remaining", "zero",
+        /// "fills_missing", "drop_after_exec" or an HTTP error status such as "400"
         post_actions: Arc<Mutex<Vec<&'static str>>>,
         recorded_posts: Arc<Mutex<Vec<RecordedPost>>>,
         orders: Arc<Mutex<Vec<Value>>>,
@@ -904,6 +915,21 @@ mod tests {
         }
     }
 
+    fn dollars(amount_1e8: i64) -> String {
+        format!(
+            "{}.{:04}",
+            amount_1e8 / DOLLAR,
+            amount_1e8 % DOLLAR / 10_000
+        )
+    }
+
+    fn json_response(status: StatusCode, body: &Value) -> Response<Full<Bytes>> {
+        Response::builder()
+            .status(status)
+            .body(Full::new(Bytes::from(serde_json::to_vec(body).unwrap())))
+            .unwrap()
+    }
+
     async fn handle_mock_req(
         state: MockScriptedBehavior,
         req: Request<Incoming>,
@@ -947,174 +973,101 @@ mod tests {
                 "ord-{}",
                 state.next_order_num.fetch_add(1, Ordering::SeqCst)
             );
-            let client_order_id = body["client_order_id"].as_str().unwrap().to_owned();
-            let ticker = body["ticker"].as_str().unwrap().to_owned();
-            let side = body["side"].as_str().unwrap().to_owned();
-            let count_fp = body["count_fp"].as_str().unwrap().to_owned();
-            let price_key = if side == "yes" {
-                "yes_price_dollars"
-            } else {
-                "no_price_dollars"
-            };
-            let price_str = body[price_key].as_str().unwrap().to_owned();
+            if let Ok(status) = action.parse::<u16>() {
+                return Ok(json_response(
+                    StatusCode::from_u16(status).unwrap(),
+                    &json!({"error": {"code": "invalid_parameters", "message": "refused"}}),
+                ));
+            }
 
-            match action {
-                "reject_422" => {
-                    return Ok(Response::builder()
-                        .status(StatusCode::UNPROCESSABLE_ENTITY)
-                        .body(Full::new(Bytes::from_static(
-                            br#"{"error":{"code":"invalid_parameters","message":"market closed"}}"#,
-                        )))
-                        .unwrap());
-                }
-                "zero" => {
-                    let order_obj = json!({
-                        "order_id": order_id,
-                        "client_order_id": client_order_id,
-                        "ticker": ticker,
-                        "action": "buy",
-                        "side": side,
-                        "status": "canceled",
-                        "initial_count_fp": count_fp,
-                        "fill_count_fp": "0.00",
-                        price_key: price_str,
-                        "taker_fill_cost_dollars": "0.0000",
-                        "taker_fees_dollars": "0.0000"
-                    });
-                    state.orders.lock().unwrap().push(order_obj.clone());
-                    let resp_bytes = serde_json::to_vec(&json!({ "order": order_obj })).unwrap();
-                    return Ok(Response::builder()
-                        .status(StatusCode::CREATED)
-                        .body(Full::new(Bytes::from(resp_bytes)))
-                        .unwrap());
-                }
-                "partial_1" => {
-                    // Fill 1 contract at exact limit price with $0.0150 fee
-                    let order_obj = json!({
-                        "order_id": order_id,
-                        "client_order_id": client_order_id,
-                        "ticker": ticker,
-                        "action": "buy",
-                        "side": side,
-                        "status": "canceled",
-                        "initial_count_fp": count_fp,
-                        "fill_count_fp": "1.00",
-                        price_key: price_str,
-                        "taker_fill_cost_dollars": price_str,
-                        "taker_fees_dollars": "0.0150"
-                    });
-                    state.orders.lock().unwrap().push(order_obj.clone());
-                    state.fills.lock().unwrap().push(json!({
-                        "fill_id": format!("fill-{order_id}-1"),
-                        "order_id": order_id,
-                        "ticker": ticker,
-                        "action": "buy",
-                        "side": side,
-                        "count_fp": "1.00",
-                        price_key: price_str,
-                        "fee_cost": "0.0150"
-                    }));
-                    let resp_bytes = serde_json::to_vec(&json!({ "order": order_obj })).unwrap();
-                    return Ok(Response::builder()
-                        .status(StatusCode::CREATED)
-                        .body(Full::new(Bytes::from(resp_bytes)))
-                        .unwrap());
-                }
-                "drop_after_exec_2" => {
-                    // Execute 2 fills on the server (split across 2 fill records to test pagination!)
-                    // AND drop the TCP connection without returning an HTTP response!
-                    let order_obj = json!({
-                        "order_id": order_id,
-                        "client_order_id": client_order_id,
-                        "ticker": ticker,
-                        "action": "buy",
-                        "side": side,
-                        "status": "executed",
-                        "initial_count_fp": count_fp,
-                        "fill_count_fp": "2.00",
-                        price_key: price_str,
-                        "taker_fill_cost_dollars": "0.6800",
-                        "taker_fees_dollars": "0.0300"
-                    });
-                    // Seed an unrelated order on page 1 so lookup MUST follow cursor pagination.
-                    state.orders.lock().unwrap().push(json!({
-                        "order_id": "ord-unrelated",
-                        "client_order_id": "unrelated-client-id",
-                        "ticker": "KXBTC15M-OTHER",
-                        "action": "buy",
-                        "side": "yes",
-                        "status": "canceled",
-                        "initial_count_fp": "1.00",
-                        "fill_count_fp": "0.00",
-                        "yes_price_dollars": "0.5000"
-                    }));
-                    state.orders.lock().unwrap().push(order_obj);
-                    // Fill 1 at 0.3400 ($0.0150 fee) + Fill 2 at 0.3400 ($0.0150 fee) = 0.6800 + 0.0300
-                    state.fills.lock().unwrap().push(json!({
-                        "fill_id": format!("fill-{order_id}-a"),
-                        "order_id": order_id,
-                        "ticker": ticker,
-                        "action": "buy",
-                        "side": side,
-                        "count_fp": "1.00",
-                        price_key: "0.3400",
-                        "fee_cost": "0.0150"
-                    }));
-                    state.fills.lock().unwrap().push(json!({
-                        "fill_id": format!("fill-{order_id}-b"),
-                        "order_id": order_id,
-                        "ticker": ticker,
-                        "action": "buy",
-                        "side": side,
-                        "count_fp": "1.00",
-                        price_key: "0.3400",
-                        "fee_cost": "0.0150"
-                    }));
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::ConnectionReset,
-                        "simulated lost HTTP reply after execution",
-                    ));
-                }
-                _ => {
-                    // "full": fill entire quantity with 1 cent price improvement ($0.3400 on a $0.3500 limit!)
-                    let qty = parse_count_fp_whole(&count_fp).unwrap();
-                    let unit = parse_dollars_to_1e8(&price_str)
-                        .unwrap()
-                        .saturating_sub(1_000_000)
-                        .max(1_000_000);
-                    let total_cost_1e8 = (qty as i64) * unit;
-                    let total_fee_1e8 = (qty as i64) * 1_500_000; // $0.0150/contract
-                    let cost_str = format!(
-                        "{}.{:04}",
-                        total_cost_1e8 / DOLLAR,
-                        (total_cost_1e8 % DOLLAR) / 10_000
-                    );
-                    let fee_str = format!(
-                        "{}.{:04}",
-                        total_fee_1e8 / DOLLAR,
-                        (total_fee_1e8 % DOLLAR) / 10_000
-                    );
-                    let order_obj = json!({
-                        "order_id": order_id,
-                        "client_order_id": client_order_id,
-                        "ticker": ticker,
-                        "action": "buy",
-                        "side": side,
-                        "status": "executed",
-                        "initial_count_fp": count_fp,
-                        "fill_count_fp": count_fp,
-                        price_key: price_str,
-                        "taker_fill_cost_dollars": cost_str,
-                        "taker_fees_dollars": fee_str
-                    });
-                    state.orders.lock().unwrap().push(order_obj.clone());
-                    let resp_bytes = serde_json::to_vec(&json!({ "order": order_obj })).unwrap();
-                    return Ok(Response::builder()
-                        .status(StatusCode::CREATED)
-                        .body(Full::new(Bytes::from(resp_bytes)))
-                        .unwrap());
+            let quantity = parse_count_fp_whole(body["count"].as_str().unwrap()).unwrap();
+            let limit = parse_dollars_to_1e8(body["price"].as_str().unwrap()).unwrap();
+            let is_ask = body["side"] == "ask";
+            let is_partial = action.starts_with("partial_1");
+            let filled = match action {
+                "zero" => 0,
+                _ if is_partial => 1,
+                _ => quantity,
+            };
+            // Partial fills trade at the limit; full fills improve it by 1 cent for the buyer.
+            let improvement = if is_partial { 0 } else { 1_000_000 };
+            let yes_fill = if is_ask {
+                limit + improvement
+            } else {
+                limit - improvement
+            };
+            // Documented read-back shape: an `ask` is a legacy "sell yes" whose outcome is NO.
+            let record = |yes_price: i64| {
+                json!({
+                    "order_id": order_id,
+                    "ticker": body["ticker"],
+                    "outcome_side": if is_ask { "no" } else { "yes" },
+                    "book_side": body["side"],
+                    "side": "yes",
+                    "action": if is_ask { "sell" } else { "buy" },
+                    "yes_price_dollars": dollars(yes_price),
+                    "no_price_dollars": dollars(DOLLAR - yes_price),
+                })
+            };
+            let mut order_obj = record(limit);
+            order_obj["client_order_id"] = body["client_order_id"].clone();
+            order_obj["status"] = json!(if filled == quantity {
+                "executed"
+            } else {
+                "canceled"
+            });
+            order_obj["initial_count_fp"] = body["count"].clone();
+            order_obj["fill_count_fp"] = json!(format!("{filled}.00"));
+            order_obj["taker_fill_cost_dollars"] = json!(dollars(filled as i64 * yes_fill));
+            order_obj["taker_fees_dollars"] = json!(dollars(filled as i64 * 1_500_000));
+
+            let dropped = action == "drop_after_exec";
+            if dropped {
+                // Seed an unrelated order on page 1 so lookup MUST follow cursor pagination.
+                state.orders.lock().unwrap().push(json!({
+                    "order_id": "ord-unrelated",
+                    "client_order_id": "unrelated-client-id",
+                    "ticker": "KXBTC15M-OTHER",
+                    "action": "buy",
+                    "side": "yes",
+                    "status": "canceled",
+                    "initial_count_fp": "1.00",
+                    "fill_count_fp": "0.00",
+                    "yes_price_dollars": "0.5000"
+                }));
+            }
+            state.orders.lock().unwrap().push(order_obj);
+            if action != "fills_missing" {
+                // One record per contract, so multi-contract fills MUST follow cursor pagination.
+                for n in 0..filled {
+                    let mut fill = record(yes_fill);
+                    fill["fill_id"] = json!(format!("fill-{order_id}-{n}"));
+                    fill["count_fp"] = json!("1.00");
+                    fill["fee_cost"] = json!("0.0150");
+                    state.fills.lock().unwrap().push(fill);
                 }
             }
+            if dropped {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "simulated lost HTTP reply after execution",
+                ));
+            }
+            let remaining = if action == "partial_1_remaining" {
+                quantity - filled
+            } else {
+                0
+            };
+            return Ok(json_response(
+                StatusCode::CREATED,
+                &json!({
+                    "order_id": order_id,
+                    "client_order_id": body["client_order_id"],
+                    "fill_count": format!("{filled}.00"),
+                    "remaining_count": format!("{remaining}.00"),
+                    "ts_ms": 1_700_000_000_000_i64
+                }),
+            ));
         }
 
         if method == Method::GET && path == LIST_ORDERS_PATH {
@@ -1135,12 +1088,10 @@ mod tests {
             } else {
                 None
             };
-            let bytes =
-                serde_json::to_vec(&json!({ "orders": slice, "cursor": next_cursor })).unwrap();
-            return Ok(Response::builder()
-                .status(StatusCode::OK)
-                .body(Full::new(Bytes::from(bytes)))
-                .unwrap());
+            return Ok(json_response(
+                StatusCode::OK,
+                &json!({ "orders": slice, "cursor": next_cursor }),
+            ));
         }
 
         if method == Method::GET && path == LIST_FILLS_PATH {
@@ -1171,12 +1122,10 @@ mod tests {
             } else {
                 None
             };
-            let bytes =
-                serde_json::to_vec(&json!({ "fills": slice, "cursor": next_cursor })).unwrap();
-            return Ok(Response::builder()
-                .status(StatusCode::OK)
-                .body(Full::new(Bytes::from(bytes)))
-                .unwrap());
+            return Ok(json_response(
+                StatusCode::OK,
+                &json!({ "fills": slice, "cursor": next_cursor }),
+            ));
         }
 
         Ok(Response::builder()
@@ -1269,87 +1218,349 @@ mod tests {
         }
     }
 
+    fn test_market(ticker: &str, open_utc: i64) -> FrameMarket {
+        FrameMarket {
+            ticker: ticker.into(),
+            contract: format!("{ticker}-C"),
+            open_utc,
+            verified: true,
+            opening: Some(Decimal::parse("85000").unwrap()),
+        }
+    }
+
+    /// Two seeded pre-open frames, then one (YES ask, NO ask) book change per second after open.
+    fn quote_frames(ticker: &str, open_utc: i64, quotes: &[(&str, &str)]) -> Vec<Frame> {
+        let frame = |at: i64| Frame {
+            read_utc: at,
+            now_utc: at,
+            open: [true, false, false, false],
+            heard_utc: [Some(at), None, None, None, None, None],
+            epochs: [1; 6],
+            markets: vec![test_market(ticker, open_utc)],
+            confirmations: vec![(at, Stream::Book as usize)],
+            ..Default::default()
+        };
+        let asks = |at: i64, yes: &str, no: &str, id: &str| {
+            vec![(
+                at,
+                Stream::Book as usize,
+                vec![
+                    make_ask(ticker, Side::Yes, yes, &format!("{id}-y")),
+                    make_ask(ticker, Side::No, no, &format!("{id}-n")),
+                ],
+            )]
+        };
+        let seeds = [open_utc - 2_000, open_utc - 1_000].map(|at| Frame {
+            seeds: asks(at, "55", "45", "s"),
+            ..frame(at)
+        });
+        let changes = quotes.iter().enumerate().map(|(n, (yes, no))| {
+            let at = open_utc + 500 + 1_000 * n as i64;
+            Frame {
+                changes: asks(at, yes, no, &format!("q{n}")),
+                ..frame(at)
+            }
+        });
+        seeds.into_iter().chain(changes).collect()
+    }
+
+    fn test_order(client_order_id: &str, side: Side, quantity: u64, price: &str) -> Order {
+        Order {
+            client_order_id: client_order_id.into(),
+            source_market_id: "KXBTC15M-TEST-1".into(),
+            source_contract_id: "KXBTC15M-TEST-1-C".into(),
+            side,
+            quantity,
+            price: Decimal::parse(price).unwrap(),
+            available_millionths: 5_000_000,
+        }
+    }
+
+    /// Fixture-only authorization with room for two-contract orders.
+    fn authorized_caps() -> LiveSafetyCaps {
+        LiveSafetyCaps {
+            live_authorized: true,
+            max_contracts_per_order: 2,
+            max_order_debit_1e8: 2 * DOLLAR,
+            max_session_spend_1e8: 10 * DOLLAR,
+            ..LiveSafetyCaps::training_wheels()
+        }
+    }
+
     #[test]
-    fn encodes_both_sides_ioc_fixed_point_schema_and_verifies_signed_headers() {
+    fn encodes_both_sides_on_the_yes_book_and_costs_fills_in_the_bought_contract() {
         let server = MockServer::start(vec!["full", "full"]);
-        let mut caps = LiveSafetyCaps::training_wheels();
-        caps.live_authorized = true;
-        caps.max_contracts_per_order = 2;
-        caps.max_order_debit_1e8 = 2 * DOLLAR;
-        caps.max_session_spend_1e8 = 10 * DOLLAR;
+        let (mut venue, vk) = make_venue(server.base_url(), authorized_caps());
+        let yes_order = test_order("metten-yes-1", Side::Yes, 1, "35");
+        let no_order = test_order("metten-no-2", Side::No, 2, "35");
 
-        let (mut venue, vk) = make_venue(server.base_url(), caps);
-
-        let yes_order = Order {
-            client_order_id: "metten-yes-1".into(),
-            source_market_id: "KXBTC15M-TEST-1".into(),
-            source_contract_id: "KXBTC15M-TEST-1-C".into(),
-            side: Side::Yes,
+        // Each contract fills 1 cent better than its 35 cent limit, plus a $0.0150 fee.
+        let yes_fill = Fill::Full {
             quantity: 1,
-            price: Decimal::parse("35").unwrap(),
-            available_millionths: 5_000_000,
+            charge: Charge {
+                cost: 34_000_000,
+                fee: 1_500_000,
+                debit: 35_500_000,
+            },
         };
-        let no_order = Order {
-            client_order_id: "metten-no-2".into(),
-            source_market_id: "KXBTC15M-TEST-1".into(),
-            source_contract_id: "KXBTC15M-TEST-1-C".into(),
-            side: Side::No,
+        let no_fill = Fill::Full {
             quantity: 2,
-            price: Decimal::parse("62.5").unwrap(),
-            available_millionths: 5_000_000,
+            charge: Charge {
+                cost: 68_000_000,
+                fee: 3_000_000,
+                debit: 71_000_000,
+            },
         };
+        assert_eq!(venue.submit(&yes_order), Some(yes_fill));
+        assert_eq!(venue.submit(&no_order), Some(no_fill));
 
+        {
+            let posts = server.state.recorded_posts.lock().unwrap();
+            let expected = |id: &str, side: &str, count: &str, price: &str| {
+                json!({
+                    "ticker": "KXBTC15M-TEST-1",
+                    "client_order_id": id,
+                    "side": side,
+                    "count": count,
+                    "price": price,
+                    "time_in_force": "immediate_or_cancel",
+                    "self_trade_prevention_type": "taker_at_cross",
+                    "post_only": false,
+                    "reduce_only": false,
+                    "cancel_order_on_pause": true,
+                    "subaccount": 0,
+                    "exchange_index": -1
+                })
+            };
+            // Whole-body equality also proves that no legacy V1 field is sent.
+            assert_eq!(posts.len(), 2);
+            assert_eq!(
+                posts[0].0,
+                expected("metten-yes-1", "bid", "1.00", "0.3500")
+            );
+            assert_eq!(posts[1].0, expected("metten-no-2", "ask", "2.00", "0.6500"));
+
+            // Cryptographically verify signature header
+            let (_, key_id, ts, sig_b64) = &posts[0];
+            assert_eq!(key_id, "test-key-id");
+            let expected_msg = format!("{ts}POST{CREATE_ORDER_PATH}");
+            let sig_bytes = STANDARD.decode(sig_b64).unwrap();
+            let sig = Signature::from_slice(&sig_bytes).unwrap();
+            vk.verify(expected_msg.as_bytes(), &sig).unwrap();
+        }
+
+        // A lookup reports the same NO order and charge from the YES-priced exchange record.
+        let (reported, fill) = venue.lookup("metten-no-2").unwrap();
+        assert_eq!(fill, no_fill);
+        assert_eq!(
+            reported,
+            Order {
+                source_contract_id: String::new(),
+                available_millionths: 0,
+                ..no_order
+            }
+        );
+    }
+
+    #[test]
+    fn yes_side_price_is_an_exact_complement_within_bounds() {
+        let price = |side, cents| yes_price_dollars_4dp(side, Decimal::parse(cents).unwrap());
+        for (side, cents, expected) in [
+            (Side::Yes, "35", "0.3500"),
+            (Side::No, "35", "0.6500"),
+            (Side::Yes, "35.25", "0.3525"),
+            (Side::No, "35.25", "0.6475"),
+            (Side::No, "1", "0.9900"),
+            (Side::No, "99", "0.0100"),
+        ] {
+            assert_eq!(price(side, cents).as_deref(), Ok(expected));
+        }
+        for cents in ["0", "0.99", "99.01", "100", "35.001"] {
+            assert!(price(Side::Yes, cents).is_err());
+            assert!(price(Side::No, cents).is_err());
+        }
+    }
+
+    #[test]
+    fn exchange_records_map_to_the_bought_contract_or_are_refused() {
+        let read = |record: Value| {
+            let contract: WireContract = serde_json::from_value(record).unwrap();
+            let side = contract.bought()?;
+            Some((side, contract.price_1e8(side)?))
+        };
+        let yes = Some((Side::Yes, 65_000_000));
+        let no = Some((Side::No, 35_000_000));
+        for (record, expected) in [
+            (
+                json!({"outcome_side": "yes", "yes_price_dollars": "0.6500"}),
+                yes,
+            ),
+            (
+                json!({"book_side": "bid", "no_price_dollars": "0.3500"}),
+                yes,
+            ),
+            (json!({"side": "bid", "yes_price_dollars": "0.6500"}), yes),
+            (
+                json!({"side": "yes", "action": "buy", "yes_price_dollars": "0.6500"}),
+                yes,
+            ),
+            (
+                json!({"outcome_side": "no", "no_price_dollars": "0.3500"}),
+                no,
+            ),
+            (
+                json!({"book_side": "ask", "yes_price_dollars": "0.6500"}),
+                no,
+            ),
+            (json!({"side": "ask", "yes_price_dollars": "0.6500"}), no),
+            (
+                json!({"side": "no", "action": "buy", "no_price_dollars": "0.3500"}),
+                no,
+            ),
+            (
+                json!({"side": "yes", "action": "sell", "yes_price_dollars": "0.6500"}),
+                no,
+            ),
+            // No direction, ambiguous direction, no price, contradictory or impossible prices.
+            (json!({"yes_price_dollars": "0.6500"}), None),
+            (json!({"side": "yes", "yes_price_dollars": "0.6500"}), None),
+            (
+                json!({"outcome_side": "maybe", "yes_price_dollars": "0.6500"}),
+                None,
+            ),
+            (json!({"outcome_side": "no"}), None),
+            (
+                json!({"outcome_side": "no", "no_price_dollars": "0.3500", "yes_price_dollars": "0.3500"}),
+                None,
+            ),
+            (
+                json!({"outcome_side": "no", "yes_price_dollars": "1.0100"}),
+                None,
+            ),
+        ] {
+            assert_eq!(read(record.clone()), expected, "{record}");
+        }
+    }
+
+    #[test]
+    fn only_a_flat_matching_finished_ack_reports_a_filled_quantity() {
+        let order = test_order("ack-1", Side::Yes, 2, "35");
+        let ack = |change: Value| {
+            let mut body = json!({
+                "order_id": "ord-1",
+                "client_order_id": "ack-1",
+                "fill_count": "1.00",
+                "remaining_count": "0.00",
+                "ts_ms": 1
+            });
+            for (key, value) in change.as_object().unwrap() {
+                body[key] = value.clone();
+            }
+            parse_terminal_ack(&serde_json::to_vec(&body).unwrap(), &order)
+        };
+        let filled = |quantity| Some(("ord-1".to_owned(), quantity));
+        assert_eq!(ack(json!({})), filled(1));
+        assert_eq!(ack(json!({"client_order_id": null})), filled(1));
+        assert_eq!(ack(json!({"fill_count": "0.00"})), filled(0));
+        assert_eq!(
+            ack(json!({"fill_count": "2.00", "status": "executed"})),
+            filled(2)
+        );
+        for refused in [
+            json!({"order_id": ""}),
+            json!({"client_order_id": "other"}),
+            json!({"fill_count": "3.00"}),
+            json!({"fill_count": "0.50"}),
+            json!({"fill_count": null}),
+            json!({"remaining_count": null}),
+            json!({"fill_count": "0.00", "remaining_count": "2.00"}),
+            json!({"status": "resting"}),
+        ] {
+            assert_eq!(ack(refused.clone()), None, "{refused}");
+        }
+        let wrapped = json!({"order": {"order_id": "ord-1", "fill_count": "0.00", "remaining_count": "0.00"}});
+        assert_eq!(
+            parse_terminal_ack(&serde_json::to_vec(&wrapped).unwrap(), &order),
+            None
+        );
+    }
+
+    #[test]
+    fn http_errors_and_unproven_acks_are_never_zero_fills() {
+        for status in [
+            "400", "401", "403", "404", "409", "410", "422", "429", "500",
+        ] {
+            let server = MockServer::start(vec![status]);
+            let (mut venue, _) = make_venue(server.base_url(), authorized_caps());
+            assert_eq!(venue.submit(&test_order("e-1", Side::No, 1, "35")), None);
+            let diagnostics = venue.diagnostics();
+            let diagnostics = diagnostics.lock().unwrap();
+            assert_eq!(
+                diagnostics.last_refusal,
+                Some(SafetyRefusal::ExchangeError {
+                    status: status.parse().unwrap(),
+                    code: "invalid_parameters".into()
+                })
+            );
+            assert_eq!((diagnostics.submit_requests, diagnostics.spent_1e8), (1, 0));
+        }
+
+        // The ACK reports a fill whose records are not readable yet, so its cost is unknown.
+        let server = MockServer::start(vec!["fills_missing"]);
+        let (mut venue, _) = make_venue(server.base_url(), authorized_caps());
+        assert_eq!(venue.submit(&test_order("e-2", Side::No, 1, "35")), None);
+        assert_eq!(venue.lookup("e-2"), None);
+
+        // An ACK that still reports contracts remaining is settled by the order's final status.
+        let server = MockServer::start(vec!["partial_1_remaining"]);
+        let (mut venue, _) = make_venue(server.base_url(), authorized_caps());
+        assert_eq!(venue.submit(&test_order("e-3", Side::No, 2, "35")), None);
         assert!(matches!(
-            venue.submit(&yes_order),
-            Some(Fill::Full { quantity: 1, .. })
-        ));
-        assert!(matches!(
-            venue.submit(&no_order),
-            Some(Fill::Full { quantity: 2, .. })
+            venue.lookup("e-3"),
+            Some((_, Fill::Partial { quantity: 1, charge })) if charge.cost == 35_000_000
         ));
 
-        let posts = server.state.recorded_posts.lock().unwrap();
-        assert_eq!(posts.len(), 2);
+        // A canceled order with no fills is a zero fill; an executed one contradicts itself.
+        let server = MockServer::start(vec!["zero"]);
+        let (mut venue, _) = make_venue(server.base_url(), authorized_caps());
+        let zero = venue.submit(&test_order("e-4", Side::No, 1, "35"));
+        assert!(matches!(zero, Some(Fill::Zero { .. })));
+        assert!(matches!(venue.lookup("e-4"), Some((_, Fill::Zero { .. }))));
+        server.state.orders.lock().unwrap()[0]["status"] = json!("executed");
+        assert_eq!(venue.lookup("e-4"), None);
+    }
 
-        // Verify YES payload
-        let (yes_body, key_id, ts, sig_b64) = &posts[0];
-        assert_eq!(key_id, "test-key-id");
-        assert_eq!(yes_body["action"], "buy");
-        assert_eq!(yes_body["type"], "limit");
-        assert_eq!(yes_body["side"], "yes");
-        assert_eq!(yes_body["time_in_force"], "immediate_or_cancel");
-        assert_eq!(yes_body["count_fp"], "1.00");
-        assert_eq!(yes_body["yes_price_dollars"], "0.3500");
-        assert!(yes_body.get("no_price_dollars").is_none());
-        assert!(yes_body.get("expiration_time").is_none());
+    #[test]
+    fn exchange_400_blocks_further_purchases_instead_of_retrying_as_a_liquidity_miss() {
+        let dir = unique_dir("refused");
+        let server = MockServer::start(vec!["400"]);
+        let (venue, _) = make_venue(server.base_url(), authorized_caps());
+        let engine = Arc::new(
+            Engine::open_with_venue(dir.join("session.sqlite"), |_| Box::new(venue)).unwrap(),
+        );
+        let (version_id, settings) = save_test_strategy_and_settings(&engine, "2");
+        let frames = quote_frames(
+            "KXBTC15M-REFUSED1",
+            1_700_000_002_000,
+            &[("35", "65"), ("34", "66"), ("33", "67")],
+        );
+        let (summary, _) = replay_observed_frames(&engine, version_id, settings, &frames).unwrap();
 
-        // Cryptographically verify signature header
-        let expected_msg = format!("{ts}POST{CREATE_ORDER_PATH}");
-        let sig_bytes = STANDARD.decode(sig_b64).unwrap();
-        let sig = Signature::from_slice(&sig_bytes).unwrap();
-        vk.verify(expected_msg.as_bytes(), &sig).unwrap();
-
-        // Verify NO payload
-        let (no_body, ..) = &posts[1];
-        assert_eq!(no_body["action"], "buy");
-        assert_eq!(no_body["side"], "no");
-        assert_eq!(no_body["count_fp"], "2.00");
-        assert_eq!(no_body["no_price_dollars"], "0.6250");
-        assert!(no_body.get("yes_price_dollars").is_none());
+        // Two later eligible quotes must not send another order.
+        assert_eq!(server.state.recorded_posts.lock().unwrap().len(), 1);
+        let run_id: i64 = summary.run_id.parse().unwrap();
+        let history = engine.paper_history(Some(run_id), None).unwrap();
+        assert_eq!(
+            history.markets[0].attempt_state.as_deref(),
+            Some("dispatched")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn safety_caps_refuse_unauthorized_oversized_and_over_budget_before_network() {
         let server = MockServer::start(vec!["full"]);
-        let order_1 = Order {
-            client_order_id: "cap-1".into(),
-            source_market_id: "KXBTC15M-CAP".into(),
-            source_contract_id: "KXBTC15M-CAP-C".into(),
-            side: Side::Yes,
-            quantity: 1,
-            price: Decimal::parse("35").unwrap(),
-            available_millionths: 5_000_000,
-        };
+        let order_1 = test_order("cap-1", Side::Yes, 1, "35");
 
         // 1. Default training_wheels has live_authorized = false -> zero HTTP calls
         let (mut unauth_venue, _) =
@@ -1393,17 +1604,12 @@ mod tests {
     }
 
     #[test]
-    fn engine_lifecycle_partial_zero_reject_and_full_fill_never_reuses_client_order_id() {
+    fn engine_lifecycle_zero_partial_and_full_fill_never_reuses_client_order_id() {
         let dir = unique_dir("lifecycle");
         let db = dir.join("session.sqlite");
-        // Sequence: 422 rejection -> zero fill -> partial fill (1 of 2) -> remainder full fill (1 of 1)
-        let server = MockServer::start(vec!["reject_422", "zero", "partial_1", "full"]);
-        let mut caps = LiveSafetyCaps::training_wheels();
-        caps.live_authorized = true;
-        caps.max_contracts_per_order = 2;
-        caps.max_order_debit_1e8 = 2 * DOLLAR;
-        caps.max_session_spend_1e8 = 10 * DOLLAR;
-        let (venue, _) = make_venue(server.base_url(), caps);
+        // Sequence: zero fill -> partial fill (1 of 2) -> remainder full fill (1 of 1)
+        let server = MockServer::start(vec!["zero", "partial_1", "full"]);
+        let (venue, _) = make_venue(server.base_url(), authorized_caps());
 
         let engine = Arc::new(Engine::open_with_venue(&db, |_| Box::new(venue)).unwrap());
         let (version_id, settings) = save_test_strategy_and_settings(&engine, "2");
@@ -1412,157 +1618,38 @@ mod tests {
         let open_utc = base + 2_000;
         let close_utc = open_utc + 900_000;
         let ticker = "KXBTC15M-LIFE1";
-        let market = FrameMarket {
-            ticker: ticker.into(),
-            contract: "KXBTC15M-LIFE1-C".into(),
+        // 34c -> zero; 35c -> 1 of 2 @ $0.35; 34c -> last 1 @ $0.33 (1c improvement).
+        let mut frames = quote_frames(
+            ticker,
             open_utc,
-            verified: true,
-            opening: Some(Decimal::parse("85000").unwrap()),
-        };
-
-        let frames = vec![
-            Frame {
-                read_utc: base,
-                now_utc: base,
-                open: [true, false, false, false],
-                heard_utc: [Some(base), None, None, None, None, None],
-                epochs: [1; 6],
-                markets: vec![market.clone()],
-                seeds: vec![(
-                    base,
-                    Stream::Book as usize,
-                    vec![
-                        make_ask(ticker, Side::Yes, "55", "s-y"),
-                        make_ask(ticker, Side::No, "45", "s-n"),
-                    ],
-                )],
-                confirmations: vec![(base, Stream::Book as usize)],
-                ..Default::default()
-            },
-            Frame {
-                read_utc: base + 1_000,
-                now_utc: base + 1_000,
-                open: [true, false, false, false],
-                heard_utc: [Some(base + 1_000), None, None, None, None, None],
-                epochs: [1; 6],
-                markets: vec![market.clone()],
-                seeds: vec![(
-                    base + 1_000,
-                    Stream::Book as usize,
-                    vec![
-                        make_ask(ticker, Side::Yes, "55", "s-y"),
-                        make_ask(ticker, Side::No, "45", "s-n"),
-                    ],
-                )],
-                confirmations: vec![(base + 1_000, Stream::Book as usize)],
-                ..Default::default()
-            },
-            // Quote 1: 35c -> 422 rejection (Fill::Zero)
-            Frame {
-                read_utc: open_utc + 500,
-                now_utc: open_utc + 500,
-                open: [true, false, false, false],
-                heard_utc: [Some(open_utc + 500), None, None, None, None, None],
-                epochs: [1; 6],
-                markets: vec![market.clone()],
-                confirmations: vec![(open_utc + 500, Stream::Book as usize)],
-                changes: vec![(
-                    open_utc + 500,
-                    Stream::Book as usize,
-                    vec![
-                        make_ask(ticker, Side::Yes, "35", "q1-y"),
-                        make_ask(ticker, Side::No, "65", "q1-n"),
-                    ],
-                )],
-                ..Default::default()
-            },
-            // Quote 2: 34c -> IOC canceled zero fill
-            Frame {
-                read_utc: open_utc + 1_500,
-                now_utc: open_utc + 1_500,
-                open: [true, false, false, false],
-                heard_utc: [Some(open_utc + 1_500), None, None, None, None, None],
-                epochs: [1; 6],
-                markets: vec![market.clone()],
-                confirmations: vec![(open_utc + 1_500, Stream::Book as usize)],
-                changes: vec![(
-                    open_utc + 1_500,
-                    Stream::Book as usize,
-                    vec![
-                        make_ask(ticker, Side::Yes, "34", "q2-y"),
-                        make_ask(ticker, Side::No, "66", "q2-n"),
-                    ],
-                )],
-                ..Default::default()
-            },
-            // Quote 3: 35c -> partial fill 1 of 2 @ $0.35 + $0.0150 fee
-            Frame {
-                read_utc: open_utc + 2_500,
-                now_utc: open_utc + 2_500,
-                open: [true, false, false, false],
-                heard_utc: [Some(open_utc + 2_500), None, None, None, None, None],
-                epochs: [1; 6],
-                markets: vec![market.clone()],
-                confirmations: vec![(open_utc + 2_500, Stream::Book as usize)],
-                changes: vec![(
-                    open_utc + 2_500,
-                    Stream::Book as usize,
-                    vec![
-                        make_ask(ticker, Side::Yes, "35", "q3-y"),
-                        make_ask(ticker, Side::No, "65", "q3-n"),
-                    ],
-                )],
-                ..Default::default()
-            },
-            // Quote 4: 34c -> remainder 1 of 1 full fill @ $0.33 (1c improvement!) + $0.0150 fee
-            Frame {
-                read_utc: open_utc + 3_500,
-                now_utc: open_utc + 3_500,
-                open: [true, false, false, false],
-                heard_utc: [Some(open_utc + 3_500), None, None, None, None, None],
-                epochs: [1; 6],
-                markets: vec![market.clone()],
-                confirmations: vec![(open_utc + 3_500, Stream::Book as usize)],
-                changes: vec![(
-                    open_utc + 3_500,
-                    Stream::Book as usize,
-                    vec![
-                        make_ask(ticker, Side::Yes, "34", "q4-y"),
-                        make_ask(ticker, Side::No, "66", "q4-n"),
-                    ],
-                )],
-                ..Default::default()
-            },
-            // Post-close settlement (YES wins)
-            Frame {
-                read_utc: close_utc + 2_000,
-                now_utc: close_utc + 2_000,
-                open: [true, false, false, false],
-                heard_utc: [Some(close_utc + 2_000), None, None, None, None, None],
-                epochs: [1; 6],
-                markets: vec![],
-                confirmations: vec![(close_utc + 2_000, Stream::Book as usize)],
-                results: vec![(ticker.into(), Side::Yes, close_utc, close_utc + 1_000)],
-                rotated: true,
-                ..Default::default()
-            },
-        ];
+            &[("34", "66"), ("35", "65"), ("34", "66")],
+        );
+        // Post-close settlement (YES wins)
+        frames.push(Frame {
+            read_utc: close_utc + 2_000,
+            now_utc: close_utc + 2_000,
+            open: [true, false, false, false],
+            heard_utc: [Some(close_utc + 2_000), None, None, None, None, None],
+            epochs: [1; 6],
+            markets: vec![],
+            confirmations: vec![(close_utc + 2_000, Stream::Book as usize)],
+            results: vec![(ticker.into(), Side::Yes, close_utc, close_utc + 1_000)],
+            rotated: true,
+            ..Default::default()
+        });
 
         let (summary, _) = replay_observed_frames(&engine, version_id, settings, &frames).unwrap();
         let run_id: i64 = summary.run_id.parse().unwrap();
 
-        // Verify 4 distinct client_order_ids were sent and the 4th only requested the 1 remaining contract!
+        // Verify distinct client_order_ids were sent and the last only requested the 1 remaining contract!
         let posts = server.state.recorded_posts.lock().unwrap();
-        assert_eq!(posts.len(), 4);
         let ids: BTreeSet<&str> = posts
             .iter()
             .map(|(b, ..)| b["client_order_id"].as_str().unwrap())
             .collect();
-        assert_eq!(ids.len(), 4, "client_order_id must never be reused");
-        assert_eq!(posts[0].0["count_fp"], "2.00");
-        assert_eq!(posts[1].0["count_fp"], "2.00");
-        assert_eq!(posts[2].0["count_fp"], "2.00");
-        assert_eq!(posts[3].0["count_fp"], "1.00");
+        assert_eq!(ids.len(), 3, "client_order_id must never be reused");
+        let counts: Vec<_> = posts.iter().map(|(b, ..)| b["count"].clone()).collect();
+        assert_eq!(counts, ["2.00", "2.00", "1.00"]);
 
         let history = engine.paper_history(Some(run_id), None).unwrap();
         assert_eq!(history.markets.len(), 1);
@@ -1583,13 +1670,8 @@ mod tests {
     fn lost_reply_reconciles_via_paginated_orders_and_fills_without_duplicate_send() {
         let dir = unique_dir("lost-reply");
         let db = dir.join("session.sqlite");
-        let server = MockServer::start(vec!["drop_after_exec_2"]);
-        let mut caps = LiveSafetyCaps::training_wheels();
-        caps.live_authorized = true;
-        caps.max_contracts_per_order = 2;
-        caps.max_order_debit_1e8 = 2 * DOLLAR;
-        caps.max_session_spend_1e8 = 10 * DOLLAR;
-
+        let server = MockServer::start(vec!["drop_after_exec"]);
+        let caps = authorized_caps();
         let (venue1, _) = make_venue(server.base_url(), caps.clone());
         let engine1 = Arc::new(Engine::open_with_venue(&db, |_| Box::new(venue1)).unwrap());
         let (version_id, settings) = save_test_strategy_and_settings(&engine1, "2");
@@ -1598,71 +1680,8 @@ mod tests {
         let open_utc = base + 2_000;
         let close_utc = open_utc + 900_000;
         let ticker = "KXBTC15M-LOST1";
-        let market = FrameMarket {
-            ticker: ticker.into(),
-            contract: "KXBTC15M-LOST1-C".into(),
-            open_utc,
-            verified: true,
-            opening: Some(Decimal::parse("85000").unwrap()),
-        };
-
-        let frames = vec![
-            Frame {
-                read_utc: base,
-                now_utc: base,
-                open: [true, false, false, false],
-                heard_utc: [Some(base), None, None, None, None, None],
-                epochs: [1; 6],
-                markets: vec![market.clone()],
-                seeds: vec![(
-                    base,
-                    Stream::Book as usize,
-                    vec![
-                        make_ask(ticker, Side::Yes, "55", "s-y"),
-                        make_ask(ticker, Side::No, "45", "s-n"),
-                    ],
-                )],
-                confirmations: vec![(base, Stream::Book as usize)],
-                ..Default::default()
-            },
-            Frame {
-                read_utc: base + 1_000,
-                now_utc: base + 1_000,
-                open: [true, false, false, false],
-                heard_utc: [Some(base + 1_000), None, None, None, None, None],
-                epochs: [1; 6],
-                markets: vec![market.clone()],
-                seeds: vec![(
-                    base + 1_000,
-                    Stream::Book as usize,
-                    vec![
-                        make_ask(ticker, Side::Yes, "55", "s-y"),
-                        make_ask(ticker, Side::No, "45", "s-n"),
-                    ],
-                )],
-                confirmations: vec![(base + 1_000, Stream::Book as usize)],
-                ..Default::default()
-            },
-            // Quote triggers order: mock server executes 2 fills and drops the TCP connection!
-            Frame {
-                read_utc: open_utc + 500,
-                now_utc: open_utc + 500,
-                open: [true, false, false, false],
-                heard_utc: [Some(open_utc + 500), None, None, None, None, None],
-                epochs: [1; 6],
-                markets: vec![market],
-                confirmations: vec![(open_utc + 500, Stream::Book as usize)],
-                changes: vec![(
-                    open_utc + 500,
-                    Stream::Book as usize,
-                    vec![
-                        make_ask(ticker, Side::Yes, "35", "lost-y"),
-                        make_ask(ticker, Side::No, "65", "lost-n"),
-                    ],
-                )],
-                ..Default::default()
-            },
-        ];
+        // The quote triggers an order: the server executes 2 fills and drops the TCP connection!
+        let frames = quote_frames(ticker, open_utc, &[("35", "65")]);
 
         let (summary, _) = replay_observed_frames(&engine1, version_id, settings, &frames).unwrap();
         let run_id: i64 = summary.run_id.parse().unwrap();

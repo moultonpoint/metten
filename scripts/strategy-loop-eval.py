@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 """Grade candidate strategies on recorded tapes: tune on the earlier ones, gate on the newest."""
 import argparse
+from datetime import datetime, timezone
 from decimal import Decimal
 import json
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 
 MARKET_MS = 900_000
+HOLDOUT_FRACTION = 0.3
+MIN_TRADES = 30
+MAX_FINALISTS = 3
 DISCLAIMER = (
     "Replay of recorded paper data. KEEP means eligible for the paper arena only; "
     "it is not evidence of live fills or profitability."
@@ -23,18 +28,20 @@ def tape_head(path):
         for line in lines:
             try:
                 frame = json.loads(line)
+                if not isinstance(frame["now_utc"], int):
+                    continue
                 first = frame["now_utc"] if first is None else first
                 markets = frame["markets"]
                 if markets:
                     # Real 15-minute markets open exactly on the quarter hour.
                     # shortcut: misses fixtures with aligned opens, upgrade if recordings gain an origin field.
                     return first, any(m["open_utc"] % MARKET_MS for m in markets)
-            except (ValueError, KeyError, TypeError):
+            except (ValueError, KeyError, TypeError, RecursionError):
                 continue
     return first, False
 
 
-def split_tapes(recording, holdout_fraction):
+def split_tapes(recording):
     """Order tapes by recorded time (not file name); the newest fraction is the holdout."""
     if recording.is_dir():
         paths = sorted(recording.glob("frames-*.jsonl")) or sorted(recording.glob("*.jsonl"))
@@ -47,18 +54,17 @@ def split_tapes(recording, holdout_fraction):
     flags = [f"{path.name} has no readable frames and was left out" for path, first, _ in heads if first is None]
     synthetic = [path.name for path, _, fake in heads if fake]
     ordered = [path for _, _, path in tapes]
-    count = 0 if len(ordered) < 2 else min(len(ordered) - 1, max(1, round(len(ordered) * holdout_fraction)))
+    count = 0 if len(ordered) < 2 else max(1, round(len(ordered) * HOLDOUT_FRACTION))
     cut = len(ordered) - count
     return ordered[:cut], ordered[cut:], synthetic, flags
 
 
 def candidate_files(directory, settings):
-    # Same helper-file rule as `metten arena` and `metten replay`.
-    return [
-        path for path in sorted(directory.iterdir())
-        if path.is_file() and path.suffix.lower() == ".json" and path.resolve() != settings.resolve()
-        and not any(word in path.name.lower() for word in ("settings", "scenario"))
-    ]
+    """Return (candidates, helper files skipped by the same name rule as `metten arena`)."""
+    files = [path for path in sorted(directory.iterdir())
+             if path.is_file() and path.suffix.lower() == ".json" and path.resolve() != settings.resolve()]
+    helpers = [path for path in files if any(word in path.name.lower() for word in ("settings", "scenario"))]
+    return [path for path in files if path not in helpers], helpers
 
 
 def replay(binary, strategies, settings, tapes, work):
@@ -78,8 +84,10 @@ def replay(binary, strategies, settings, tapes, work):
 
 def metrics(row):
     skips = row["skip_reasons"]
+    # Cash change, not settled net: a purchase whose result is missing must count as its full cost.
+    net = Decimal(row["ending_cash_usd"]) - Decimal(row["starting_balance_usd"])
     return {
-        "net_usd": row["settled_net_usd"],
+        "net_usd": f"{net:f}",
         "max_drawdown_usd": row["max_drawdown_usd"],
         "filled": row["full_fills"] + row["partial_fills"],
         "attempted": row["attempts"],
@@ -92,7 +100,7 @@ def metrics(row):
     }
 
 
-def grade(tuning, holdout, synthetic, min_trades):
+def grade(tuning, holdout, synthetic):
     """Return every reason to discard; an empty list means KEEP."""
     reasons = [f"{name} replay error: {window['error']}"
                for name, window in (("tuning", tuning), ("holdout", holdout)) if window and window["error"]]
@@ -102,8 +110,8 @@ def grade(tuning, holdout, synthetic, min_trades):
         reasons.append("tuning net not positive")
     if not holdout:
         return reasons + ["no holdout tape"]
-    if holdout["settled"] < min_trades:
-        reasons.append(f"low sample: {holdout['settled']} settled holdout trades, need {min_trades}")
+    if holdout["settled"] < MIN_TRADES:
+        reasons.append(f"low sample: {holdout['settled']} settled holdout trades, need {MIN_TRADES}")
     if Decimal(holdout["net_usd"]) <= 0:
         reasons.append("holdout net not positive")
     return reasons
@@ -117,15 +125,21 @@ def rank_key(row):
     return (row["verdict"] == "DISCARD", -Decimal(tuning["net_usd"]), Decimal(tuning["max_drawdown_usd"]), row["strategy"])
 
 
-def evaluate(binary, candidates, settings, recording, holdout_fraction=0.3, min_trades=30, tuning_only=False):
-    files = candidate_files(candidates, settings)
+def evaluate(binary, candidates, settings, recording, open_holdout=False):
+    files, helpers = candidate_files(candidates, settings)
     if not files:
         raise ValueError(f"no candidate strategy JSON files in {candidates}")
-    tuning_tapes, holdout_tapes, synthetic, flags = split_tapes(recording, holdout_fraction)
+    if open_holdout and len(files) > MAX_FINALISTS:
+        raise ValueError(f"the holdout opens for at most {MAX_FINALISTS} finalists, found {len(files)}")
+    tuning_tapes, holdout_tapes, synthetic, flags = split_tapes(recording)
+    flags += [f"{path.name} was skipped as a settings or scenario file" for path in helpers]
     if synthetic:
         flags.append(f"SYNTHETIC tape, so nothing can be kept: {', '.join(synthetic)}")
     if not holdout_tapes:
         flags.append("Only one tape, so there is no holdout and nothing can be kept")
+    elif not open_holdout:
+        start = datetime.fromtimestamp(tape_head(holdout_tapes[0])[0] / 1000, timezone.utc)
+        flags.append(f"Holdout closed: {len(holdout_tapes)} tape(s) starting {start:%Y-%m-%d %H:%M} UTC")
     rows, staged, windows, results = [], {}, {}, {}
     with tempfile.TemporaryDirectory(prefix="metten-strategy-loop-") as temporary:
         root = Path(temporary)
@@ -143,26 +157,26 @@ def evaluate(binary, candidates, settings, recording, holdout_fraction=0.3, min_
                              "reasons": [f"rejected by metten validate: {detail[-1]}"]})
             else:
                 staged[copy.name] = path.name
-        for name, tapes in (("tuning", tuning_tapes), ("holdout", [] if tuning_only else holdout_tapes)):
+        for name, tapes in (("tuning", tuning_tapes), ("holdout", holdout_tapes if open_holdout else [])):
             if tapes and staged:
                 recorded, results[name] = replay(binary, strategies, settings, tapes, root / name)
                 windows[name] = {"tapes": [tape.name for tape in tapes]} | {
                     key: recorded[key] for key in ("frames_loaded", "skipped_corrupt_lines", "first_utc_ms", "last_utc_ms")}
                 if recorded["skipped_corrupt_lines"]:
                     flags.append(f"{name}: {recorded['skipped_corrupt_lines']} corrupt lines skipped")
-    if "holdout" in windows and windows["tuning"]["last_utc_ms"] > windows["holdout"]["first_utc_ms"]:
-        raise ValueError("tuning and holdout tapes overlap in time; remove duplicate or parallel recordings")
+                if name == "tuning" and holdout_tapes and recorded["last_utc_ms"] > tape_head(holdout_tapes[0])[0]:
+                    raise ValueError("tuning and holdout tapes overlap in time; remove duplicate or parallel recordings")
     for copy, strategy in staged.items():
         tuning = metrics(results["tuning"][copy])
         holdout = metrics(results["holdout"][copy]) if "holdout" in results else None
-        if tuning_only:
+        if not open_holdout:
             verdict, reasons = "UNGRADED", ["holdout not opened"]
         else:
-            reasons = grade(tuning, holdout, synthetic, min_trades)
+            reasons = grade(tuning, holdout, synthetic)
             verdict = "DISCARD" if reasons else "KEEP"
         rows.append({"strategy": strategy, "verdict": verdict, "tuning": tuning, "holdout": holdout, "reasons": reasons})
     rows.sort(key=rank_key)
-    return {"disclaimer": DISCLAIMER, "flags": flags, "min_trades": min_trades, "windows": windows, "strategies": rows}
+    return {"disclaimer": DISCLAIMER, "flags": flags, "min_trades": MIN_TRADES, "windows": windows, "strategies": rows}
 
 
 def table(header, rows):
@@ -182,9 +196,9 @@ def markdown(board):
         hours = (window["last_utc_ms"] - window["first_utc_ms"]) / 3_600_000
         parts.append(f"## {name.capitalize()}: {len(window['tapes'])} tape(s), {hours:.1f} hours")
         parts.append(table(
-            ["Strategy", "Net $", "Max drawdown $", "Filled/attempted", "Settled", "Win rate %", "Fees $", "Top skip reason"],
+            ["Strategy", "Net $", "Max drawdown $", "Filled/attempted", "Settled", "Unsettled", "Win rate %", "Fees $", "Top skip reason"],
             [[row["strategy"], m["net_usd"], m["max_drawdown_usd"], f"{m['filled']}/{m['attempted']}", m["settled"],
-              m["win_rate_pct"], m["fees_usd"], m["top_skip_reason"]]
+              m["unsettled"], m["win_rate_pct"], m["fees_usd"], m["top_skip_reason"]]
              for row in board["strategies"] if (m := row[name])]))
     return "\n\n".join(parts) + "\n"
 
@@ -195,16 +209,13 @@ def main():
     parser.add_argument("settings", type=Path, help="paper settings JSON")
     parser.add_argument("recording", type=Path, help="one .jsonl tape or a directory of rolling tapes")
     parser.add_argument("--metten", type=Path, default=Path("target/release/metten"), help="built metten binary")
-    parser.add_argument("--holdout-fraction", type=float, default=0.3)
-    parser.add_argument("--min-trades", type=int, default=30, help="settled holdout trades needed for KEEP")
-    parser.add_argument("--tuning-only", action="store_true", help="iterate without opening the holdout")
+    parser.add_argument("--open-holdout", action="store_true", help=f"final grading, for at most {MAX_FINALISTS} finalists")
     parser.add_argument("--out", type=Path, help="directory for scoreboard.json and scoreboard.md")
     args = parser.parse_args()
-    if not 0 < args.holdout_fraction < 1 or args.min_trades < 1:
-        parser.error("--holdout-fraction must be between 0 and 1, and --min-trades at least 1")
+    # Raise on SIGTERM so subprocess.run kills its replay and the temporary directory is removed.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     try:
-        board = evaluate(args.metten.resolve(), args.candidates, args.settings, args.recording,
-                         args.holdout_fraction, args.min_trades, args.tuning_only)
+        board = evaluate(args.metten.resolve(), args.candidates, args.settings, args.recording, args.open_holdout)
         if args.out:
             args.out.mkdir(parents=True, exist_ok=True)
             (args.out / "scoreboard.json").write_text(json.dumps(board, indent=2) + "\n", encoding="utf-8")

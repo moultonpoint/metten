@@ -299,8 +299,9 @@ pub fn load_strategy_catalog(dir: &Path) -> Vec<StrategyDocSummary> {
         .collect()
 }
 
-/// Unified accounting metrics computed from a run summary and its full market receipts.
-#[derive(Clone, Debug)]
+/// Unified accounting metrics computed from a run summary and its full market receipts;
+/// money is in `10^-8` USD.
+#[derive(Clone, Debug, Serialize)]
 pub struct ScoredMetrics {
     pub control_state: String,
     pub cash: i64,

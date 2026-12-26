@@ -2,6 +2,7 @@
 //! single-strategy observed paper execution, and parallel multi-strategy Strategy Arena.
 
 pub mod arena;
+pub mod backup;
 pub mod http;
 pub mod ledger;
 pub mod paper;

@@ -43,7 +43,7 @@ def executable(target):
 
 def check_database(workspace):
     with sqlite3.connect(f"file:{workspace / 'session.sqlite'}?mode=ro", uri=True) as db:
-        if db.execute("PRAGMA user_version").fetchone() != (9,):
+        if db.execute("PRAGMA user_version").fetchone() != (10,):
             raise ValueError("Unexpected paper schema")
         if db.execute("SELECT cash FROM paper_runs ORDER BY run_id").fetchall() != [(10736870000,), (17368750000,)]:
             raise ValueError("Paper cash did not reconcile")

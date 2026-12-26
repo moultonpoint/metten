@@ -11,6 +11,7 @@ test('bundled example strategies are valid format-2 strategy JSON', () => {
     'examples/learning.json',
     'examples/learning-tight-cap.json',
     'examples/reversal-2tick.json',
+    'examples/reversal-2tick-exits.json',
     'examples/eth15m-reversal-2tick.json',
   ]) {
     const raw = fs.readFileSync(path.join(root, name), 'utf8');
@@ -29,6 +30,15 @@ test('the ETH example is the BTC reversal strategy on another series', () => {
   assert.equal(series, 'KXETH15M');
   assert.notEqual(name, btcName);
   assert.deepEqual(rules, btcRules);
+});
+
+test('the exits example is the reversal strategy with exits and nothing else changed', () => {
+  const read = (name) => JSON.parse(fs.readFileSync(path.join(root, 'examples', name), 'utf8'));
+  const { name, exits, ...rules } = read('reversal-2tick-exits.json');
+  const { name: heldName, ...heldRules } = read('reversal-2tick.json');
+  assert.notEqual(name, heldName);
+  assert.deepEqual(rules, heldRules);
+  assert.deepEqual(exits.map((exit) => exit.id), ['take_profit', 'stop_loss', 'reversal_faded']);
 });
 
 test('examples/btc15m-reversal-sample.jsonl contains valid version-1 observed frames', () => {

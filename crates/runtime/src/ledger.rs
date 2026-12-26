@@ -314,6 +314,7 @@ pub struct ScoredMetrics {
     pub cash: i64,
     pub starting_balance: i64,
     pub pending_holdings: i64,
+    /// Realized results: sales before settlement plus settlements.
     pub settled_net_sum: i64,
     pub total_fees: i64,
     pub max_drawdown: i64,
@@ -351,7 +352,7 @@ pub fn collect_engine_markets(engine: &Engine, run_id: i64) -> Result<Vec<Market
 
 /// Scores a run summary and its complete market history into exact fixed-point metrics.
 pub fn score_markets(run: Option<&RunSummary>, rows: &[MarketReceipt]) -> ScoredMetrics {
-    // Chronological order for exact peak-to-trough drawdown across settled markets.
+    // Chronological order for exact peak-to-trough drawdown across realized results.
     let mut ordered: Vec<&MarketReceipt> = rows.iter().collect();
     ordered.sort_by_key(|r| (parse_i64(&r.open_utc_ms), parse_i64(&r.paper_market_id)));
 
@@ -366,7 +367,6 @@ pub fn score_markets(run: Option<&RunSummary>, rows: &[MarketReceipt]) -> Scored
     let mut wins = 0u64;
     let mut losses = 0u64;
     let mut total_fees: i64 = 0;
-    let mut settled_net_sum: i64 = 0;
     let mut equity: i64 = 0;
     let mut peak: i64 = 0;
     let mut max_drawdown: i64 = 0;
@@ -397,27 +397,30 @@ pub fn score_markets(run: Option<&RunSummary>, rows: &[MarketReceipt]) -> Scored
         if filled > 0 {
             markets_traded += 1;
             filled_contracts += filled;
-            if let Some(ref fee_str) = row.fee {
+            let exit = row.exit.as_ref();
+            for fee_str in [row.fee.as_ref(), exit.map(|x| &x.fee)]
+                .into_iter()
+                .flatten()
+            {
                 total_fees = total_fees.saturating_add(parse_i64(fee_str));
             }
-            if let Some(ref net_str) = row.settled_net {
-                let net = parse_i64(net_str);
-                settled_net_sum = settled_net_sum.saturating_add(net);
-                equity = equity.saturating_add(net);
-                if equity > peak {
-                    peak = equity;
-                }
-                let dd = peak.saturating_sub(equity);
-                if dd > max_drawdown {
-                    max_drawdown = dd;
-                }
-                if net > 0 {
-                    wins += 1;
-                } else if net < 0 {
-                    losses += 1;
-                }
-            } else {
+            // A sale's result counts at once; contracts still held wait for settlement.
+            let before = equity;
+            for net_str in [exit.map(|x| &x.net), row.settled_net.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                equity = equity.saturating_add(parse_i64(net_str));
+                peak = peak.max(equity);
+                max_drawdown = max_drawdown.max(peak.saturating_sub(equity));
+            }
+            let sold = exit.map_or(0, |x| x.filled_quantity.parse::<u64>().unwrap_or(0));
+            if row.settled_net.is_none() && sold < filled {
                 unsettled_markets += 1;
+            } else if equity > before {
+                wins += 1;
+            } else if equity < before {
+                losses += 1;
             }
         } else {
             *skip_reasons.entry(row.reason.clone()).or_insert(0) += 1;
@@ -447,7 +450,7 @@ pub fn score_markets(run: Option<&RunSummary>, rows: &[MarketReceipt]) -> Scored
         cash,
         starting_balance,
         pending_holdings,
-        settled_net_sum,
+        settled_net_sum: equity,
         total_fees,
         max_drawdown,
         markets_seen,
@@ -512,6 +515,7 @@ mod tests {
             purchase_check: None,
             attempt_count: attempt_count.into(),
             recovery: None,
+            exit: None,
         }
     }
 
@@ -571,6 +575,46 @@ mod tests {
         assert_eq!(scored.max_drawdown, 30_000_000);
         assert_eq!(scored.skip_reasons.get("condition_false"), Some(&1));
         assert_eq!(scored.skip_reasons.get("insufficient_quantity"), Some(&1));
+    }
+
+    #[test]
+    fn score_markets_counts_a_sale_as_a_result_and_its_remainder_until_settled() {
+        let sold = |id: &str, quantity: &str, net: &str, settled: Option<&str>| {
+            let mut row = sample_receipt(id, id, "exited", "1", Some("full"), Some("3"), settled);
+            row.exit = Some(metten_engine::paper::ExitReceipt {
+                rule_id: "out".into(),
+                state: "full".into(),
+                price: "20000000".into(),
+                requested_quantity: "3".into(),
+                filled_quantity: quantity.into(),
+                proceeds: "0".into(),
+                fee: "500000".into(),
+                net: net.into(),
+                virtual_ms: "0".into(),
+                recorded_at: "0".into(),
+                attempt_count: "1".into(),
+            });
+            row
+        };
+        let scored = score_markets(
+            None,
+            &[
+                // Sold out at a loss: finished without any settlement.
+                sold("1", "3", "-40", None),
+                // One sold at a loss, two still held.
+                sold("2", "1", "-10", None),
+                // A sale loss that the remainder's settlement more than recovers.
+                sold("3", "1", "-20", Some("90")),
+                // Tried, nothing sold: still a plain holding.
+                sold("4", "0", "0", None),
+            ],
+        );
+        assert_eq!(scored.settled_net_sum, 20);
+        assert_eq!(scored.max_drawdown, 70);
+        assert_eq!((scored.wins, scored.losses), (1, 1));
+        assert_eq!(scored.unsettled_markets, 2);
+        assert_eq!(scored.markets_traded, 4);
+        assert_eq!(scored.total_fees, 4 * (1_000_000 + 500_000));
     }
 
     #[test]

@@ -744,8 +744,8 @@ fn a_continued_run_must_be_this_workspaces_latest_stopped_paper_run() {
     );
 }
 
-/// A schema-8 workspace, from before runs could continue another's daily account, opens as schema
-/// 9 with its records and daily accounts unchanged, and its runs can then be continued.
+/// A schema-8 workspace, from before runs could continue another's daily account, opens as the
+/// current schema with its records and daily accounts unchanged, and its runs can then be continued.
 #[test]
 fn a_schema_eight_workspace_upgrades_and_keeps_its_daily_accounts() {
     let dir = tempfile::tempdir().unwrap();
@@ -755,7 +755,9 @@ fn a_schema_eight_workspace_upgrades_and_keeps_its_daily_accounts() {
     let before = engine.paper_summary(first_run).unwrap();
     drop(engine);
     let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch("ALTER TABLE run_risk DROP COLUMN account_since; PRAGMA user_version=8;")
+    db.execute_batch("DROP VIEW paper_unconfirmed; DROP TRIGGER paper_attempt_after_exit; DROP TABLE paper_exits;
+        ALTER TABLE paper_venue_orders DROP COLUMN action;
+        ALTER TABLE run_risk DROP COLUMN account_since; PRAGMA user_version=8;")
         .unwrap();
     drop(db);
 
@@ -774,7 +776,7 @@ fn a_schema_eight_workspace_upgrades_and_keeps_its_daily_accounts() {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
 }
 
 #[test]

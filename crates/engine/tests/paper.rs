@@ -199,7 +199,9 @@ fn schema_seven_paper_receipt_qualifies_its_original_version_after_migration() {
 
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute_batch(
-        "DROP TRIGGER paper_transition_fixed; DROP INDEX paper_runs_by_strategy;
+        "DROP VIEW paper_unconfirmed; DROP TRIGGER paper_attempt_after_exit; DROP TABLE paper_exits;
+        ALTER TABLE paper_venue_orders DROP COLUMN action;
+        DROP TRIGGER paper_transition_fixed; DROP INDEX paper_runs_by_strategy;
         ALTER TABLE paper_runs DROP COLUMN transition_market_id;
         ALTER TABLE paper_runs DROP COLUMN auto_transition;
         ALTER TABLE run_risk DROP COLUMN account_since; PRAGMA user_version=7;",

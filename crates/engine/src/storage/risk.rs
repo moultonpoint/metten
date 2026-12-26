@@ -90,22 +90,30 @@ impl Policy {
     }
 
     fn pending(self, db: &Connection) -> Result<(i64, i64), Failure> {
+        // What an exit already sold is no longer at risk.
         db.query_row_cached(
-            &format!("SELECT coalesce(sum(a.cost+a.fee) FILTER (WHERE a.state IN ('full','partial')),0),
+            &format!("SELECT coalesce(sum(a.cost+a.fee) FILTER (WHERE a.state IN ('full','partial')),0)
+                      -coalesce((SELECT sum(x.entry_debit) FROM run_risk r JOIN paper_exits x USING(run_id)
+                         LEFT JOIN paper_settlements s USING(run_id,paper_market_id)
+                         WHERE r.scope{0} AND s.settlement_id IS NULL),0),
                     coalesce(sum(a.reserved) FILTER (WHERE a.state IN ('intent','dispatched','unknown')),0)
              FROM run_risk r JOIN paper_attempts a USING(run_id)
              LEFT JOIN paper_settlements s USING(run_id,paper_market_id)
-             WHERE r.scope{} AND s.settlement_id IS NULL", self.scopes(2)),
+             WHERE r.scope{0} AND s.settlement_id IS NULL", self.scopes(2)),
             rusqlite::params_from_iter([self.scope].into_iter().chain(self.since)),
             |row| Ok((row.get(0)?, row.get(1)?)),
         ).map_err(paper_storage)
     }
 
+    /// The day's realized result: settlements, and exits counted on their market's closing day.
     fn settled(self, db: &Connection, day: i64) -> Result<i64, Failure> {
         db.query_row_cached(
             &format!(
-                "SELECT coalesce(sum(s.net),0) FROM paper_settlements s
-             JOIN run_risk r USING(run_id) WHERE r.scope{} AND s.close_day=?2",
+                "SELECT (SELECT coalesce(sum(s.net),0) FROM paper_settlements s
+             JOIN run_risk r USING(run_id) WHERE r.scope{0} AND s.close_day=?2)
+             +(SELECT coalesce(sum(x.proceeds-x.fee-x.entry_debit),0) FROM paper_exits x
+             JOIN paper_markets m USING(run_id,paper_market_id)
+             JOIN run_risk r USING(run_id) WHERE r.scope{0} AND m.close_day=?2)",
                 self.scopes(3)
             ),
             rusqlite::params_from_iter([self.scope, day].into_iter().chain(self.since)),

@@ -143,6 +143,7 @@ fn objective() -> ObjectiveView {
             yes: range.clone(),
             no: range,
         },
+        position: None,
     }
 }
 fn finish_with_objective(

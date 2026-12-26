@@ -327,10 +327,10 @@ fn unusable_backups_are_refused_without_touching_the_workspace() {
         ("checksum", |b| {
             edit_database(b, false, |bytes| *bytes.last_mut().unwrap() ^= 1)
         }),
-        ("schema 10 is not supported", |b| {
-            edit_database(b, true, |bytes| set_schema(bytes, 10));
+        ("schema 11 is not supported", |b| {
+            edit_database(b, true, |bytes| set_schema(bytes, 11));
             edit_manifest(b, |m| {
-                m["databases"][0]["contents"]["schema_version"] = json!(10)
+                m["databases"][0]["contents"]["schema_version"] = json!(11)
             });
         }),
         // A schema whose upgrade cannot apply: these tables already have schema 9's columns.

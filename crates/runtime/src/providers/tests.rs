@@ -1951,6 +1951,7 @@ fn complete_learning(
                 yes: range.clone(),
                 no: range,
             },
+            position: None,
         };
         match e.process_slice(SliceControl::Continue, Some(objective)) {
             SliceResult::Pending { .. } => (),

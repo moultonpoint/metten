@@ -47,7 +47,7 @@ container() {
 # Clippy has its own target folder so it does not wait for the test build's lock; each build gets
 # half the cores.
 cores=$(getconf _NPROCESSORS_ONLN)
-export CARGO_BUILD_JOBS=$(((cores + 1) / 2))
+export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$(((cores + 1) / 2))}
 check fmt cargo fmt --all --check
 check clippy env CARGO_TARGET_DIR=target/gate-clippy \
   cargo clippy --workspace --all-targets --locked -- -D warnings

@@ -548,6 +548,8 @@ fn resume_open_run(engine: &Engine) -> Result<(), Failure> {
             Err(e) if e.code == "busy" && Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(5));
             }
+            // A newer Pause or a feed loss landed first: it wins.
+            Ok(reply) if reply.effective_paused => return Err(Failure::new("unconfirmed")),
             result => return result.map(|_| ()),
         }
     }
@@ -618,6 +620,7 @@ impl ArenaControl {
         for (entry, engine) in self.entries.iter().zip(&self.engines) {
             engine.hold_paper(false);
             if let Err(e) = resume_open_run(engine) {
+                engine.hold_paper(true);
                 refused.push(format!("{} is still paused ({})", entry.slug, e.code));
             }
         }
@@ -1365,9 +1368,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
     }
 
-    #[test]
-    fn pause_all_holds_through_new_runs_until_resume_all() {
-        let ws = temp_workspace("pause-hold");
+    /// An arena of one strategy, its engine, and a function starting its nth observed run.
+    fn one_strategy(tag: &str) -> (PathBuf, Arc<Engine>, ArenaControl, impl Fn(u8) -> i64) {
+        let ws = temp_workspace(tag);
         let engine = Arc::new(Engine::open(ws.join("session.sqlite")).unwrap());
         let json = strategy_with_cap("Held", 40);
         let version = match engine
@@ -1380,7 +1383,8 @@ mod tests {
             metten_engine::StrategyResponse::Saved { version } => version.id,
             other => panic!("{other:?}"),
         };
-        let start = |n: u8| {
+        let starter = engine.clone();
+        let start = move |n: u8| {
             let request = serde_json::json!({
                 "operation": "start", "origin": "observed", "version_id": version,
                 "start_uuid": format!("00000000-0000-4000-8000-{n:012}"),
@@ -1397,7 +1401,7 @@ mod tests {
             else {
                 panic!("start request rejected")
             };
-            let reply = engine
+            let reply = starter
                 .paper_start(metten_engine::paper::Start {
                     start_uuid,
                     strategy_version_id: version_id,
@@ -1412,7 +1416,6 @@ mod tests {
                 .unwrap();
             reply.summary.run_id.parse::<i64>().unwrap()
         };
-        let paused = || engine.paper_effective().0;
         let control = ArenaControl::from_parts(
             vec![StrategyEntry {
                 slug: "held".into(),
@@ -1425,7 +1428,13 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             None,
         );
+        (ws, engine, control, start)
+    }
 
+    #[test]
+    fn pause_all_holds_through_new_runs_until_resume_all() {
+        let (ws, engine, control, start) = one_strategy("pause-hold");
+        let paused = || engine.paper_effective().0;
         control.pause_all();
         let first = start(1);
         assert!(paused(), "a pause before the first run was lost");
@@ -1447,6 +1456,22 @@ mod tests {
             !paused(),
             "a resumed arena must start the next run unpaused"
         );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn a_resume_never_lifts_a_newer_pause_and_a_refused_one_keeps_the_hold() {
+        let (ws, engine, control, start) = one_strategy("resume-race");
+        let paused = || engine.paper_effective().0;
+        // A Resume still retrying when the operator pauses again reaches the engine last.
+        let run = start(1);
+        control.pause_all();
+        engine.paper_control(run, Control::Resume).unwrap();
+        assert!(paused(), "an older Resume lifted a newer pause");
+
+        engine.fence_paper_quit();
+        assert!(control.resume_all().is_err());
+        assert!(control.held(), "a refused Resume released the hold");
         let _ = std::fs::remove_dir_all(&ws);
     }
 

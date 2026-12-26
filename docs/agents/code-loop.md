@@ -28,7 +28,7 @@ Confirm it in the code and write a test that fails on `main` before fixing it. I
 scripts/code-loop-gate.sh
 ```
 
-It runs formatting, Clippy with warnings denied, every `cargo test --workspace` test, the Node and Python script tests, then builds the container and runs its offline self-check. `--no-docker` skips only the container; say so in the pull request, and CI must pass it.
+It runs formatting, Clippy with warnings denied, every `cargo test --workspace` test, the Node and Python script tests, then builds the container and runs its offline self-check. CI also runs the release build with `scripts/verify-paper.py`, the full-hour history test and two more container smoke commands. `--no-docker` skips only the container; say so in the pull request, and CI must pass it.
 
 A failing check is a finding. Never skip or loosen a test, or retry it until it passes. Some tests assert wall-clock timing and fail while other builds load the machine: show that the same test passes and fails alike on `main` under that load, rerun the gate once the machine is quiet, and report both results.
 

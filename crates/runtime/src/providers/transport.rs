@@ -87,6 +87,9 @@ pub struct Transport {
     budgets: [Arc<std::sync::Mutex<Budget>>; 3],
     memory: memory::Memory,
     retries: [Arc<std::sync::Mutex<budget::Retry>>; 3],
+    /// Kalshi's REST backoff, apart from its socket's and cleared by a successful read: spacing
+    /// out reads after one error would leave a market lookup no time to finish.
+    reads: std::sync::Mutex<budget::Retry>,
     http_slots: Arc<tokio::sync::Semaphore>,
     handshake_slots: [Arc<tokio::sync::Semaphore>; 3],
     #[cfg(test)]
@@ -136,6 +139,7 @@ impl Transport {
             retries: std::array::from_fn(|index| {
                 Arc::new(std::sync::Mutex::new(budget::Retry::new(index as u64 + 1)))
             }),
+            reads: std::sync::Mutex::new(budget::Retry::new(4)),
             http_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             handshake_slots: std::array::from_fn(|_| Arc::new(tokio::sync::Semaphore::new(1))),
             #[cfg(test)]
@@ -169,6 +173,10 @@ impl Transport {
         transport.peer = Some(peer);
         transport
     }
+    #[cfg(test)]
+    pub fn serve_series(&mut self, series: &'static MarketSeries) {
+        self.series = series;
+    }
     pub fn memory(&self) -> &memory::Memory {
         &self.memory
     }
@@ -201,7 +209,7 @@ impl Transport {
     }
     async fn start_attempt(
         &self,
-        provider: Provider,
+        retry: &std::sync::Mutex<budget::Retry>,
         permit: &mut budget::Permit,
         stop: &mut watch::Receiver<bool>,
         deadline: Instant,
@@ -211,9 +219,7 @@ impl Transport {
                 return Err(Failure::Stopped);
             }
             let delay = {
-                let mut retry = self.retries[provider.index()]
-                    .lock()
-                    .map_err(|_| Failure::Unavailable)?;
+                let mut retry = retry.lock().map_err(|_| Failure::Unavailable)?;
                 match retry.claim(Instant::now()) {
                     Some(delay) => Some(delay),
                     None => {
@@ -327,7 +333,7 @@ impl Transport {
             let charge = self.memory.reserve(MAX_BYTES)?;
             let mut admission_stop = stop.clone();
             let result = bounded(stop, deadline, async {
-                self.start_attempt(Provider::Kalshi, &mut permit, &mut admission_stop, deadline)
+                self.start_attempt(&self.reads, &mut permit, &mut admission_stop, deadline)
                     .await?;
                 read_body(&self.client, &self.rest_url(&path), charge).await
             })
@@ -335,13 +341,13 @@ impl Transport {
             if !fence.current(generation) {
                 return Err(Failure::Stopped);
             }
+            let mut reads = self.reads.lock().map_err(|_| Failure::Unavailable)?;
             match result {
-                Ok(bytes) => return Ok(bytes),
-                Err(error) => match self.retries[Provider::Kalshi.index()]
-                    .lock()
-                    .map_err(|_| Failure::Unavailable)?
-                    .delay(error)
-                {
+                Ok(bytes) => {
+                    reads.clear();
+                    return Ok(bytes);
+                }
+                Err(error) => match reads.delay(error) {
                     Some(_) => continue,
                     None => return Err(error),
                 },
@@ -416,8 +422,13 @@ impl Transport {
         let memory = self.memory.reserve(4 * MAX_BYTES)?;
         let mut admission_stop = stop.clone();
         let (socket, _) = bounded(stop, deadline, async {
-            self.start_attempt(provider, &mut permit, &mut admission_stop, deadline)
-                .await?;
+            self.start_attempt(
+                &self.retries[provider.index()],
+                &mut permit,
+                &mut admission_stop,
+                deadline,
+            )
+            .await?;
             tokio_tungstenite::connect_async_with_config(request, Some(config()), false)
                 .await
                 .map_err(websocket_failure)

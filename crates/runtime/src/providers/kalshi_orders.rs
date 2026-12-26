@@ -194,6 +194,23 @@ fn is_safe_token(text: &str, max_len: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+/// Percent-encodes an opaque pagination cursor for query strings while rejecting empty, oversized,
+/// or control-character tokens so base64 cursors containing `=`, `+`, or `/` paginate safely.
+fn encode_cursor_param(cursor: &str) -> Option<String> {
+    if cursor.is_empty() || cursor.len() > 512 || cursor.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        return None;
+    }
+    let mut out = String::with_capacity(cursor.len());
+    for b in cursor.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    Some(out)
+}
+
 /// Converts the limit price of the contract being bought (`1..=99` cents, exact to $0.0001) to
 /// Kalshi's 4-decimal YES price: YES at `35` cents is `"0.3500"`, NO at `35` cents is `"0.6500"`.
 pub fn yes_price_dollars_4dp(side: Side, price: Decimal) -> Result<String, String> {
@@ -581,13 +598,13 @@ impl KalshiIocVenue {
 
         for _ in 0..MAX_LOOKUP_PAGES {
             let path = match &cursor {
-                Some(c) if is_safe_token(c, 256) => {
+                Some(c) => {
+                    let encoded = encode_cursor_param(c)?;
                     format!(
-                        "{LIST_FILLS_PATH}?order_id={order_id}&limit={LOOKUP_PAGE_LIMIT}&cursor={c}"
+                        "{LIST_FILLS_PATH}?order_id={order_id}&limit={LOOKUP_PAGE_LIMIT}&cursor={encoded}"
                     )
                 }
                 None => format!("{LIST_FILLS_PATH}?order_id={order_id}&limit={LOOKUP_PAGE_LIMIT}"),
-                Some(_) => return None,
             };
             let (status, bytes) = self.signed_get(&path).await?;
             if !status.is_success() {
@@ -744,11 +761,11 @@ impl KalshiIocVenue {
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_LOOKUP_PAGES {
             let path = match &cursor {
-                Some(c) if is_safe_token(c, 256) => {
-                    format!("{LIST_ORDERS_PATH}?limit={LOOKUP_PAGE_LIMIT}&cursor={c}")
+                Some(c) => {
+                    let encoded = encode_cursor_param(c)?;
+                    format!("{LIST_ORDERS_PATH}?limit={LOOKUP_PAGE_LIMIT}&cursor={encoded}")
                 }
                 None => format!("{LIST_ORDERS_PATH}?limit={LOOKUP_PAGE_LIMIT}"),
-                Some(_) => return None,
             };
             let (status, bytes) = self.signed_get(&path).await?;
             if !status.is_success() {
@@ -1740,5 +1757,20 @@ mod tests {
         assert_eq!(settled.markets[0].settled_net.as_deref(), Some("129000000"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cursor_param_encodes_base64_and_rejects_control_chars() {
+        assert_eq!(
+            encode_cursor_param("eyJvcmRlciI6MSwiZCI6ImErYi9jPT0ifQ==").as_deref(),
+            Some("eyJvcmRlciI6MSwiZCI6ImErYi9jPT0ifQ%3D%3D")
+        );
+        assert_eq!(
+            encode_cursor_param("a+b/c&evil=1").as_deref(),
+            Some("a%2Bb%2Fc%26evil%3D1")
+        );
+        assert!(encode_cursor_param("").is_none());
+        assert!(encode_cursor_param("bad\ncursor").is_none());
+        assert!(encode_cursor_param(&"x".repeat(513)).is_none());
     }
 }

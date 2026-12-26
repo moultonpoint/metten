@@ -2,7 +2,9 @@
 //! each with its own isolated SQLite workspace, virtual balance, daily limits, and scorecard.
 
 use crate::{
-    SourceFeed, ledger,
+    SourceFeed,
+    backup::{sync_dir, write_synced},
+    ledger,
     paper::{self, Frame, NativePaper, Observe, Wanted},
     providers::{self, IntakeWake, PaperReader},
 };
@@ -16,7 +18,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, VecDeque},
     fs::{File, OpenOptions},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -32,6 +34,8 @@ pub use crate::ledger::{StrategyDocSummary, StrategyEntry};
 pub const MAX_SUBSCRIBER_FRAMES: usize = 512;
 const HUB_HEARTBEAT: Duration = Duration::from_millis(250);
 const ARENA_STOP_FILE: &str = "stop-after-market";
+/// Present while the operator's Pause All is in force.
+const ARENA_PAUSE_FILE: &str = "arena-paused";
 
 /// Optional observer hook invoked once per non-deferred upstream frame (used by tick recording).
 pub type FrameSink = Arc<dyn Fn(&Frame) + Send + Sync>;
@@ -543,6 +547,9 @@ pub struct ArenaControl {
     errors: Mutex<Vec<Option<String>>>,
     stop_signal: Arc<AtomicBool>,
     source_snapshot: Option<Arc<dyn Fn() -> Value + Send + Sync>>,
+    pause_file: PathBuf,
+    /// One Pause or Resume at a time, so the saved pause always matches the last one.
+    pause_order: Mutex<()>,
 }
 
 fn build_loaded_catalog(entries: &[StrategyEntry]) -> Vec<StrategyDocSummary> {
@@ -594,8 +601,10 @@ fn resume_open_run(engine: &Engine) -> Result<(), Failure> {
 
 impl ArenaControl {
     /// Constructs an `ArenaControl` directly from prepared entries and engines (used by tests and
-    /// standalone HTTP dashboard inspection).
+    /// standalone HTTP dashboard inspection). A pause saved in `workspace` holds every engine from
+    /// here on.
     pub fn from_parts(
+        workspace: &Path,
         entries: Vec<StrategyEntry>,
         engines: Vec<Arc<Engine>>,
         stop_signal: Arc<AtomicBool>,
@@ -603,14 +612,21 @@ impl ArenaControl {
     ) -> Self {
         let count = entries.len();
         let loaded_catalog = build_loaded_catalog(&entries);
-        Self {
+        let pause_file = workspace.join(ARENA_PAUSE_FILE);
+        let control = Self {
             entries,
             loaded_catalog,
             engines,
             errors: Mutex::new(vec![None; count]),
             stop_signal,
             source_snapshot,
+            pause_file,
+            pause_order: Mutex::new(()),
+        };
+        if control.pause_saved() {
+            control.hold_all();
         }
+        control
     }
 
     pub fn scorecard(&self) -> ArenaScorecard {
@@ -632,27 +648,59 @@ impl ArenaControl {
         }
     }
 
-    /// Pauses purchases now and in every later run until `resume_all`, including a strategy still
-    /// waiting to start and one that restarts after a feed loss.
-    pub fn pause_all(&self) {
+    /// Pauses purchases now, in every later run and after a restart, until `resume_all`. An error
+    /// means the pause could not be saved: it holds only while this process runs.
+    pub fn pause_all(&self) -> Result<(), String> {
+        self.hold_all();
+        let _order = self.pause_order();
+        // A Resume that was ahead of this Pause may have lifted the hold above.
+        self.hold_all();
         for engine in &self.engines {
-            engine.hold_paper(true);
-            // Records the pause at once. The hold above already blocks purchases, so a refusal
-            // here (`busy`) only leaves the record to the run's next input.
+            // Records the pause at once. The hold already blocks purchases, so a refusal here
+            // (`busy`) only leaves the record to the run's next input.
             if let Ok(Some(run)) = engine.paper_latest()
                 && let Ok(run_id) = run.run_id.parse::<i64>()
             {
                 let _ = engine.paper_control(run_id, Control::Pause);
             }
         }
+        write_synced(&self.pause_file, b"")
+            .and_then(|()| sync_dir(self.pause_file.parent().unwrap_or(Path::new("."))))
+            .map_err(|e| format!("paused until Metten restarts, because saving it failed: {e}"))
     }
 
+    fn hold_all(&self) {
+        for engine in &self.engines {
+            engine.hold_paper(true);
+        }
+    }
+
+    fn pause_order(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.pause_order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Some strategy is held, so there is something to resume.
     pub fn held(&self) -> bool {
         self.engines.iter().any(|engine| engine.paper_held())
     }
 
-    /// Releases the pause, or names each strategy whose open run is still paused and why.
+    /// Every strategy is held, so nothing can buy.
+    pub fn all_held(&self) -> bool {
+        self.held() && self.engines.iter().all(|engine| engine.paper_held())
+    }
+
+    /// The next start comes up paused: only a file known to be absent says otherwise.
+    pub fn pause_saved(&self) -> bool {
+        !matches!(std::fs::symlink_metadata(&self.pause_file),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    /// Releases the pause, or says what is still paused and why. The saved pause goes last, so a
+    /// crash part way comes back paused.
     pub fn resume_all(&self) -> Result<(), String> {
+        let _order = self.pause_order();
         let mut refused = Vec::new();
         for (entry, engine) in self.entries.iter().zip(&self.engines) {
             engine.hold_paper(false);
@@ -661,10 +709,19 @@ impl ArenaControl {
                 refused.push(format!("{} is still paused ({})", entry.slug, e.code));
             }
         }
-        if refused.is_empty() {
-            Ok(())
-        } else {
-            Err(refused.join("; "))
+        if !refused.is_empty() {
+            return Err(refused.join("; "));
+        }
+        match std::fs::remove_file(&self.pause_file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                self.hold_all();
+                Err(format!(
+                    "still paused: cannot remove {}: {e}",
+                    self.pause_file.display()
+                ))
+            }
+            // Not synced: losing the removal to a power cut only comes back paused.
+            _ => Ok(()),
         }
     }
 
@@ -803,11 +860,18 @@ fn run_arena_inner(
     }
 
     let control = Arc::new(ArenaControl::from_parts(
+        workspace,
         entries.clone(),
         engines.clone(),
         stop_signal.clone(),
         source_snapshot,
     ));
+    if control.held() {
+        eprintln!(
+            "arena is PAUSED: no strategy will buy, because Pause All was in force when it last ran or its file cannot be checked; press Resume in the dashboard, or stop Metten, delete {} and start it again",
+            control.pause_file.display()
+        );
+    }
     if let Some(callback) = on_ready {
         callback(control.clone());
     }
@@ -979,7 +1043,6 @@ mod tests {
     use super::*;
     use crate::paper::{FrameMarket, FrameValue};
     use metten_engine::strategy::{Decimal, Side, Source};
-    use std::path::PathBuf;
     use std::sync::atomic::AtomicUsize;
 
     fn temp_workspace(tag: &str) -> PathBuf {
@@ -1184,10 +1247,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn arena_runs_multiple_strategies_in_parallel_with_isolated_accounting_and_preserves_history() {
-        let ws = temp_workspace("parallel");
-        let strategies_dir = ws.join("strategies");
+    /// Plays one market to a strategy that buys at up to 40c and one that buys at up to 20c, on ONE
+    /// upstream that opens at 55c, drops to 35c and settles yes.
+    fn play_tape(
+        workspace: &Path,
+        on_ready: impl FnOnce(&Arc<ArenaControl>) + Send + 'static,
+    ) -> ArenaScorecard {
+        let strategies_dir = workspace.join("strategies");
         std::fs::create_dir_all(&strategies_dir).unwrap();
         std::fs::write(
             strategies_dir.join("01-buys.json"),
@@ -1199,7 +1265,7 @@ mod tests {
             strategy_with_cap("Only buys at 20c", 20),
         )
         .unwrap();
-        let settings_path = ws.join("settings.json");
+        let settings_path = workspace.join("settings.json");
         std::fs::write(
             &settings_path,
             r#"{"quantity":"2","minimum_price":"1","maximum_price":"99","starting_balance":"100","maximum_loss":"25","profit_target":null,"resume_next_day":false}"#,
@@ -1209,145 +1275,144 @@ mod tests {
         let entries = discover_strategies(&strategies_dir, &settings_path).unwrap();
         assert_eq!(entries.len(), 2);
 
-        // Shared scripted observed timeline driven by ONE upstream callback.
-        let run_once = |workspace: &Path, paused: bool| {
-            let stop_signal = Arc::new(AtomicBool::new(false));
-            let base_utc = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis() as i64;
-            // Beyond the whole test, so Go always comes before the opening.
-            let open_utc = base_utc + 120_000;
-            let close_utc = open_utc + 900_000;
-            let m0 = FrameMarket {
-                ticker: "KXBTC15M-ARENA0".into(),
-                contract: "KXBTC15M-ARENA0".into(),
-                open_utc,
-                verified: true,
-                opening: Some(Decimal::parse("90000").unwrap()),
-            };
-            let seed_yes = FrameValue {
-                source: Source::Kalshi,
-                field: "buyable_ask",
-                side: Some(Side::Yes),
-                market: Some("KXBTC15M-ARENA0".into()),
-                value: Some(Decimal::parse("55").unwrap()),
-                quantity: Some(Decimal::parse("100").unwrap()),
-                identity: "1:0".into(),
-            };
-            let seed_no = FrameValue {
-                source: Source::Kalshi,
-                field: "buyable_ask",
-                side: Some(Side::No),
-                market: Some("KXBTC15M-ARENA0".into()),
-                value: Some(Decimal::parse("45").unwrap()),
-                quantity: Some(Decimal::parse("100").unwrap()),
-                identity: "1:0".into(),
-            };
-            // The tape moves to its next step only once every strategy has read the one before it,
-            // so a slow machine cannot run it past them.
-            let steps = [base_utc, open_utc + 500, close_utc + 500, close_utc + 2_000];
-            let step = Arc::new(AtomicUsize::new(0));
-            let tape_step = step.clone();
-            let started = Instant::now();
-            let sent_buy = AtomicBool::new(false);
-            let upstream: Observe = Arc::new(move |wanted| {
-                let step = tape_step.load(Ordering::SeqCst);
-                let now = steps[step] + started.elapsed().as_millis() as i64;
-                let read_utc = now + 10;
-                let mut confirmations = vec![(now, 0), (now, 5)];
-                let mut changes = vec![];
-                let mut results = vec![];
-                // Only the hub's own reads reach the strategies; a peek must not use up the change.
-                if step == 1 && wanted.is_some() && !sent_buy.swap(true, Ordering::SeqCst) {
-                    // Market opens and YES ask drops to 35c: Strategy 1 (<=40c) buys, Strategy 2 (<=20c) skips!
-                    let ask = |side, value| FrameValue {
-                        source: Source::Kalshi,
-                        field: "buyable_ask",
-                        side: Some(side),
-                        market: Some("KXBTC15M-ARENA0".into()),
-                        value: Some(Decimal::parse(value).unwrap()),
-                        quantity: Some(Decimal::parse("100").unwrap()),
-                        identity: "1:1".into(),
-                    };
-                    changes = vec![(now, 0, vec![ask(Side::Yes, "35"), ask(Side::No, "65")])];
-                    confirmations.splice(0..0, [(open_utc, 0), (open_utc, 5)]);
-                }
-                if step == 3 && wanted.is_some() {
-                    // Deliver YES settlement while the observed loop is still running.
-                    results = vec![(
-                        "KXBTC15M-ARENA0".into(),
-                        Side::Yes,
-                        close_utc,
-                        close_utc + 1_500,
-                    )];
-                }
-                Some(Frame {
-                    read_utc,
-                    now_utc: now,
-                    open: [true, false, false, false],
-                    heard_utc: [Some(now), None, None, None, None, Some(now)],
-                    markets: vec![m0.clone()],
-                    seeds: vec![(now, 0, vec![seed_yes.clone(), seed_no.clone()])],
-                    changes,
-                    confirmations,
-                    results,
-                    ..Default::default()
-                })
-            });
-            // Every strategy's open run has read the tape up to `utc`.
-            let read_to = |control: &ArenaControl, utc: i64| {
-                control.engines.iter().all(|engine| {
-                    engine.paper_latest().unwrap().is_some_and(|run| {
-                        run.control_state != "stopped"
-                            && run.completed_ordinal != "0"
-                            && ledger::parse_i64(&run.go_utc_ms)
-                                + ledger::parse_i64(&run.virtual_frontier_ms)
-                                >= utc
-                    })
-                })
-            };
-            // Moves the tape on, then stops cleanly through ArenaControl once the buyer settles its
-            // win. Paused before its first run, it has nothing to settle.
-            let stopper: Box<dyn FnOnce(Arc<ArenaControl>) + Send> = Box::new(move |control| {
-                if paused {
-                    control.pause_all();
-                }
-                thread::spawn(move || {
-                    // Only ends a hung test: no step depends on it.
-                    let deadline = Instant::now() + Duration::from_secs(60);
-                    while Instant::now() < deadline {
-                        let at = step.load(Ordering::SeqCst);
-                        if at < 3 && read_to(&control, steps[at]) {
-                            step.store(at + 1, Ordering::SeqCst);
-                        }
-                        if at == 3
-                            && read_to(&control, steps[3])
-                            && (paused
-                                || control.scorecard().strategies.iter().any(|s| s.wins == 1))
-                        {
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    control.stop_all();
-                });
-            });
-            run_arena_with_feed(
-                workspace,
-                entries.clone(),
-                &settings_path,
-                &|_| upstream.clone(),
-                stop_signal,
-                None,
-                Arc::new(|_| None),
-                None,
-                Some(stopper),
-            )
+        let stop_signal = Arc::new(AtomicBool::new(false));
+        let base_utc = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
+            .as_millis() as i64;
+        // Beyond the whole test, so Go always comes before the opening.
+        let open_utc = base_utc + 120_000;
+        let close_utc = open_utc + 900_000;
+        let m0 = FrameMarket {
+            ticker: "KXBTC15M-ARENA0".into(),
+            contract: "KXBTC15M-ARENA0".into(),
+            open_utc,
+            verified: true,
+            opening: Some(Decimal::parse("90000").unwrap()),
         };
+        let seed_yes = FrameValue {
+            source: Source::Kalshi,
+            field: "buyable_ask",
+            side: Some(Side::Yes),
+            market: Some("KXBTC15M-ARENA0".into()),
+            value: Some(Decimal::parse("55").unwrap()),
+            quantity: Some(Decimal::parse("100").unwrap()),
+            identity: "1:0".into(),
+        };
+        let seed_no = FrameValue {
+            source: Source::Kalshi,
+            field: "buyable_ask",
+            side: Some(Side::No),
+            market: Some("KXBTC15M-ARENA0".into()),
+            value: Some(Decimal::parse("45").unwrap()),
+            quantity: Some(Decimal::parse("100").unwrap()),
+            identity: "1:0".into(),
+        };
+        // The tape moves to its next step only once every strategy has read the one before it,
+        // so a slow machine cannot run it past them.
+        let steps = [base_utc, open_utc + 500, close_utc + 500, close_utc + 2_000];
+        let step = Arc::new(AtomicUsize::new(0));
+        let tape_step = step.clone();
+        let started = Instant::now();
+        let sent_buy = AtomicBool::new(false);
+        let upstream: Observe = Arc::new(move |wanted| {
+            let step = tape_step.load(Ordering::SeqCst);
+            let now = steps[step] + started.elapsed().as_millis() as i64;
+            let read_utc = now + 10;
+            let mut confirmations = vec![(now, 0), (now, 5)];
+            let mut changes = vec![];
+            let mut results = vec![];
+            // Only the hub's own reads reach the strategies; a peek must not use up the change.
+            if step == 1 && wanted.is_some() && !sent_buy.swap(true, Ordering::SeqCst) {
+                // Market opens and YES ask drops to 35c: Strategy 1 (<=40c) buys, Strategy 2 (<=20c) skips!
+                let ask = |side, value| FrameValue {
+                    source: Source::Kalshi,
+                    field: "buyable_ask",
+                    side: Some(side),
+                    market: Some("KXBTC15M-ARENA0".into()),
+                    value: Some(Decimal::parse(value).unwrap()),
+                    quantity: Some(Decimal::parse("100").unwrap()),
+                    identity: "1:1".into(),
+                };
+                changes = vec![(now, 0, vec![ask(Side::Yes, "35"), ask(Side::No, "65")])];
+                confirmations.splice(0..0, [(open_utc, 0), (open_utc, 5)]);
+            }
+            if step == 3 && wanted.is_some() {
+                // Deliver YES settlement while the observed loop is still running.
+                results = vec![(
+                    "KXBTC15M-ARENA0".into(),
+                    Side::Yes,
+                    close_utc,
+                    close_utc + 1_500,
+                )];
+            }
+            Some(Frame {
+                read_utc,
+                now_utc: now,
+                open: [true, false, false, false],
+                heard_utc: [Some(now), None, None, None, None, Some(now)],
+                markets: vec![m0.clone()],
+                seeds: vec![(now, 0, vec![seed_yes.clone(), seed_no.clone()])],
+                changes,
+                confirmations,
+                results,
+                ..Default::default()
+            })
+        });
+        // Every strategy's open run has read the tape up to `utc`.
+        let read_to = |control: &ArenaControl, utc: i64| {
+            control.engines.iter().all(|engine| {
+                engine.paper_latest().unwrap().is_some_and(|run| {
+                    run.control_state != "stopped"
+                        && run.completed_ordinal != "0"
+                        && ledger::parse_i64(&run.go_utc_ms)
+                            + ledger::parse_i64(&run.virtual_frontier_ms)
+                            >= utc
+                })
+            })
+        };
+        // Moves the tape on, then stops cleanly through ArenaControl once the buyer settles its
+        // win. While paused, it has nothing to settle.
+        let stopper: Box<dyn FnOnce(Arc<ArenaControl>) + Send> = Box::new(move |control| {
+            on_ready(&control);
+            thread::spawn(move || {
+                // Only ends a hung test: no step depends on it.
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while Instant::now() < deadline {
+                    let at = step.load(Ordering::SeqCst);
+                    if at < 3 && read_to(&control, steps[at]) {
+                        step.store(at + 1, Ordering::SeqCst);
+                    }
+                    if at == 3
+                        && read_to(&control, steps[3])
+                        && (control.held()
+                            || control.scorecard().strategies.iter().any(|s| s.wins == 1))
+                    {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                control.stop_all();
+            });
+        });
+        run_arena_with_feed(
+            workspace,
+            entries,
+            &settings_path,
+            &|_| upstream.clone(),
+            stop_signal,
+            None,
+            Arc::new(|_| None),
+            None,
+            Some(stopper),
+        )
+        .unwrap()
+    }
 
-        let card1 = run_once(&ws, false);
+    #[test]
+    fn arena_runs_multiple_strategies_in_parallel_with_isolated_accounting_and_preserves_history() {
+        let ws = temp_workspace("parallel");
+        let card1 = play_tape(&ws, |_| ());
         assert_eq!(card1.strategy_count, 2);
         let buyer = card1
             .strategies
@@ -1374,7 +1439,7 @@ mod tests {
         assert_eq!(card1.strategies[0].slug, "01-buys");
 
         // Fresh second run on the same workspace keeps run 1's SQLite history while starting fresh cash.
-        let card2 = run_once(&ws, false);
+        let card2 = play_tape(&ws, |_| ());
         assert_eq!(card2.strategy_count, 2);
         let buyer_db = ws.join("arena/01-buys/session.sqlite");
         let eng = Engine::open(&buyer_db).unwrap();
@@ -1392,7 +1457,9 @@ mod tests {
         drop(eng);
 
         // Pause All before Go: the same tape must not be bought.
-        let card3 = run_once(&ws, true);
+        let card3 = play_tape(&ws, |control| {
+            control.pause_all().unwrap();
+        });
         let held = card3
             .strategies
             .iter()
@@ -1452,6 +1519,7 @@ mod tests {
             reply.summary.run_id.parse::<i64>().unwrap()
         };
         let control = ArenaControl::from_parts(
+            &ws,
             vec![StrategyEntry {
                 slug: "held".into(),
                 name: "Held".into(),
@@ -1471,7 +1539,7 @@ mod tests {
     fn pause_all_holds_through_new_runs_until_resume_all() {
         let (ws, engine, control, start) = one_strategy("pause-hold");
         let paused = || engine.paper_effective().0;
-        control.pause_all();
+        control.pause_all().unwrap();
         let first = start(1);
         assert!(paused(), "a pause before the first run was lost");
         // The arena restarts a run the engine stopped: the pause must outlive it.
@@ -1501,14 +1569,113 @@ mod tests {
         let paused = || engine.paper_effective().0;
         // A Resume still retrying when the operator pauses again reaches the engine last.
         let run = start(1);
-        control.pause_all();
+        control.pause_all().unwrap();
         engine.paper_control(run, Control::Resume).unwrap();
         assert!(paused(), "an older Resume lifted a newer pause");
 
         engine.fence_paper_quit();
         assert!(control.resume_all().is_err());
         assert!(control.held(), "a refused Resume released the hold");
+        assert!(ws.join(ARENA_PAUSE_FILE).exists());
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn a_pause_survives_a_killed_arena_until_resume() {
+        const KILLED: &str = "METTEN_TEST_KILLED_ARENA";
+        if let Some(ws) = std::env::var_os(KILLED) {
+            play_tape(Path::new(&ws), move |control| {
+                control.pause_all().unwrap();
+                let control = control.clone();
+                thread::spawn(move || {
+                    let open = |engine: &Arc<Engine>| engine.paper_latest().unwrap().is_some();
+                    while !control.engines.iter().all(open) {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+                });
+            });
+            unreachable!("the arena outlived SIGKILL");
+        }
+        let ws = temp_workspace("killed");
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "arena::tests::a_pause_survives_a_killed_arena_until_resume",
+            ])
+            .env(KILLED, &ws)
+            .output()
+            .unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(child.status.signal(), Some(libc::SIGKILL), "{child:?}");
+
+        let buyer = |card: ArenaScorecard| {
+            let mut all = card.strategies.into_iter();
+            all.find(|s| s.slug == "01-buys").unwrap()
+        };
+        let held = buyer(play_tape(&ws, |_| ()));
+        assert_eq!(held.attempts, 0, "a restart lifted the pause: {held:?}");
+        assert_eq!(held.markets_seen, 1, "{held:?}");
+        let resumed = buyer(play_tape(&ws, |control| {
+            assert!(control.held());
+            control.resume_all().unwrap();
+        }));
+        assert_eq!(resumed.wins, 1, "{resumed:?}");
+        let again = buyer(play_tape(&ws, |_| ()));
+        assert_eq!(again.wins, 1, "a resumed arena came back paused: {again:?}");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn a_newer_pause_outlasts_the_resume_it_waited_for() {
+        let (ws, engine, control, _) = one_strategy("pause-order");
+        thread::scope(|scope| {
+            let resuming = control.pause_order();
+            let pause = scope.spawn(|| control.pause_all());
+            while !control.held() {
+                thread::yield_now();
+            }
+            engine.hold_paper(false);
+            drop(resuming);
+            pause.join().unwrap().unwrap();
+        });
+        assert!(control.held(), "the Resume lifted the newer Pause");
+        assert!(ws.join(ARENA_PAUSE_FILE).exists());
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn a_pause_file_that_cannot_be_used_means_paused_and_is_reported() {
+        let (ws, engine, control, _) = one_strategy("pause-file");
+        assert!(!control.held());
+        // A folder can be neither written nor removed as the file it stands for.
+        std::fs::create_dir(ws.join(ARENA_PAUSE_FILE)).unwrap();
+        assert!(
+            control
+                .pause_all()
+                .unwrap_err()
+                .contains("saving it failed")
+        );
+        assert!(control.held(), "an unsaved pause must still hold");
+        std::fs::remove_dir(ws.join(ARENA_PAUSE_FILE)).unwrap();
+        assert!(control.all_held() && !control.pause_saved());
+        std::fs::create_dir(ws.join(ARENA_PAUSE_FILE)).unwrap();
+        assert!(control.resume_all().unwrap_err().contains("still paused"));
+        assert!(control.held());
+
+        engine.hold_paper(false);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (other_ws, other, ..) = one_strategy("pause-file-other");
+        let engines = vec![engine.clone(), other];
+        let reopened = ArenaControl::from_parts(&ws, vec![], engines, stop, None);
+        assert!(reopened.all_held(), "an odd pause file must read as paused");
+        engine.hold_paper(false);
+        assert!(
+            reopened.held() && !reopened.all_held(),
+            "one strategy can buy, so the arena is not paused"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&other_ws);
     }
 
     /// A refused connection ends only the strategies of the series it belongs to.

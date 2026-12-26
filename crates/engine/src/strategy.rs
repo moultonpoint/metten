@@ -4039,7 +4039,8 @@ impl Evaluator {
                 && self.frontier > p.initial_frontier
                 && p.batch.coverage.len() <= 32
                 && p.batch.transactions.len() <= 32
-                && self.raw.len() <= 32
+                // Keeps the scan below inside one slice's work bound.
+                && p.batch.transactions.iter().map(|t| t.changes.len()).sum::<usize>() <= 1024
                 && self.temporal.values().all(|t| t.since.is_none())
             {
                 let f = self.frontier;
@@ -4047,8 +4048,8 @@ impl Evaluator {
                 if let Some(tx) = p.batch.transactions.get(p.transaction_cursor) {
                     stop = stop.min(tx.at_ms);
                 }
-                for t in &p.batch.transactions {
-                    for change in &t.changes {
+                for t in p.batch.transactions.iter().inspect(inspect_entry) {
+                    for change in t.changes.iter().inspect(inspect_entry) {
                         if let EvidenceChange::Gap {
                             start_ms, end_ms, ..
                         } = change
@@ -4062,7 +4063,7 @@ impl Evaluator {
                         }
                     }
                 }
-                for fact in &p.batch.coverage {
+                for fact in p.batch.coverage.iter().inspect(inspect_entry) {
                     if fact.start_ms > f {
                         stop = stop.min(fact.start_ms);
                     }
@@ -4070,7 +4071,7 @@ impl Evaluator {
                         stop = stop.min(fact.end_ms);
                     }
                 }
-                for raw in &self.raw {
+                for raw in self.raw.iter().inspect(inspect_entry) {
                     if raw.valid_until > f {
                         let pre = raw.valid_until.saturating_sub(1);
                         if pre > f {
@@ -4106,7 +4107,7 @@ impl Evaluator {
                 }
                 if stop > next_frontier {
                     let skipped = stop - next_frontier;
-                    for raw in &mut self.raw {
+                    for raw in self.raw.iter_mut().inspect(inspect_entry) {
                         if raw.covered_previous {
                             raw.covered_cells = raw.covered_cells.saturating_add(skipped);
                         }
@@ -8565,7 +8566,7 @@ mod controlled_failure_tests {
             }]
         }"#;
 
-        let make_run = |json: &str, disable_skip: bool| -> (Vec<Decision>, usize) {
+        let make_run = |json: &str, disable_skip: bool| -> ((Vec<Decision>, String), usize) {
             let strategy = ValidatedStrategy::parse(json).unwrap();
             let has_bid = strategy
                 .source_requirements()
@@ -8630,12 +8631,47 @@ mod controlled_failure_tests {
                     },
                 });
             }
+            // A long run carries bindings for many other markets; they must not disable the skip.
+            let mut markets = vec![market];
+            for n in 2..=17i64 {
+                let market_id = format!("M{n}");
+                for (input, side) in bindings
+                    .iter()
+                    .take(if has_bid { 4 } else { 2 })
+                    .map(|b| match &b.scope {
+                        BindingScope::Contract { side, .. } => (b.input_id.clone(), *side),
+                        _ => unreachable!(),
+                    })
+                    .collect::<Vec<_>>()
+                {
+                    bindings.push(BindingDescriptor {
+                        binding_id: bindings.len() as u32 + 1,
+                        input_id: input,
+                        scope: BindingScope::Contract {
+                            market_id: market_id.clone(),
+                            contract_id: format!("{market_id}-C"),
+                            side,
+                        },
+                    });
+                }
+                markets.push(MarketDescriptor {
+                    series_id: "btc15m".into(),
+                    contract_id: format!("{market_id}-C"),
+                    market_id,
+                    open_ms: 1_000 + (n - 1) * 900_000,
+                    close_ms: 901_000 + (n - 1) * 900_000,
+                });
+            }
+            // The traded market comes last, so the skip must handle bindings past the 32nd.
+            bindings.rotate_left(if has_bid { 4 } else { 2 });
+            markets.rotate_left(1);
+            assert!(bindings.len() > 32);
             let context = RunContext {
                 strategy_version: "v1".into(),
                 run_id: "oracle".into(),
                 go_time: "controlled".into(),
                 series_id: "btc15m".into(),
-                markets: vec![market],
+                markets,
                 bindings,
             };
             let mut eval = Evaluator::new(strategy, context).unwrap();
@@ -8760,7 +8796,8 @@ mod controlled_failure_tests {
                     other => panic!("unexpected slice result: {other:?}"),
                 }
             }
-            (decisions, slices)
+            let state = format!("{:?} {:?}", eval.raw, eval.continuities);
+            ((decisions, state), slices)
         };
 
         for (json, min_ratio) in [
@@ -8771,10 +8808,10 @@ mod controlled_failure_tests {
             ),
             (held_strategy, 2usize),
         ] {
-            let (oracle_decisions, oracle_slices) = make_run(json, true);
-            let (fast_decisions, fast_slices) = make_run(json, false);
+            let (oracle, oracle_slices) = make_run(json, true);
+            let (fast, fast_slices) = make_run(json, false);
             assert_eq!(
-                fast_decisions, oracle_decisions,
+                fast, oracle,
                 "quiet-span fast-forward must match 1ms oracle bit-for-bit"
             );
             assert!(

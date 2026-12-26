@@ -174,6 +174,36 @@ use std::{
     thread,
 };
 use storage::Recorder;
+pub use storage::WorkspaceLock;
+
+/// Contents of one workspace database, by count only.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DatabaseSummary {
+    pub schema_version: i64,
+    pub strategy_versions: i64,
+    pub runs: i64,
+    pub markets: i64,
+    /// Purchases that may have been sent but have no confirmed outcome.
+    pub unconfirmed_purchases: i64,
+    /// Markets with a confirmed holding and no recorded settlement.
+    pub unsettled_holdings: i64,
+    /// Restored from a backup: orders sent after it are unknown, so live starts are refused.
+    pub live_blocked_by_restore: bool,
+}
+
+/// Everything a workspace database records about strategies and runs, oldest first.
+#[derive(Clone, Debug, Serialize)]
+pub struct WorkspaceHistory {
+    pub summary: DatabaseSummary,
+    pub strategies: Vec<StrategyRecord>,
+    pub runs: Vec<(paper::RunSummary, Vec<paper::MarketReceipt>)>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StrategyRecord {
+    pub version: StrategyDetail,
+    pub qualification: Option<paper::Qualification>,
+}
 
 static EPHEMERAL_DB_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -343,25 +373,123 @@ impl Engine {
         let latest = recorder
             .paper_latest()
             .map_err(|e| format!("failed to read strategy run: {}", e.code))?;
+        let rows = match &latest {
+            Some(run) => Self::readonly_markets(&recorder, &run.run_id)?,
+            None => Vec::new(),
+        };
+        Ok((latest, rows))
+    }
+
+    fn readonly_markets(
+        recorder: &Recorder,
+        run_id: &str,
+    ) -> Result<Vec<paper::MarketReceipt>, String> {
+        let run_id = run_id
+            .parse::<i64>()
+            .map_err(|_| "invalid stored run_id".to_string())?;
         let mut rows = Vec::new();
-        if let Some(ref run) = latest {
-            let run_id = run
-                .run_id
-                .parse::<i64>()
-                .map_err(|_| "invalid stored run_id".to_string())?;
-            let mut cursor = None;
-            loop {
-                let page = recorder
-                    .paper_history(Some(run_id), cursor, None)
-                    .map_err(|e| format!("failed to read strategy history: {}", e.code))?;
-                rows.extend(page.markets);
-                cursor = page.next_cursor.and_then(|c| c.parse::<i64>().ok());
-                if cursor.is_none() {
-                    break;
-                }
+        let mut cursor = None;
+        loop {
+            let page = recorder
+                .paper_history(Some(run_id), cursor, None)
+                .map_err(|e| format!("failed to read strategy history: {}", e.code))?;
+            rows.extend(page.markets);
+            cursor = page.next_cursor.and_then(|c| c.parse::<i64>().ok());
+            if cursor.is_none() {
+                return Ok(rows);
             }
         }
-        Ok((latest, rows))
+    }
+
+    /// Reads every strategy version, run and market from one snapshot, strictly read-only and
+    /// without the workspace lock, so a live run is neither blocked nor changed.
+    pub fn inspect_readonly_workspace(path: impl AsRef<Path>) -> Result<WorkspaceHistory, String> {
+        let recorder = Recorder::open_readonly(path.as_ref())?;
+        recorder.begin_snapshot()?;
+        let summary = recorder.database_summary()?;
+        if summary.schema_version != storage::SCHEMA_VERSION {
+            return Err(format!(
+                "database schema {} predates this Metten; start it once with this version to upgrade it",
+                summary.schema_version
+            ));
+        }
+        let strategy_error = |e: StrategyFailure| format!("failed to read strategies: {}", e.code);
+        let mut strategies = Vec::new();
+        let mut before = None;
+        loop {
+            let StrategyResponse::Versions {
+                versions,
+                next_cursor,
+            } = recorder.strategy_versions(before).map_err(strategy_error)?
+            else {
+                return Err("failed to read strategies".into());
+            };
+            for version in versions {
+                let id = version
+                    .id
+                    .parse()
+                    .map_err(|_| "invalid stored strategy id".to_string())?;
+                let StrategyResponse::Detail { version } =
+                    recorder.strategy_detail(id).map_err(strategy_error)?
+                else {
+                    return Err("failed to read strategies".into());
+                };
+                strategies.push(StrategyRecord {
+                    version,
+                    qualification: recorder
+                        .paper_qualification(id)
+                        .map_err(|e| format!("failed to read qualification: {}", e.code))?,
+                });
+            }
+            before = next_cursor.and_then(|c| c.parse().ok());
+            if before.is_none() {
+                break;
+            }
+        }
+        strategies.reverse();
+        let mut runs = Vec::new();
+        for id in recorder.run_ids()? {
+            let run = recorder
+                .paper_summary(id)
+                .map_err(|e| format!("failed to read strategy run: {}", e.code))?;
+            let mut markets = Self::readonly_markets(&recorder, &run.run_id)?;
+            markets.reverse();
+            runs.push((run, markets));
+        }
+        Ok(WorkspaceHistory {
+            summary,
+            strategies,
+            runs,
+        })
+    }
+
+    /// Counts what a workspace database holds, strictly read-only; refuses unsupported schemas.
+    pub fn inspect_readonly_summary(path: impl AsRef<Path>) -> Result<DatabaseSummary, String> {
+        Recorder::open_readonly(path.as_ref())?.database_summary()
+    }
+
+    /// Writes a consistent single-file copy of a workspace, even while it is open and writing,
+    /// to `to`, which must not exist yet.
+    pub fn backup_database(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<(), String> {
+        storage::copy_database(from.as_ref(), to.as_ref())
+    }
+
+    /// Readies a private copy of a backup to become a workspace: upgrades its schema, checks its
+    /// accounting, stops every run, keeps unresolved purchases and blocks live starts.
+    pub fn prepare_restored(path: impl AsRef<Path>) -> Result<(), String> {
+        let (mut recorder, _) = Recorder::open(path.as_ref())?;
+        recorder
+            .paper_validate_balances()
+            .map_err(|_| "its account records do not add up".to_string())?;
+        recorder
+            .paper_restore_disputes()
+            .map_err(|_| "its dispute history could not be kept".to_string())?;
+        recorder.fence_restored()
+    }
+
+    /// Holds a workspace database closed to every other Metten process until dropped.
+    pub fn lock_workspace(path: impl AsRef<Path>) -> Result<WorkspaceLock, String> {
+        WorkspaceLock::acquire(path.as_ref())
     }
 
     /// Opens with the workspace's controlled paper venue, which `wrap` may observe or interrupt
@@ -2399,6 +2527,66 @@ mod tests {
             "collecting"
         );
         engine.stop_and_save().unwrap();
+    }
+
+    /// A backup can be older than the last live order, so a restored copy refuses live starts and
+    /// never treats a live intent as unsent. Paper, whose venue is in the same copy, may go on.
+    #[test]
+    fn a_restored_copy_refuses_live_starts_and_keeps_live_intents_unresolved() {
+        for intent in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("session.sqlite");
+            let copy = dir.path().join("copy.sqlite");
+            let live = |engine: &Engine, uuid: &str| {
+                let mut start = learning_paper_start(engine);
+                start.start_uuid.replace_range(35.., uuid);
+                start.settings.limits = Some(DailyLimits {
+                    maximum_loss: 100 * DOLLAR,
+                    profit_target: None,
+                    resume_next_day: false,
+                });
+                engine.fixture_live_start(start)
+            };
+            {
+                let engine = Engine::open(&path).unwrap();
+                live(&engine, "1").unwrap();
+            }
+            if intent {
+                let db = rusqlite::Connection::open(&path).unwrap();
+                db.execute_batch(
+                    "INSERT INTO paper_attempts(run_id,paper_market_id,proposal_ordinal,side,quantity,price,available_millionths,evidence_identity,intent_virtual_ms,reserved,state)
+                       VALUES(1,1,1,'no',10,25000000,10000000,'{}',61000,263130000,'intent');
+                     UPDATE paper_runs SET reserved=263130000;",
+                )
+                .unwrap();
+            }
+            Engine::backup_database(&path, &copy).unwrap();
+            assert!(Engine::backup_database(&path, &copy).is_err());
+            Engine::prepare_restored(&copy).unwrap();
+            let summary = Engine::inspect_readonly_summary(&copy).unwrap();
+            assert!(summary.live_blocked_by_restore);
+            assert_eq!(summary.unconfirmed_purchases, i64::from(intent));
+
+            // The original workspace still starts live; only the restored copy refuses.
+            let original = Engine::open(&path).unwrap();
+            live(&original, "2").unwrap();
+            for _ in 0..2 {
+                let restored = Engine::open(&copy).unwrap();
+                assert_eq!(live(&restored, "2").unwrap_err().code, "run_active");
+                let run = restored.paper_summary(1).unwrap();
+                if intent {
+                    assert_eq!(run.control_state, "unresolved");
+                    assert_eq!(run.reserved, "263130000");
+                    assert_eq!(run.recovery.unwrap().state, "dispatched");
+                } else {
+                    assert_eq!(run.control_state, "stopped");
+                }
+            }
+            let restored = Engine::open(&copy).unwrap();
+            let mut paper = learning_paper_start(&restored);
+            paper.start_uuid.replace_range(35.., "3");
+            assert_eq!(restored.paper_start(paper).is_ok(), !intent);
+        }
     }
 
     #[test]

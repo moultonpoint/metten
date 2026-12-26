@@ -352,6 +352,18 @@ pub struct WorkspaceLock {
 
 impl WorkspaceLock {
     pub fn acquire(workspace: &Path) -> Result<Self, String> {
+        let lock = Self::acquire_for_restore(workspace)?;
+        if workspace.join(crate::backup::RESTORE_INCOMPLETE).exists() {
+            return Err(format!(
+                "a restore into workspace {} did not finish; run `metten restore` again before starting",
+                workspace.display()
+            ));
+        }
+        Ok(lock)
+    }
+
+    /// `acquire`, but allowed where an interrupted restore must be completed.
+    pub(crate) fn acquire_for_restore(workspace: &Path) -> Result<Self, String> {
         std::fs::create_dir_all(workspace)
             .map_err(|e| format!("cannot create workspace {}: {e}", workspace.display()))?;
         let lock_path = workspace.join("arena.lock");

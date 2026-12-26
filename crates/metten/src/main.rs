@@ -2,8 +2,8 @@
 
 use metten_engine::ValidatedStrategy;
 use metten_runtime::{
-    ContainerSession, SourceFeed, arena, http, ledger, paper, provider_credential::FileEnvStore,
-    providers::Environment, replay,
+    ContainerSession, SourceFeed, arena, backup, http, ledger, paper,
+    provider_credential::FileEnvStore, providers::Environment, replay,
 };
 use std::{
     ffi::OsString,
@@ -51,6 +51,10 @@ Usage:\n\
   metten dashboard [--bind <addr>] [--strategies <dir>] [--allow-save]\n\
   metten replay <strategy.json|strategies-dir> <settings.json> <recording.jsonl|dir>\n\
   metten validate <strategy.json>\n\
+  metten storage\n\
+  metten export [--strategy <slug>]\n\
+  metten backup [--keep <N>]\n\
+  metten restore <backup-dir>\n\
   metten check\n\
   metten --paper-check <empty-workspace-dir>\n\
   metten --version\n\
@@ -64,6 +68,7 @@ Environment:\n\
   METTEN_RECORD_DIR             Override recordings directory\n\
   METTEN_RECORD_MAX_MIB         Rolling recording size cap in MiB (default: 512)\n\
   METTEN_RECORD_MAX_AGE_DAYS    Rolling recording age cap in days (default: 14)\n\
+  METTEN_BACKUP_KEEP            Backups kept in <workspace>/backups (default: 5)\n\
   KALSHI_KEY_ID                 Kalshi API key ID\n\
   KALSHI_PRIVATE_KEY_PATH       Path to Kalshi PEM private key (default: /run/secrets/kalshi.pem)\n"
 }
@@ -445,6 +450,43 @@ fn replay_command(
     }
 }
 
+/// The number of backups to keep: `--keep`, else METTEN_BACKUP_KEEP, else the default. A bad value
+/// is an error, because a guess here deletes backups.
+fn backup_keep(args: &[OsString]) -> Result<usize, String> {
+    let (name, raw) = match args {
+        [] => match std::env::var("METTEN_BACKUP_KEEP") {
+            Ok(raw) if !raw.trim().is_empty() => ("METTEN_BACKUP_KEEP", raw),
+            _ => return Ok(backup::DEFAULT_KEEP),
+        },
+        [flag, raw] if flag == "--keep" => ("--keep", raw.to_string_lossy().into_owned()),
+        _ => return Err("usage: metten backup [--keep <N>]".into()),
+    };
+    raw.trim()
+        .parse()
+        .ok()
+        .filter(|keep| *keep > 0)
+        .ok_or_else(|| format!("invalid {name} '{raw}': expected a whole number of 1 or more"))
+}
+
+fn print_json(value: &serde_json::Value) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).unwrap_or_default()
+    );
+}
+
+fn export_command(args: &[OsString]) -> Result<(), String> {
+    let strategy = match args {
+        [] => None,
+        [flag, slug] if flag == "--strategy" => {
+            Some(slug.to_str().ok_or("--strategy is not UTF-8")?)
+        }
+        _ => return Err("usage: metten export [--strategy <slug>]".into()),
+    };
+    let secrets = FileEnvStore::from_env().secret_texts();
+    backup::export(&workspace_dir(), strategy, &secrets).map(|v| print_json(&v))
+}
+
 fn self_check_command() -> Result<(), String> {
     let dir = std::env::temp_dir().join(format!(
         "metten-self-check-{}-{}",
@@ -526,6 +568,18 @@ fn main() {
         Some("validate") => match args.as_slice() {
             [_, strategy] => validate_command(Path::new(strategy)),
             _ => Err("usage: metten validate <strategy.json>".into()),
+        },
+        Some("storage") => match args.as_slice() {
+            [_] => backup::storage(&workspace_dir()).map(|v| print_json(&v)),
+            _ => Err("usage: metten storage".into()),
+        },
+        Some("export") => export_command(&args[1..]),
+        Some("backup") => backup_keep(&args[1..])
+            .and_then(|keep| backup::backup(&workspace_dir(), keep))
+            .map(|v| print_json(&v)),
+        Some("restore") => match args.as_slice() {
+            [_, dir] => backup::restore(&workspace_dir(), Path::new(dir)).map(|v| print_json(&v)),
+            _ => Err("usage: metten restore <backup-dir>".into()),
         },
         Some("check") => match args.as_slice() {
             [_] => self_check_command(),

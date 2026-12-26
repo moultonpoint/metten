@@ -6,6 +6,12 @@ services:
     image: metten:local
     restart: on-failure:3
     stop_grace_period: 21m
+    # Logs are for reading only; /data holds the durable record.
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
     environment:
       METTEN_WORKSPACE: /data
       METTEN_ENVIRONMENT: ${METTEN_ENVIRONMENT:-production}
@@ -13,6 +19,7 @@ services:
       METTEN_RECORD_TICKS: ${METTEN_RECORD_TICKS:-0}
       METTEN_RECORD_MAX_MIB: ${METTEN_RECORD_MAX_MIB:-512}
       METTEN_RECORD_MAX_AGE_DAYS: ${METTEN_RECORD_MAX_AGE_DAYS:-14}
+      METTEN_BACKUP_KEEP: ${METTEN_BACKUP_KEEP:-5}
       KALSHI_KEY_ID: ${KALSHI_KEY_ID:-}
       KALSHI_PRIVATE_KEY_PATH: /run/secrets/kalshi.pem
     ports:

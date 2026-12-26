@@ -3775,6 +3775,10 @@ fn an_exit_that_cannot_sell_or_never_fires_is_refused() {
         );
         assert!(error.message.contains("held side's bid"));
     }
+    let flipped = |cents: &str, comparison: &str, reference: &str| {
+        json!([{"id":"out","when":{"type":"compare","left":{"value":cents,"unit":"contract_cents"},
+            "comparison":comparison,"right":{"reference":reference}}}])
+    };
     // Prices no contract reaches, and windows closed before anything can be bought at 60 s.
     let window = |start: u32, end: u32| {
         json!([{"id":"out","during":{"start_seconds":start,"end_seconds":end},
@@ -3785,6 +3789,10 @@ fn an_exit_that_cannot_sell_or_never_fires_is_refused() {
         gain("at_most", "-100"),
         gain("less_than", "-99.999999"),
         json!([{"id":"out","when":compared("held_bid", "greater_than", "100")}]),
+        // A bid of 0 never sells.
+        json!([{"id":"out","when":compared("held_bid", "at_most", "0")}]),
+        flipped("200", "at_most", "position_gain"),
+        flipped("0", "at_least", "held_bid"),
         json!([{"id":"out","when":{"type":"all","conditions":[
             compared("position_gain", "at_least", "10"), compared("held_bid", "less_than", "0")]}}]),
         window(0, 60),
@@ -3799,6 +3807,10 @@ fn an_exit_that_cannot_sell_or_never_fires_is_refused() {
     for exits in [
         gain("at_least", "99"),
         gain("at_most", "-99"),
+        json!([{"id":"out","when":compared("held_bid", "at_most", "0.1")}]),
+        // The other side's ask can be 0.
+        json!([{"id":"out","when":compared("ask", "at_most", "0")}]),
+        flipped("10", "at_most", "position_gain"),
         window(0, 61),
     ] {
         assert!(ValidatedStrategy::parse(&exit_rule(exits).to_string()).is_ok());

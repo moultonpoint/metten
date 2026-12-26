@@ -248,8 +248,8 @@
   function pauseNotice(controls) {
     if (!controls || !controls.paused) return null;
     return controls.pause_saved
-      ? { message: "Arena is paused: no strategy will buy until you press Resume, even after a restart.", tone: "warn" }
-      : { message: "Arena is paused, but the pause is NOT saved: strategies can buy again if Metten restarts. Press Pause All to retry.", tone: "loss" };
+      ? { message: "Arena is paused: no strategy will buy until you press Resume, even after a restart. Exits can still sell.", tone: "warn" }
+      : { message: "Arena is paused, but the pause is NOT saved: strategies can buy again if Metten restarts. Press Pause All to retry. Exits can still sell.", tone: "loss" };
   }
 
   const exportedHelpers = {

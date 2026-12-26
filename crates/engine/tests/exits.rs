@@ -463,6 +463,51 @@ fn an_exit_that_sells_nothing_retries_only_on_a_newer_bid_and_stops_further_buyi
     assert_eq!(count(&path, attempts), 12);
 }
 
+/// Writes sales of every recorded market straight into the database, as the engine would.
+fn record_sales(
+    db: &Connection,
+    ordinals: std::ops::RangeInclusive<i64>,
+    side: &str,
+    quantity: i64,
+    state: &str,
+) -> rusqlite::Result<usize> {
+    let ordinals = serde_json::to_string(&ordinals.collect::<Vec<_>>()).unwrap();
+    let (sent, filled) = if state == "intent" {
+        ("NULL", 0)
+    } else {
+        ("30000", quantity * i64::from(state == "full"))
+    };
+    db.execute(
+        &format!("INSERT INTO paper_exits(run_id,paper_market_id,proposal_ordinal,rule_id,side,quantity,price,available_millionths,evidence_identity,intent_virtual_ms,dispatched_virtual_ms,state,outcome_id,filled_quantity)
+         SELECT m.run_id,m.paper_market_id,value,'x','{side}',{quantity},50000000,0,'{{}}',30000,{sent},'{state}',CASE WHEN '{state}'!='intent' THEN 'x'||value END,{filled}
+         FROM paper_markets m,json_each(?1)"),
+        [ordinals],
+    )
+}
+
+/// After 4,096 sales that sold nothing, the holding waits for settlement and the run goes on.
+#[test]
+fn the_retry_limit_ends_the_retries_and_not_the_run() {
+    let (_dir, path) = workspace();
+    let engine = Engine::open(&path).unwrap();
+    let mut driver = Driver::from_start(&engine, start(&engine, strategy(EXITS)));
+    let run = driver.context.run_id;
+    buy(&mut driver, 0, 6);
+    record_sales(
+        &Connection::open(&path).unwrap(),
+        1..=4096,
+        "yes",
+        6,
+        "zero",
+    )
+    .unwrap();
+    quote(&mut driver, 30_000, 0, "bid", "50", 100 * ONE, 1);
+    assert_eq!(driver.summary.control_state, "active");
+    assert_eq!(receipt(&engine, run, 0).exit.unwrap().attempt_count, "4096");
+    settle(&mut driver, 0, Side::Yes);
+    assert!(receipt(&engine, run, 0).settled_net.is_some());
+}
+
 /// The database itself refuses to sell more than is held, to sell twice, or to try forever.
 #[test]
 fn storage_refuses_to_oversell() {
@@ -471,23 +516,8 @@ fn storage_refuses_to_oversell() {
     let mut driver = Driver::from_start(&engine, start(&engine, strategy(EXITS)));
     buy(&mut driver, 0, 6);
     let db = Connection::open(&path).unwrap();
-    let insert = |ordinal: std::ops::RangeInclusive<i64>,
-                  side: &str,
-                  quantity: i64,
-                  state: &str| {
-        let ordinals = serde_json::to_string(&ordinal.collect::<Vec<_>>()).unwrap();
-        let (sent, filled) = if state == "intent" {
-            ("NULL", 0)
-        } else {
-            ("30000", quantity * i64::from(state == "full"))
-        };
-        db.execute(
-            &format!("INSERT INTO paper_exits(run_id,paper_market_id,proposal_ordinal,rule_id,side,quantity,price,available_millionths,evidence_identity,intent_virtual_ms,dispatched_virtual_ms,state,outcome_id,filled_quantity)
-             SELECT m.run_id,m.paper_market_id,value,'x','{side}',{quantity},50000000,0,'{{}}',30000,{sent},'{state}',CASE WHEN '{state}'!='intent' THEN 'x'||value END,{filled}
-             FROM paper_markets m,json_each(?1)"),
-            [ordinals],
-        )
-    };
+    let insert =
+        |ordinals, side, quantity, state| record_sales(&db, ordinals, side, quantity, state);
     assert!(insert(1..=1, "yes", 7, "zero").is_err());
     assert!(insert(1..=1, "yes", 5, "zero").is_err());
     assert!(insert(1..=1, "no", 6, "zero").is_err());
@@ -711,6 +741,42 @@ fn restarted(sells: bool) {
         engine.paper_reopen(run, open(1)).unwrap_err().code,
         "stopped_context"
     );
+}
+
+/// An error part way through an input stops the run without a restart, so nothing has closed that
+/// input: the reopened run must still take new ones and sell.
+#[test]
+fn a_run_stopped_part_way_through_an_input_reopens_in_the_same_process() {
+    let (_dir, path) = workspace();
+    let engine = Engine::open(&path).unwrap();
+    let mut driver = Driver::from_start(&engine, start(&engine, strategy(EXITS)));
+    let run = driver.context.run_id;
+    buy(&mut driver, 0, 6);
+    let mut payload = quote_input(&driver, 30_000, 0, "bid", "38", 10 * ONE, Some(1));
+    if let Payload::SourceBook { envelope, .. } = &mut payload
+        && let src::SourceEvent::Update { coverage, .. } = &mut envelope.event
+    {
+        let unknown = rules::CoverageFact {
+            binding_id: 99_999,
+            start_ms: 1,
+            end_ms: 2,
+        };
+        coverage.push(unknown);
+    }
+    let input = Input {
+        context: driver.context,
+        ordinal: driver.ordinal + 1,
+        virtual_ms: 30_000,
+        payload,
+    };
+    engine.paper_input(input).unwrap_err();
+    let stopped = engine.paper_summary(run).unwrap();
+    assert_eq!(stopped.control_state, "stopped");
+    assert!(stopped.pending_ordinal.is_some() && stopped.pending_holdings);
+
+    let mut driver = reopened(&engine, run, 60_000, "60", "38");
+    quote(&mut driver, 70_000, 0, "bid", "24", 10 * ONE, 1);
+    assert_eq!(receipt(&engine, run, 0).exit.unwrap().state, "full");
 }
 
 /// A new source state counts bids from the start, so a sale that sold nothing before a restart

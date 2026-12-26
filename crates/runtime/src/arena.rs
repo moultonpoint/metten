@@ -868,7 +868,7 @@ fn run_arena_inner(
     ));
     if control.held() {
         eprintln!(
-            "arena is PAUSED: no strategy will buy, because Pause All was in force when it last ran or its file cannot be checked; press Resume in the dashboard, or stop Metten, delete {} and start it again",
+            "arena is PAUSED: no strategy will buy, though exits can still sell, because Pause All was in force when it last ran or its file cannot be checked; press Resume in the dashboard, or stop Metten, delete {} and start it again",
             control.pause_file.display()
         );
     }
@@ -1580,9 +1580,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
     }
 
+    /// Set, to its workspace, in a test's own child process, whose arena ends in SIGKILL.
+    const KILLED: &str = "METTEN_TEST_KILLED_ARENA";
+    fn run_killed(test: &str, ws: &Path) {
+        use std::os::unix::process::ExitStatusExt;
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("arena::tests::{test}")])
+            .env(KILLED, ws)
+            .output()
+            .unwrap();
+        assert_eq!(child.status.signal(), Some(libc::SIGKILL), "{child:?}");
+    }
+
     #[test]
     fn a_pause_survives_a_killed_arena_until_resume() {
-        const KILLED: &str = "METTEN_TEST_KILLED_ARENA";
         if let Some(ws) = std::env::var_os(KILLED) {
             play_tape(Path::new(&ws), move |control| {
                 control.pause_all().unwrap();
@@ -1598,16 +1609,7 @@ mod tests {
             unreachable!("the arena outlived SIGKILL");
         }
         let ws = temp_workspace("killed");
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "arena::tests::a_pause_survives_a_killed_arena_until_resume",
-            ])
-            .env(KILLED, &ws)
-            .output()
-            .unwrap();
-        use std::os::unix::process::ExitStatusExt;
-        assert_eq!(child.status.signal(), Some(libc::SIGKILL), "{child:?}");
+        run_killed("a_pause_survives_a_killed_arena_until_resume", &ws);
 
         let buyer = |card: ArenaScorecard| {
             let mut all = card.strategies.into_iter();
@@ -1623,6 +1625,153 @@ mod tests {
         assert_eq!(resumed.wins, 1, "{resumed:?}");
         let again = buyer(play_tape(&ws, |_| ()));
         assert_eq!(again.wins, 1, "a resumed arena came back paused: {again:?}");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// Pause All with a position open, a kill, then a restart in the same market: the arena comes back
+    /// paused, its exit still sells the position, and nothing buys, there or in the next market.
+    #[test]
+    fn a_saved_pause_with_an_open_holding_restarts_paused_and_still_sells() {
+        let killed = std::env::var_os(KILLED).map(PathBuf::from);
+        let ws = killed
+            .clone()
+            .unwrap_or_else(|| temp_workspace("pause-holding"));
+        let strategies_dir = ws.join("strategies");
+        std::fs::create_dir_all(&strategies_dir).unwrap();
+        let mut seller: Value = serde_json::from_str(&strategy_with_cap("Seller", 40)).unwrap();
+        let mut bid = seller["inputs"][0].clone();
+        bid["id"] = "bid".into();
+        bid["field"] = "bid".into();
+        bid["side"] = "selected_side".into();
+        seller["inputs"].as_array_mut().unwrap().push(bid);
+        seller["exits"] = serde_json::json!([{"id": "stop_loss", "when": {"type": "compare",
+            "left": {"reference": "position_gain"}, "comparison": "at_most",
+            "right": {"value": "-10", "unit": "contract_cents"}}}]);
+        std::fs::write(strategies_dir.join("01-seller.json"), seller.to_string()).unwrap();
+        let settings = ws.join("settings.json");
+        std::fs::write(
+            &settings,
+            r#"{"quantity":"2","minimum_price":"1","maximum_price":"99","starting_balance":"100","maximum_loss":"25","profit_target":null,"resume_next_day":true}"#,
+        )
+        .unwrap();
+
+        // Each step's time after the first opening, YES ask and YES bid. Every ask from the
+        // second step on is one the strategy buys at; the third step's bid is the stop-loss.
+        const STEPS: [(i64, i64, i64); 5] = [
+            (-1_000, 55, 53),
+            (500, 35, 33),
+            (60_000, 25, 20),
+            (900_500, 35, 33),
+            (1_800_500, 35, 33),
+        ];
+        let opening = 1_798_000_200_000;
+        let step = Arc::new(AtomicUsize::new(if killed.is_some() { 0 } else { 2 }));
+        let (tape, sent) = (step.clone(), AtomicUsize::new(0));
+        let started = Instant::now();
+        let upstream: Observe = Arc::new(move |wanted| {
+            let at = tape.load(Ordering::SeqCst);
+            let (after, ask, bid) = STEPS[at];
+            let now = opening + after + started.elapsed().as_millis() as i64 / 100;
+            let markets = [0, 1].map(|n| FrameMarket {
+                ticker: format!("KXBTC15M-ARENA{n}"),
+                contract: format!("KXBTC15M-ARENA{n}"),
+                open_utc: opening + n * 900_000,
+                verified: true,
+                opening: None,
+            });
+            let quotes: Vec<_> = markets
+                .iter()
+                .flat_map(|m| {
+                    [
+                        ("buyable_ask", Side::Yes, ask),
+                        ("bid", Side::Yes, bid),
+                        ("buyable_ask", Side::No, 100 - bid),
+                        ("bid", Side::No, 100 - ask),
+                    ]
+                    .map(|(field, side, value)| FrameValue {
+                        source: Source::Kalshi,
+                        field,
+                        side: Some(side),
+                        market: Some(m.ticker.clone()),
+                        value: Some(Decimal::parse(&value.to_string()).unwrap()),
+                        quantity: Some(Decimal::parse("100").unwrap()),
+                        identity: format!("1:{at}"),
+                    })
+                })
+                .collect();
+            let first = wanted.is_some() && sent.swap(at, Ordering::SeqCst) != at;
+            Some(Frame {
+                read_utc: now,
+                now_utc: now,
+                open: [true, false, false, false],
+                heard_utc: [Some(now), None, None, None, None, Some(now)],
+                markets: markets.to_vec(),
+                seeds: vec![(now, 0, quotes.clone())],
+                changes: first.then_some((now, 0, quotes)).into_iter().collect(),
+                confirmations: vec![(now, 0), (now, 5)],
+                ..Default::default()
+            })
+        });
+        fn wait(control: &ArenaControl, done: impl Fn(&StrategyScore) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline && !done(&control.scorecard().strategies[0]) {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        let script = move |control: Arc<ArenaControl>| {
+            if killed.is_some() {
+                wait(&control, |s| s.control_state == "waiting");
+                step.store(1, Ordering::SeqCst);
+                wait(&control, |s| s.filled_contracts == 2);
+                control.pause_all().unwrap();
+                unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+            }
+            let latest = || control.engines[0].paper_latest().unwrap().unwrap();
+            wait(&control, |_| latest().run_id == "2");
+            step.store(3, Ordering::SeqCst);
+            wait(&control, |s| s.markets_seen == 1);
+            step.store(4, Ordering::SeqCst);
+            control.stop_all();
+        };
+        if std::env::var_os(KILLED).is_none() {
+            run_killed(
+                "a_saved_pause_with_an_open_holding_restarts_paused_and_still_sells",
+                &ws,
+            );
+        }
+        let (ended, end) = std::sync::mpsc::channel();
+        let card = run_arena_with_feed(
+            &ws,
+            discover_strategies(&strategies_dir, &settings).unwrap(),
+            &settings,
+            &|_| upstream.clone(),
+            Arc::new(AtomicBool::new(false)),
+            None,
+            Arc::new(|_| None),
+            None,
+            Some(Box::new(move |control| {
+                let paused = control.all_held() && control.pause_saved();
+                thread::spawn(move || {
+                    script(control);
+                    ended.send(paused).unwrap();
+                });
+            })),
+        )
+        .unwrap();
+        // Its thread has let go of the engine, so the workspace can be opened again.
+        assert!(end.recv().unwrap(), "the restart lost the pause");
+
+        let engine = Engine::open(ws.join("arena/01-seller/session.sqlite")).unwrap();
+        let first = &engine.paper_history(Some(1), None).unwrap().markets[0];
+        let exit = first.exit.as_ref().expect("the pause trapped the position");
+        assert_eq!(
+            (exit.rule_id.as_str(), exit.filled_quantity.as_str()),
+            ("stop_loss", "2")
+        );
+        assert_eq!(first.attempt_count, "1", "bought more while paused");
+        let next = &card.strategies[0];
+        assert_eq!((next.markets_seen, next.attempts), (1, 0), "{next:?}");
         let _ = std::fs::remove_dir_all(&ws);
     }
 

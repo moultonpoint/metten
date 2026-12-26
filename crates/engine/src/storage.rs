@@ -796,6 +796,8 @@ PRAGMA user_version=4;
 
 /// Attempts per market, matching the per-market evidence bound; reaching it fails closed.
 const PAPER_ATTEMPT_LIMIT: i64 = 4096;
+/// Closes a pending input as interrupted, never replayed: its committed effects stand.
+const CLOSE_PENDING: &str = "completed_ordinal=coalesce(pending_ordinal,completed_ordinal),completed_receipt=coalesce(pending_receipt,completed_receipt),completed_result=CASE WHEN pending_ordinal IS NULL THEN completed_result ELSE 'interrupted' END,completed_revision=CASE WHEN pending_ordinal IS NULL THEN completed_revision ELSE revision+1 END,pending_ordinal=NULL,pending_receipt=NULL";
 // Schema 5 replaces schema 4's one-dispatch-per-market attempts with a finite IOC objective:
 // attempts retry only the unfilled quantity, one at a time, on the side of any confirmed fill.
 const PAPER_ATTEMPTS: &str = "
@@ -1537,9 +1539,8 @@ impl Recorder {
         if !active {
             return Ok(());
         }
-        // A pending input is closed as interrupted, never replayed: its committed effects stand
-        // and any purchase it left unconfirmed is reconciled from venue evidence.
-        self.connection.execute("UPDATE paper_runs SET control_state=CASE WHEN EXISTS(SELECT 1 FROM paper_unconfirmed a WHERE a.run_id=paper_runs.run_id) THEN 'unresolved' ELSE 'stopped' END,completed_ordinal=coalesce(pending_ordinal,completed_ordinal),completed_receipt=coalesce(pending_receipt,completed_receipt),completed_result=CASE WHEN pending_ordinal IS NULL THEN completed_result ELSE 'interrupted' END,completed_revision=CASE WHEN pending_ordinal IS NULL THEN completed_revision ELSE revision+1 END,pending_ordinal=NULL,pending_receipt=NULL,revision=revision+1 WHERE control_state!='stopped' OR pending_ordinal IS NOT NULL",[]).map_err(paper_storage)?;
+        // Any purchase a pending input left unconfirmed is reconciled from venue evidence.
+        self.connection.execute(&format!("UPDATE paper_runs SET control_state=CASE WHEN EXISTS(SELECT 1 FROM paper_unconfirmed a WHERE a.run_id=paper_runs.run_id) THEN 'unresolved' ELSE 'stopped' END,{CLOSE_PENDING},revision=revision+1 WHERE control_state!='stopped' OR pending_ordinal IS NOT NULL"),[]).map_err(paper_storage)?;
         Ok(())
     }
 }
@@ -1763,8 +1764,9 @@ impl Recorder {
     }
 
     /// Records the intent to sell the market's whole confirmed holding at the held side's bid.
-    /// `Ok(None)` when that bid observation was already spent on a sale that sold nothing. A
-    /// source state started at `epoch` numbers observations afresh, so only later sales count.
+    /// `Ok(None)` when that bid observation was already spent on a sale that sold nothing, or the
+    /// market's sales are used up. A source state started at `epoch` numbers observations afresh,
+    /// so only later sales count as spending one.
     pub(crate) fn paper_exit_intent(
         &mut self,
         run: i64,
@@ -1785,11 +1787,8 @@ impl Recorder {
         if candidate.remaining_quantity as i64 != held || sold != 0 {
             return Err(Failure::new("input_conflict"));
         }
-        if spent {
+        if spent || attempts >= PAPER_ATTEMPT_LIMIT {
             return Ok(None);
-        }
-        if attempts >= PAPER_ATTEMPT_LIMIT {
-            return Err(Failure::new("resource_limit"));
         }
         tx.execute("INSERT INTO paper_exits(run_id,paper_market_id,proposal_ordinal,rule_id,side,quantity,price,available_millionths,evidence_identity,intent_virtual_ms,state) SELECT ?1,?2,coalesce(max(proposal_ordinal),0)+1,?3,?4,?5,?6,?7,?8,?9,'intent' FROM paper_exits WHERE paper_market_id=?2",params![run,market,candidate.option_id,side,held,book.ask.millionths() as i64,i64::try_from(book.available_millionths).map_err(|_|Failure::new("range"))?,book_identity(book),at]).map_err(paper_storage)?;
         let attempt = tx.last_insert_rowid();
@@ -2138,7 +2137,8 @@ impl Recorder {
             go_utc_ms: go,
             continues: None,
         };
-        tx.execute("UPDATE paper_runs SET control_state='active',stop_after_market=1,virtual_frontier_ms=?2,last_evaluated_through_ms=?2,revision=revision+1 WHERE run_id=?1",params![run,at]).map_err(paper_storage)?;
+        // An error part way through an input leaves it pending, which would refuse every later one.
+        tx.execute(&format!("UPDATE paper_runs SET control_state='active',stop_after_market=1,virtual_frontier_ms=?2,last_evaluated_through_ms=?2,{CLOSE_PENDING},revision=revision+1 WHERE run_id=?1"),params![run,at]).map_err(paper_storage)?;
         tx.commit().map_err(paper_storage)?;
         Ok((start, market, close as u64))
     }

@@ -132,8 +132,8 @@ test("dashboard computes arena totals, chronological equity series, and strategy
   // Pause notice: only a saved pause is promised to outlast a restart
   assert.equal(pauseNotice(undefined), null);
   assert.equal(pauseNotice({ paused: false, pause_saved: true }), null);
-  assert.match(pauseNotice({ paused: true, pause_saved: true }).message, /even after a restart/);
-  assert.match(pauseNotice({ paused: true, pause_saved: false }).message, /NOT saved/);
+  assert.match(pauseNotice({ paused: true, pause_saved: true }).message, /even after a restart\. Exits can still sell/);
+  assert.match(pauseNotice({ paused: true, pause_saved: false }).message, /NOT saved.*Exits can still sell/);
 });
 
 test("dashboard assets self-host Inter, honor strict CSP, token discipline, focus precedence, and workbench controls", () => {

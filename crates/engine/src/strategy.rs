@@ -1603,7 +1603,7 @@ fn validate_exits(
             first_entry.max(u64::from(window.start_seconds) * 1000),
             u64::from(window.end_seconds) * 1000,
         );
-        if start >= end || !reachable(&e.when, d) {
+        if start >= end || !reachable(&e.when, d, &bid.id) {
             return Err(rule_error(&p, "exit_never_fires"));
         }
         // An exit watches only a held position, so its holds and counts start no earlier.
@@ -1611,8 +1611,8 @@ fn validate_exits(
     }
     Ok(Some(bid.id.clone()))
 }
-/// False only when a price is compared with a fixed value no contract price or gain can meet.
-fn reachable(c: &Predicate, d: &Document) -> bool {
+/// False only when no contract price or gain can meet a comparison while `bid` could sell.
+fn reachable(c: &Predicate, d: &Document, bid: &str) -> bool {
     let (left, comparison, right) = match c {
         Predicate::Compare {
             left,
@@ -1621,38 +1621,43 @@ fn reachable(c: &Predicate, d: &Document) -> bool {
         } => (left, *comparison, right),
         Predicate::CrossedBelow { left, right } => (left, ComparisonOp::LessThan, right),
         Predicate::CrossedAbove { left, right } => (left, ComparisonOp::GreaterThan, right),
-        Predicate::All { conditions } => return conditions.iter().all(|c| reachable(c, d)),
-        Predicate::Any { conditions } => return conditions.iter().any(|c| reachable(c, d)),
+        Predicate::All { conditions } => return conditions.iter().all(|c| reachable(c, d, bid)),
+        Predicate::Any { conditions } => return conditions.iter().any(|c| reachable(c, d, bid)),
         Predicate::HeldFor { condition, .. } | Predicate::ConfirmedUpdates { condition, .. } => {
-            return reachable(condition, d);
+            return reachable(condition, d, bid);
         }
         Predicate::CheckpointReached { .. } | Predicate::AfterCheckpointUpdate { .. } => {
             return true;
         }
     };
-    let (ValueSpec::Reference { reference }, ValueSpec::Literal { value, .. }) = (left, right)
-    else {
-        return true;
-    };
-    let (low, high) = if reference == POSITION_GAIN {
+    // The lowest and highest value a side of the comparison can take when the exit fires.
+    let range = |v: &ValueSpec| match v {
+        ValueSpec::Literal { value, .. } => {
+            Decimal::parse(value).map_or((i128::MIN, i128::MAX), |v| (v.0, v.0))
+        }
         // Nothing is bought at 0 cents or worth 100 before settlement.
-        (1 - 100 * SCALE, 100 * SCALE - 1)
-    } else if d
-        .inputs
-        .iter()
-        .any(|i| i.id == *reference && i.unit == RuleUnit::ContractCents)
-    {
-        (0, 100 * SCALE)
-    } else {
-        return true;
+        ValueSpec::Reference { reference } if reference == POSITION_GAIN => {
+            (1 - 100 * SCALE, 100 * SCALE - 1)
+        }
+        // A bid of 0 never sells.
+        ValueSpec::Reference { reference } if reference == bid => (1, 100 * SCALE),
+        ValueSpec::Reference { reference } => {
+            let price = |i: &InputSpec| i.id == *reference && i.unit == RuleUnit::ContractCents;
+            if d.inputs.iter().any(price) {
+                (0, 100 * SCALE)
+            } else {
+                (i128::MIN, i128::MAX)
+            }
+        }
     };
-    Decimal::parse(value).is_ok_and(|Decimal(value)| match comparison {
-        ComparisonOp::LessThan => low < value,
-        ComparisonOp::AtMost => low <= value,
-        ComparisonOp::EqualTo => low <= value && value <= high,
-        ComparisonOp::AtLeast => high >= value,
-        ComparisonOp::GreaterThan => high > value,
-    })
+    let ((left_low, left_high), (right_low, right_high)) = (range(left), range(right));
+    match comparison {
+        ComparisonOp::LessThan => left_low < right_high,
+        ComparisonOp::AtMost => left_low <= right_high,
+        ComparisonOp::EqualTo => left_low <= right_high && right_low <= left_high,
+        ComparisonOp::AtLeast => left_high >= right_low,
+        ComparisonOp::GreaterThan => left_high > right_low,
+    }
 }
 fn explain_value(v: &ValueSpec) -> String {
     match v {

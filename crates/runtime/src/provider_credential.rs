@@ -218,6 +218,22 @@ impl FileEnvStore {
         }
     }
 
+    /// Configured key IDs and key paths, which must never appear in exported text.
+    pub fn secret_texts(&self) -> Vec<String> {
+        [&self.production, &self.demo]
+            .into_iter()
+            .flat_map(|source| {
+                let path = source.private_key_path.as_ref();
+                [
+                    source.key_id.clone(),
+                    path.map(|p| p.to_string_lossy().into_owned()),
+                ]
+            })
+            .flatten()
+            .chain([DEFAULT_PRODUCTION_KEY_PATH, DEFAULT_DEMO_KEY_PATH].map(str::to_owned))
+            .collect()
+    }
+
     pub fn with_sources(production: EnvFileSource, demo: EnvFileSource) -> Self {
         Self { production, demo }
     }

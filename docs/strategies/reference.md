@@ -14,6 +14,7 @@ Top-level fields are exactly:
 | --- | --- |
 | `format` | Required JSON integer 2. |
 | `name` | Required display string containing a non-whitespace character, at most 120 Unicode scalar values, no control characters. It never changes evaluation. |
+| `series` | Optional Kalshi series ticker the strategy trades, default `KXBTC15M`; see [Series and assets](#series-and-assets). |
 | `inputs` | Required array of 1–32 input definitions. |
 | `measurements` | Optional array, default empty, at most 64 named calculations. |
 | `checkpoints` | Optional array, default empty, at most 32 checkpoint definitions. |
@@ -26,14 +27,31 @@ Identifiers use `[a-z][a-z0-9_]{0,63}`. Input, measurement and checkpoint ids sh
 | Source | Instrument | Supported fields | Unit and identity |
 | --- | --- | --- | --- |
 | `kalshi` | `current_contract` | `buyable_ask`, `bid`, `last_trade` | `contract_cents`; side required; exact market and contract bound by the evaluator. Missing ask/bid/trade is unavailable, never zero. |
-| `brti` | `btc_usd` | `index_value` | `usd_per_btc`; explicitly BRTI, with delivery transport left to the adapter. |
-| `coinbase` | `btc_usd` | `last_trade` | `usd_per_btc`; Coinbase BTC/USD trades. |
-| `kraken` | `btc_usd` | `last_trade` | `usd_per_btc`; Kraken BTC/USD trades. |
+| `brti` | `btc_usd` | `index_value` | `usd_per_btc`; explicitly BRTI, with delivery transport left to the adapter. ETH and SOL series name their own index. |
+| `coinbase` | `btc_usd` | `last_trade` | `usd_per_btc`; Coinbase trades of the series' asset in USD. |
+| `kraken` | `btc_usd` | `last_trade` | `usd_per_btc`; Kraken trades of the series' asset in USD. |
 | `kalshi` | `current_market` | `opening_reference`, `settlement_reference` | `usd_per_btc`; market-rule-defined values, without a side. Unavailable until actually established; opening and settlement references are distinct. |
+
+### Series and assets
+
+A strategy trades one series. The table above shows the BTC names; an ETH or SOL series uses its own asset's names in the same places:
+
+| `series` | Instrument | Unit | Index `source` | Market length | Runs |
+| --- | --- | --- | --- | --- | --- |
+| `KXBTC15M` (default), `KXBTCD` | `btc_usd` | `usd_per_btc` | `brti` | 900 s, 3600 s | `KXBTC15M` only |
+| `KXETH15M`, `KXETHD` | `eth_usd` | `usd_per_eth` | `ethusd_rti` | 900 s, 3600 s | `KXETH15M` only |
+| `KXSOL15M`, `KXSOLD` | `sol_usd` | `usd_per_sol` | `solusd_rti` | 900 s, 3600 s | `KXSOL15M` only |
+
+- Another ticker is rejected with `unknown_series`. An input of another asset is rejected with `series_mismatch`, so a BTC price cannot be a signal in an ETH strategy.
+- Hourly strategies (`KXBTCD`, `KXETHD`, `KXSOLD`) can be validated, explained and saved, but paper runs, the arena and replay refuse them. Each hour lists many strikes and no field yet says which one to trade.
+- Series other than `KXBTC15M` are for paper runs and replay only. The engine refuses a live start on them.
+- In one arena each strategy receives only its own series' markets, books and prices. Replaying a recording that holds none of a strategy's series reports `series_not_recorded`.
+
+[The ETH example](../../examples/eth15m-reversal-2tick.json) is the BTC reversal strategy with only `name` and `series` changed.
 
 This is a language capability matrix, not a verified provider mapping. Particularly, the two reference fields cannot be populated by a convenient feed value. Connected source discovery remains later work. A strategy importing successfully does not establish access. Arbitrary URLs, synthetic provider names and implicit “best available” bindings are rejected. Tests supply controlled evidence for these same declarations, rather than making a synthetic source part of shipped JSON.
 
-Units additionally include `percent` for derived percentage results/constants. USD-per-BTC operands may be compared across the explicitly named BTC/USD sources and with compatible market references. Contract cents may be compared across explicitly bound sides of the same current contract. No comparison across physical instruments, quote currencies or contract identities is inferred from a shared currency label. BTC-only import bindings are deliberate: future compatible 15-minute assets require an explicit contract extension and new binding/version, never silently replacing `btc_usd` or BRTI. Generic names such as `average_underlying_price` remain reusable without claiming same-file universal execution.
+Units additionally include `percent` for derived percentage results/constants. Prices of the series' asset may be compared across its explicitly named sources and with compatible market references. Contract cents may be compared across explicitly bound sides of the same current contract. No comparison across physical instruments, quote currencies or contract identities is inferred from a shared currency label. Each asset has its own instrument, unit and index, so one is never silently replaced by another. Generic names such as `average_underlying_price` remain reusable without claiming same-file universal execution.
 
 **Values and measurements.** A value is exactly either `{ "reference": "identifier" }` naming an input/measurement, or `{ "value": "decimal", "unit": "unit_name" }`. A measurement has required `id`, `operation` and the operands below; no implicit units or extra operands. Its unit is inferred from the operands; percentage operations produce `percent`.
 
@@ -68,7 +86,7 @@ Each checkpoint requires `id`, `when`, and may have `during`, `remember_side`. W
 
 Each option node requires `id`, `when`, and optionally `during`. It then has exactly one of `options` (nonempty ordered child nodes) or `side` (a selector, making it a purchase leaf). Evaluate groups and their leaf together for the leaf's candidate side; `unique_side` tests the full ancestor-and-leaf condition. The first eligible leaf in depth-first array order wins after common objective restrictions. Unavailable preferred branches do not globally block independent alternatives. No “used option” flag exists. Prior attempts and fills are engine-owned constraints, not strategy fields.
 
-A `during` object has exactly required `start_seconds` and `end_seconds`, integers with `0 <= start < end <= 900`; omitted means `[0,900)`. Seconds are elapsed from the identified market open. End is an exclusive deadline. Nested intervals intersect; reject empty intersections. A checkpoint can be used after its own observation interval ends. Temporal tracking for a node begins no earlier than its effective interval; a pre-window duration/confirmation cannot prequalify it. Historical measurements still use their declared trailing data. Evaluate the expiry/boundary before same-time eligibility, so no event at close or exactly at an end can authorize a purchase. These are BTC15m boundaries; future market schedules need explicit compatible definitions.
+A `during` object has exactly required `start_seconds` and `end_seconds`, integers with `0 <= start < end <= 900` (3600 for an hourly series); omitted means the whole market, `[0,900)` for a 15-minute series. Seconds are elapsed from the identified market open. End is an exclusive deadline. Nested intervals intersect; reject empty intersections. A checkpoint can be used after its own observation interval ends. Temporal tracking for a node begins no earlier than its effective interval; a pre-window duration/confirmation cannot prequalify it. Historical measurements still use their declared trailing data. Evaluate the expiry/boundary before same-time eligibility, so no event at close or exactly at an end can authorize a purchase. These boundaries come from the declared series.
 
 **Reachability of market-local durations.**
 
@@ -80,13 +98,13 @@ This check does not cap historical lookbacks at market length: applicable underl
 
 ## Decimal arithmetic and time
 
-**Public precision.** All literal/raw decimal values are strings matching `-?(0|[1-9][0-9]*)(\.[0-9]{1,6})?`, with at most 12 digits before the point. No exponent, whitespace, plus sign, negative zero or NaN/infinity. Raw contract prices are 0–100 inclusive; raw USD-per-BTC prices are positive. Signed changes/differences and percent results/constants may be negative. JSON integer fields use integer tokens without fractions/exponents. Author durations and lookbacks are positive integer seconds.
+**Public precision.** All literal/raw decimal values are strings matching `-?(0|[1-9][0-9]*)(\.[0-9]{1,6})?`, with at most 12 digits before the point. No exponent, whitespace, plus sign, negative zero or NaN/infinity. Raw contract prices are 0–100 inclusive; raw asset prices, such as USD per BTC, are positive. Signed changes/differences and percent results/constants may be negative. JSON integer fields use integer tokens without fractions/exponents. Author durations and lookbacks are positive integer seconds.
 
 Use six fractional decimal places for every input and measurement, represented as signed integer millionths in `i128`. Pad shorter literals exactly; reject input precision greater than six places rather than silently round a feed. Trusted adapters must establish that their field mapping fits this precision or report unsupported. Every derived operation produces its own six-place value, rounding to nearest with ties to even; all comparisons, including equality and crossing thresholds, use those values exactly. **Calculations use six decimal places and one-millisecond time steps.** A threshold at that precision is intentional, not a claim about a more precise continuous quantity. No hidden epsilon, binary floating-point equality, unchecked cast or UI-only rounding.
 
 Round once at each operation's output, never per term inside that operation's sum. Named graph nodes define normalization boundaries, so algebraically rewriting a graph can change a last-place result; do not optimize by reassociating or eliminating those boundaries. Reusing a named measurement always reuses its same value. Display the exact normalized value, with unnecessary trailing zeroes omitted; there is no different hidden decision value.
 
-**Arithmetic bounds.** Each derived value is limited to magnitude `10^18` in its declared unit (scaled magnitude `10^24`). Exceeding that limit yields `numeric_range_exceeded` for that value and its dependents; never saturate/wrap. This allows six whole orders of magnitude above the largest literal/raw value. A denominator must be nonzero before division; signed derived denominators are permitted and retain their algebraic sign, while raw USD-per-BTC inputs remain positive; a positive value that normalized to zero is zero for subsequent nodes and makes division unavailable. Constants can be prevalidated using these same rules. Arithmetic uses checked integer operations even where the bounds prove they fit.
+**Arithmetic bounds.** Each derived value is limited to magnitude `10^18` in its declared unit (scaled magnitude `10^24`). Exceeding that limit yields `numeric_range_exceeded` for that value and its dependents; never saturate/wrap. This allows six whole orders of magnitude above the largest literal/raw value. A denominator must be nonzero before division; signed derived denominators are permitted and retain their algebraic sign, while raw asset-price inputs remain positive; a positive value that normalized to zero is zero for subsequent nodes and makes division unavailable. Constants can be prevalidated using these same rules. Arithmetic uses checked integer operations even where the bounds prove they fit.
 
 For scaled operands A and B, a difference is A−B; a percentage difference's scaled result is nearest-even `(A−B) × 100000000 / B`. A change uses the current and delayed scaled values; percentage change uses the delayed value as B. A rolling average is nearest-even `sum(scaled operand cells) / number_of_cells`. Absolute difference and min/max/range use scaled integer values. With the maximum lookback of 3600000 cells, an average sum's magnitude is at most `3.6 × 10^30`; the percentage intermediate is at most `2 × 10^32`. Both are well below signed `i128` capacity. Denominators do not accumulate between operations. The four-feed example below gives exact expected values.
 

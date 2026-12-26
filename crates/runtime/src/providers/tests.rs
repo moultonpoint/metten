@@ -13,6 +13,7 @@ fn ed_pem() -> String {
 fn signatures_use_canonical_finite_requests() {
     let message = signing::presign(
         &Route::Markets {
+            series: Default::default(),
             min_close_ts: 1,
             max_close_ts: 901,
             cursor: None,
@@ -66,7 +67,7 @@ fn signatures_use_canonical_finite_requests() {
 #[test]
 fn routes_cannot_escape_manifest() {
     assert_eq!(
-        Route::Series.path().unwrap(),
+        Route::Series(Default::default()).path().unwrap(),
         "/trade-api/v2/series/KXBTC15M"
     );
     for bad in ["../../orders", "KXBTC15M-a?x=y", "KXBTC15M-a/b", "OTHER"] {
@@ -74,11 +75,13 @@ fn routes_cannot_escape_manifest() {
     }
     for route in [
         Route::Markets {
+            series: Default::default(),
             min_close_ts: 1,
             max_close_ts: 4000,
             cursor: None,
         },
         Route::Markets {
+            series: Default::default(),
             min_close_ts: 1,
             max_close_ts: 2,
             cursor: Some("bad\ncursor".into()),
@@ -382,7 +385,7 @@ async fn retry_is_bounded_and_stop_interrupts_backoff() {
 #[test]
 fn controls_have_exact_fixed_provider_scope() {
     let coinbase = Control::Coinbase { subscribe: true }
-        .encode(Provider::Coinbase)
+        .encode(Provider::Coinbase, Default::default())
         .unwrap();
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&coinbase).unwrap(),
@@ -390,7 +393,7 @@ fn controls_have_exact_fixed_provider_scope() {
     );
     assert!(
         Control::Coinbase { subscribe: true }
-            .encode(Provider::Kalshi)
+            .encode(Provider::Kalshi, Default::default())
             .is_err()
     );
     assert!(
@@ -399,7 +402,7 @@ fn controls_have_exact_fixed_provider_scope() {
             channel: Channel::Book,
             markets: vec!["OTHER".into()]
         }
-        .encode(Provider::Kalshi)
+        .encode(Provider::Kalshi, Default::default())
         .is_err()
     );
     assert_eq!(
@@ -409,7 +412,7 @@ fn controls_have_exact_fixed_provider_scope() {
                 sid: 1,
                 token: None
             }
-            .encode(Provider::Kalshi)
+            .encode(Provider::Kalshi, Default::default())
             .unwrap()
         )
         .unwrap(),
@@ -421,9 +424,115 @@ fn controls_have_exact_fixed_provider_scope() {
             channel: Channel::Lifecycle,
             markets: vec!["KXBTC15M-A".into()]
         }
-        .encode(Provider::Kalshi)
+        .encode(Provider::Kalshi, Default::default())
         .is_err()
     );
+}
+/// The three 15-minute series, each with its asset's Coinbase product, Kraken pair and index.
+const SERIES: [(&str, &str, &str, &str); 3] = [
+    ("KXBTC15M", "BTC-USD", "BTC/USD", "BRTI"),
+    ("KXETH15M", "ETH-USD", "ETH/USD", "ETHUSD_RTI"),
+    ("KXSOL15M", "SOL-USD", "SOL/USD", "SOLUSD_RTI"),
+];
+#[test]
+fn each_series_asks_for_only_its_own_markets_prices_and_index() {
+    use metten_engine::strategy::MarketSeries;
+    for (ticker, product, pair, index) in SERIES {
+        let series = MarketSeries::find(ticker).unwrap();
+        assert_eq!(
+            Route::Series(series).path().unwrap(),
+            format!("/trade-api/v2/series/{ticker}")
+        );
+        assert!(
+            Route::Markets {
+                series,
+                min_close_ts: 1,
+                max_close_ts: 2,
+                cursor: None
+            }
+            .path()
+            .unwrap()
+            .contains(&format!("?series_ticker={ticker}&"))
+        );
+        let sent = |provider, control: Control| {
+            control
+                .encode(provider, series)
+                .map(|text| serde_json::from_str::<serde_json::Value>(&text).unwrap())
+        };
+        assert_eq!(
+            sent(Provider::Coinbase, Control::Coinbase { subscribe: true }).unwrap()["product_ids"],
+            serde_json::json!([product])
+        );
+        assert_eq!(
+            sent(Provider::Kraken, Control::Kraken { subscribe: true }).unwrap()["params"]["symbol"],
+            serde_json::json!([pair])
+        );
+        let subscribe = |channel, markets| {
+            sent(
+                Provider::Kalshi,
+                Control::KalshiSubscribe {
+                    id: 1,
+                    channel,
+                    markets,
+                },
+            )
+        };
+        assert_eq!(
+            subscribe(Channel::Brti, vec![]).unwrap()["params"]["index_ids"],
+            serde_json::json!([index])
+        );
+        for (other, ..) in SERIES {
+            assert_eq!(
+                subscribe(Channel::Book, vec![format!("{other}-A")]).is_ok(),
+                other == ticker,
+                "{ticker} subscribing to {other}"
+            );
+        }
+    }
+}
+#[test]
+fn each_series_accepts_only_its_own_asset_from_every_provider() {
+    use metten_engine::strategy::MarketSeries;
+    for (ticker, ..) in SERIES {
+        let asset = MarketSeries::find(ticker).unwrap().asset;
+        for (other, product, pair, index) in SERIES {
+            let own = other == ticker;
+            let trade = format!(
+                r#"{{"type":"last_match","product_id":"{product}","trade_id":10,"price":"150.25","time":"2026-11-16T00:00:00Z"}}"#
+            );
+            assert_eq!(
+                coinbase::Coinbase::new(asset)
+                    .decode(trade.as_bytes(), |_| Ok(()))
+                    .is_ok(),
+                own,
+                "{ticker} reading {product}"
+            );
+            let trade = format!(
+                r#"{{"channel":"trade","type":"snapshot","data":[{{"symbol":"{pair}","price":150.25,"trade_id":10,"timestamp":"2026-11-16T00:00:00Z"}}]}}"#
+            );
+            assert_eq!(
+                kraken::Kraken::new(asset)
+                    .decode(trade.as_bytes(), |_| Ok(()))
+                    .is_ok(),
+                own,
+                "{ticker} reading {pair}"
+            );
+            let mut kalshi = kalshi::Kalshi::new(memory::Memory::default(), asset);
+            let ack = r#"{"type":"subscribed","msg":{"sid":3,"channel":"cfbenchmarks_value"}}"#;
+            let listed = r#"{"type":"cfbenchmarks_value_indexlist","sid":3,"seq":1,"msg":{"index_ids":["BRTI","ETHUSD_RTI","SOLUSD_RTI"]}}"#;
+            for frame in [ack, listed] {
+                kalshi.decode(frame.as_bytes(), &[], |_| Ok(())).unwrap();
+            }
+            let tick = format!(
+                r#"{{"type":"cfbenchmarks_value","sid":3,"seq":2,"msg":{{"index_id":"{index}","data":"{{\"id\":\"{index}\",\"time\":1,\"value\":\"150.25\"}}"}}}}"#
+            );
+            assert_eq!(
+                kalshi.decode(tick.as_bytes(), &[], |_| Ok(())).is_ok(),
+                own,
+                "{ticker} reading {index}"
+            );
+        }
+    }
 }
 #[tokio::test]
 async fn worker_exit_and_queue_are_owned_until_confirmed() {
@@ -787,7 +896,7 @@ async fn partial_control_send_is_canceled_once_and_connection_is_discarded() {
         peer.read_to_end(&mut remainder).await.unwrap();
     });
     let command = Control::Coinbase { subscribe: true }
-        .encode(Provider::Coinbase)
+        .encode(Provider::Coinbase, Default::default())
         .unwrap();
     assert_eq!(
         transport::send_control(&mut socket, command, &mut permit, &mut stop, deadline).await,
@@ -1372,7 +1481,8 @@ impl Served {
         let key = signing::Key::parse(&ed_pem()).unwrap();
         let credential = (provider == Provider::Kalshi).then_some(("controlled", &key));
         let start = Instant::now();
-        let mut worker = SourceWorker::prepare_display(transport.memory().clone()).unwrap();
+        let mut worker =
+            SourceWorker::prepare_display(transport.memory().clone(), Default::default()).unwrap();
         let (index, stream) = match provider {
             Provider::Kalshi => (1, metten_engine::sources::Stream::Book),
             Provider::Coinbase => (2, metten_engine::sources::Stream::Coinbase),
@@ -2533,7 +2643,7 @@ async fn discovery_uses_six_then_four_fixed_gets_and_worker_rejects_obsolete_par
     handle
         .command
         .send(SourceCommand::Metadata {
-            route: Route::Series,
+            route: Route::Series(Default::default()),
             bytes: transport
                 .memory()
                 .copy(br#"{"series":{"ticker":"KXBTC15M"}}"#)
@@ -3691,7 +3801,8 @@ async fn delayed_handshake_subscribes_only_markets_still_retained_after_upgrade(
 #[test]
 fn fixed_display_reads_are_local_and_revoked_optional_sources_stay_scoped() {
     let transport = transport::Transport::new(Environment::Demo).unwrap();
-    let mut worker = SourceWorker::prepare_display(transport.memory().clone()).unwrap();
+    let mut worker =
+        SourceWorker::prepare_display(transport.memory().clone(), Default::default()).unwrap();
     assert!(worker.membership([true, true, true, true], 0).is_ok());
     let view = worker.snapshot(0).unwrap();
     for _ in 0..20 {
@@ -3752,7 +3863,9 @@ async fn fixture_dispatch_completes_only_after_real_decode_and_publication() {
     let transport = Arc::new(transport::Transport::isolated().unwrap());
     let mut owner = Coordinator::new();
     let mut handle = owner
-        .start_sources(SourceWorker::prepare_display(transport.memory().clone()).unwrap())
+        .start_sources(
+            SourceWorker::prepare_display(transport.memory().clone(), Default::default()).unwrap(),
+        )
         .unwrap();
     let disconnected = handle.clone();
     assert!(
@@ -3807,7 +3920,7 @@ fn source_failure_reason_survives_disconnect_publication_without_reviving_old_vi
     use metten_engine::sources::{Connection, Stream};
     for good_first in [false, true] {
         let memory = memory::Memory::default();
-        let mut worker = SourceWorker::prepare_display(memory).unwrap();
+        let mut worker = SourceWorker::prepare_display(memory, Default::default()).unwrap();
         worker.membership([false, false, true, true], 0).unwrap();
         let fence = Fence::new();
         worker
@@ -4092,7 +4205,9 @@ async fn disconnect_cancels_pending_connect_and_cannot_be_coalesced_into_old_per
     let transport = transport::Transport::isolated().unwrap();
     let mut owner = Coordinator::new();
     let handle = owner
-        .start_sources(SourceWorker::prepare_display(transport.memory().clone()).unwrap())
+        .start_sources(
+            SourceWorker::prepare_display(transport.memory().clone(), Default::default()).unwrap(),
+        )
         .unwrap();
     handle.enable(2, true).unwrap();
     let before = handle.latest.borrow().clone().unwrap();
@@ -4397,7 +4512,7 @@ async fn socket_intake_waits_within_age_limit_and_remains_cancelable() {
         let (_control, mut controls) = mpsc::channel(1);
         let (tx, mut rx) = intake();
         let (signal, stop) = watch::channel(false);
-        let source = metten_engine::sources::SourceState::display().unwrap();
+        let source = metten_engine::sources::SourceState::display(Default::default()).unwrap();
         let tokens = metten_engine::sources::STREAMS.map(|stream| source.token(stream));
         let running = transport.clone();
         let task = tokio::spawn(async move {

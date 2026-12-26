@@ -4,6 +4,7 @@
 - [ADR 0002: MIT license](adr/0002-mit-license.md)
 - [Implementation plan](implementation-plan.md) — active container-first roadmap indexed to GitHub issues
 - [Agent code map](agents/code-map.md) — workspace layout and change entry points
+- [Strategy loop](agents/strategy-loop.md) — propose, replay and holdout-grade strategy JSON
 - [Maintainability standard](agents/maintainability.md), [Issue tracker workflow](agents/issue-tracker.md), [Triage labels](agents/triage-labels.md), [Domain conventions](agents/domain.md)
 - [Strategy guides](strategies/README.md) — human authoring, agent authoring, field reference (`metten_rules_2`), and paper execution guide
 - [Sources policy](sources/README.md) — observed provider source contracts

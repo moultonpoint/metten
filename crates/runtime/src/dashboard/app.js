@@ -216,7 +216,16 @@
     return list;
   }
 
+  // Null unless every strategy is held; promises a restart keeps the pause only when it is saved.
+  function pauseNotice(controls) {
+    if (!controls || !controls.paused) return null;
+    return controls.pause_saved
+      ? { message: "Arena is paused: no strategy will buy until you press Resume, even after a restart.", tone: "warn" }
+      : { message: "Arena is paused, but the pause is NOT saved: strategies can buy again if Metten restarts. Press Pause All to retry.", tone: "loss" };
+  }
+
   const exportedHelpers = {
+    pauseNotice,
     safeBigInt,
     parseFixed1e8,
     formatUsd1e8,
@@ -264,6 +273,7 @@
     historyController: null,
     loadingMore: false,
     pendingOverwrite: null,
+    pauseMessage: null,
   };
 
   const timeFormatter = new Intl.DateTimeFormat(undefined, {
@@ -588,7 +598,14 @@
 
     const runtimeBadge = $("badge-runtime");
     const tickerDot = $("ticker-dot");
-    if (data.runtime_state === "live_arena") {
+    const notice = pauseNotice(data.controls);
+    if (notice && notice.message !== state.pauseMessage) showBanner(notice.message, notice.tone);
+    state.pauseMessage = notice && notice.message;
+    if (notice) {
+      runtimeBadge.textContent = `Arena Paused · ${liveStrategies.length}`;
+      runtimeBadge.className = "badge badge--warn";
+      tickerDot.className = "dot dot--warn";
+    } else if (data.runtime_state === "live_arena") {
       runtimeBadge.textContent = `Live Arena · ${liveStrategies.length}`;
       runtimeBadge.className = "badge badge--gain";
       tickerDot.className = "dot dot--open";
@@ -649,7 +666,7 @@
       const nameSpan = el("span", { class: "feed-name" });
       const dotCls = cls.state === "open" ? "dot dot--open" : cls.state === "refused" ? "dot dot--loss" : cls.state === "warn" ? "dot dot--warn" : "dot";
       nameSpan.appendChild(el("span", { class: dotCls }));
-      const label = key === "brti" ? "BRTI" : key.charAt(0).toUpperCase() + key.slice(1);
+      const label = key === "brti" ? "CF index" : key.charAt(0).toUpperCase() + key.slice(1);
       nameSpan.appendChild(document.createTextNode(label));
       row.appendChild(nameSpan);
       row.appendChild(el("span", { class: "feed-state" }, cls.label));
@@ -687,7 +704,7 @@
       $("active-market-clock").textContent = `${mm}:${ss}`;
     } else {
       $("active-market-ticker").textContent =
-        data.runtime_state === "live_arena" ? "Subscribing to BTC 15m…" : "Standby · Offline Replay Ready";
+        data.runtime_state === "live_arena" ? "Subscribing to markets…" : "Standby · Offline Replay Ready";
       $("window-progress").value = 0;
       $("active-market-clock").textContent = "--:--";
     }
@@ -1409,7 +1426,7 @@
       });
       const data = await res.json();
       if (!res.ok) {
-        showBanner(`${label} refused: ${data.error || `HTTP ${res.status}`}`, "loss");
+        showBanner(`${label} did not fully apply: ${data.error || `HTTP ${res.status}`}`, "loss");
         return;
       }
       showBanner(`${label} applied to active strategies.`, "warn");

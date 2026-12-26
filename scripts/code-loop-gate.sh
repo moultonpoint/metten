@@ -57,16 +57,15 @@ check node node --test tests/examples.test.mjs tests/dashboard.test.mjs
 check scripts sh -c 'python3 tests/check-staged.test.py && python3 tests/paper-runner.test.py'
 finish
 
-# Together these run every `cargo test --workspace` test. These two assert wall-clock timing and fail
-# on a loaded machine, so they run alone, before the halves that share it.
-timed=(a_burst_of_changed_decisions_is_read_as_fast_as_it_arrives
-  arena_runs_multiple_strategies_in_parallel)
+# Together these run every `cargo test --workspace` test. This one asserts wall-clock speed and fails
+# on a loaded machine, so it runs alone, before the halves that share it.
+timed=a_burst_of_changed_decisions_is_read_as_fast_as_it_arrives
 if [ "$failed" = 0 ]; then
-  check test-timed cargo test -p metten-runtime --lib --locked -- --test-threads=1 "${timed[@]}"
+  check test-timed cargo test -p metten-runtime --lib --locked -- "$timed"
   finish
   check test-engine cargo test -p metten-engine --locked
   check test-runtime cargo test --workspace --exclude metten-engine --locked -- \
-    --skip "${timed[0]}" --skip "${timed[1]}"
+    --skip "$timed"
   finish
 else
   echo "SKIP  tests: fix the failures above first"

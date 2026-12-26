@@ -7,6 +7,7 @@ pub const SIMULATION_MODEL: &str = "controlled_best_ask_finite_ioc_v2";
 /// Data-origin provenance of a run on observed Kalshi market data. Qualification and transition
 /// openings accept only this recorded origin (an allowlist); the built-in example, earlier and
 /// unmarked runs never qualify. The run row's origin is immutable once the run starts.
+/// It names the data model, first built for BTC 15m; each market's `series_id` names its series.
 pub const OBSERVED_REVISION: &str = "observed_kalshi_btc15m_v1";
 
 /// Depth assumption for a run's recorded simulation model; runs recorded before finite IOC
@@ -554,6 +555,8 @@ pub struct Reply {
 #[derive(Default)]
 pub(crate) struct Fence {
     pub paused: bool,
+    /// Every new run context starts paused until the operator releases the hold.
+    pub held: bool,
     /// Kalshi losses admitted but not yet applied to source state. Each applied loss removes
     /// only its own admission; Resume or a new run context resets it. A user Pause stays in
     /// `paused`.
@@ -991,6 +994,17 @@ impl Run {
         rules: crate::ValidatedStrategy,
         live: bool,
     ) -> Result<Self, Failure> {
+        let series = rules.series();
+        // Issue #118: live orders on any other series need separate owner authorization.
+        if series.run_refusal().is_some()
+            || (live && series != <&strategy::MarketSeries>::default())
+            || start
+                .markets
+                .iter()
+                .any(|m| m.series_id != series.record_id)
+        {
+            return Err(Failure::new("unsupported_input"));
+        }
         let discovering = start.markets.is_empty();
         let requirements = rules.source_requirements();
         let mut bindings = scoped_bindings(&requirements, None, 1);
@@ -1007,7 +1021,7 @@ impl Run {
                 strategy_version: start.strategy_version_id.to_string(),
                 run_id: id.to_string(),
                 go_time: start.go_utc_ms.to_string(),
-                series_id: "btc15m".into(),
+                series_id: series.record_id.into(),
                 markets: start.markets.clone(),
                 bindings: bindings.clone(),
             },
@@ -1881,7 +1895,7 @@ fn scoped_bindings(
     let mut bindings = Vec::new();
     for requirement in requirements {
         let scopes = match (market, requirement.side) {
-            (None, None) if requirement.instrument == "btc_usd" => {
+            (None, None) if requirement.is_underlying() => {
                 vec![strategy::BindingScope::Underlying]
             }
             (Some(m), None) if requirement.instrument == "current_market" => {

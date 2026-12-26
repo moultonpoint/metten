@@ -2,6 +2,7 @@
 
 - [`scripts/check-staged.py`](check-staged.py) — exports only staged Git changes to a disposable directory and runs a supplied check command (tested by `python3 tests/check-staged.test.py`).
 - [`scripts/verify-paper.py`](verify-paper.py) — runs the built `metten` binary with `--paper-check` in a disposable owned workspace, enforces protocol/output/timeout bounds, and validates the resulting SQLite schema and paper accounting receipts (tested by `python3 tests/paper-runner.test.py`).
+- [`scripts/code-loop-gate.sh`](code-loop-gate.sh) — runs the full local gate for the [code loop](../docs/agents/code-loop.md) and prints one pass/fail line per check; `--no-docker` skips the container build.
 
 Example:
 

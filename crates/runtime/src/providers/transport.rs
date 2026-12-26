@@ -77,8 +77,11 @@ impl Drop for InFlight<'_> {
         }
     }
 }
+/// One series' provider connections. Each series has its own request budgets and memory, so a
+/// busy or failing series cannot take another's.
 pub struct Transport {
     environment: Environment,
+    series: &'static MarketSeries,
     isolated: bool,
     client: reqwest::Client,
     budgets: [Arc<std::sync::Mutex<Budget>>; 3],
@@ -98,6 +101,17 @@ impl Transport {
     pub fn environment(&self) -> Environment {
         self.environment
     }
+    pub fn series(&self) -> &'static MarketSeries {
+        self.series
+    }
+    pub fn for_series(
+        environment: Environment,
+        series: &'static MarketSeries,
+    ) -> Result<Self, Failure> {
+        let mut t = Self::new(environment)?;
+        t.series = series;
+        Ok(t)
+    }
     pub fn is_isolated(&self) -> bool {
         self.isolated
     }
@@ -114,6 +128,7 @@ impl Transport {
             .map_err(|_| Failure::Transport)?;
         Ok(Self {
             environment,
+            series: Default::default(),
             isolated: false,
             client,
             budgets: std::array::from_fn(|_| Arc::new(std::sync::Mutex::new(Budget::new()))),
@@ -494,7 +509,7 @@ impl Transport {
         stop: &mut watch::Receiver<bool>,
         deadline: Instant,
     ) -> Result<(), Failure> {
-        let text = command.encode(connection.provider)?;
+        let text = command.encode(connection.provider, self.series)?;
         if !connection.fence.current(connection.generation) {
             connection.fail();
             return Err(Failure::Stopped);
@@ -820,7 +835,7 @@ impl Transport {
                 }
                 let text = command
                     .as_ref()
-                    .map(|command| command.encode(provider))
+                    .map(|command| command.encode(provider, self.series))
                     .transpose()?;
                 let deadline = Instant::now() + Duration::from_secs(5);
                 let traffic = if command.is_some() {

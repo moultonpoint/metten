@@ -1,6 +1,9 @@
 //! Fixed Kalshi channels; books and provider identities never enter strategy code.
 use super::{Failure, memory::Memory, wire::*};
-use metten_engine::{sources::Stream, strategy::Side};
+use metten_engine::{
+    sources::Stream,
+    strategy::{Asset, Side},
+};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -73,6 +76,8 @@ struct TradeLedger {
 }
 pub struct Kalshi {
     memory: Memory,
+    /// The one CF Benchmarks index this connection reads; any other is refused.
+    index_id: &'static str,
     books: BTreeMap<String, Book>,
     sequences: BTreeMap<u64, u64>,
     sids: BTreeMap<u64, Stream>,
@@ -83,9 +88,10 @@ pub struct Kalshi {
     index_available: Option<bool>,
 }
 impl Kalshi {
-    pub fn new(memory: Memory) -> Self {
+    pub fn new(memory: Memory, asset: &Asset) -> Self {
         Self {
             memory,
+            index_id: asset.index_id,
             books: BTreeMap::new(),
             sequences: BTreeMap::new(),
             sids: BTreeMap::new(),
@@ -398,7 +404,7 @@ impl Kalshi {
             for id in &available.index_ids.0 {
                 identity(id)?;
             }
-            let found = available.index_ids.0.contains(&"BRTI");
+            let found = available.index_ids.0.contains(&self.index_id);
             self.index_available = Some(found);
             return if found {
                 emit(Event::Heartbeat)
@@ -665,14 +671,14 @@ impl Kalshi {
                 }))
             }
             "cfbenchmarks_value" => {
-                if p.index_id != Some("BRTI") {
+                if p.index_id != Some(self.index_id) {
                     return Err(Failure::Protocol);
                 }
                 let raw = p.data.ok_or(Failure::Protocol)?;
                 let text: String =
                     serde_json::from_str(raw.get()).map_err(|_| Failure::Protocol)?;
                 let tick: Index<'_> = decode(text.as_bytes())?;
-                if tick.id != "BRTI" {
+                if tick.id != self.index_id {
                     return Err(Failure::Protocol);
                 }
                 let value = usd(tick.value)?;
@@ -732,10 +738,11 @@ fn levels(raw: &RawValue) -> Result<BTreeMap<i128, i128>, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use metten_engine::strategy::MarketSeries;
     #[test]
     fn retired_subscription_identity_is_bounded_and_released_by_completion() {
         for channel in ["orderbook_delta", "cfbenchmarks_value"] {
-            let mut adapter = Kalshi::new(Memory::default());
+            let mut adapter = Kalshi::new(Memory::default(), <&MarketSeries>::default().asset);
             let stream = if channel == "orderbook_delta" {
                 Stream::Book
             } else {
@@ -772,7 +779,7 @@ mod tests {
 
     #[test]
     fn global_lifecycle_variants_validate_and_share_one_sequence() {
-        let mut adapter = Kalshi::new(Memory::default());
+        let mut adapter = Kalshi::new(Memory::default(), <&MarketSeries>::default().asset);
         adapter
             .decode(
                 br#"{"type":"subscribed","msg":{"sid":1,"channel":"market_lifecycle_v2"}}"#,
@@ -814,7 +821,7 @@ mod tests {
             r#"{"event_ticker":"OTHER-EVENT","fee_type_override":"invented","fee_multiplier_override":1}"#,
             r#"{"event_ticker":"OTHER-EVENT","fee_type_override":null,"fee_multiplier_override":"1"}"#,
         ] {
-            let mut adapter = Kalshi::new(Memory::default());
+            let mut adapter = Kalshi::new(Memory::default(), <&MarketSeries>::default().asset);
             adapter
                 .decode(
                     br#"{"type":"subscribed","msg":{"sid":1,"channel":"market_lifecycle_v2"}}"#,
@@ -828,7 +835,7 @@ mod tests {
     }
     #[test]
     fn omitted_snapshot_sides_replace_old_liquidity_without_zero_prices() {
-        let mut adapter = Kalshi::new(Memory::default());
+        let mut adapter = Kalshi::new(Memory::default(), <&MarketSeries>::default().asset);
         let tickers = ["KXBTC15M-M".into()];
         adapter
             .decode(
@@ -874,7 +881,7 @@ mod tests {
     #[test]
     fn books_are_replaced_and_shared_gap_discards_both() {
         let memory = Memory::default();
-        let mut p = Kalshi::new(memory.clone());
+        let mut p = Kalshi::new(memory.clone(), <&MarketSeries>::default().asset);
         let tickers = vec!["KXBTC15M-M".into(), "KXBTC15M-N".into()];
         let mut asks = vec![];
         p.decode(
@@ -905,7 +912,7 @@ mod tests {
     #[test]
     fn exact_book_capacity_replacement_overlap_and_refusal_preserve_reservations() {
         let memory = Memory::default();
-        let mut p = Kalshi::new(memory.clone());
+        let mut p = Kalshi::new(memory.clone(), <&MarketSeries>::default().asset);
         let tickers = vec!["KXBTC15M-M".into()];
         p.decode(
             br#"{"type":"subscribed","msg":{"sid":1,"channel":"orderbook_delta"}}"#,
@@ -942,7 +949,7 @@ mod tests {
     }
     #[test]
     fn brti_absence_is_not_denial_and_raw_tick_stays_separate_from_averages() {
-        let mut p = Kalshi::new(Memory::default());
+        let mut p = Kalshi::new(Memory::default(), <&MarketSeries>::default().asset);
         p.decode(
             br#"{"type":"subscribed","msg":{"sid":3,"channel":"cfbenchmarks_value"}}"#,
             &[],
@@ -968,7 +975,7 @@ mod tests {
 
     #[test]
     fn unknown_informational_metadata_messages_keep_feed_alive_while_other_streams_fail_closed() {
-        let mut adapter = Kalshi::new(Memory::default());
+        let mut adapter = Kalshi::new(Memory::default(), <&MarketSeries>::default().asset);
         adapter
             .decode(
                 br#"{"type":"subscribed","msg":{"sid":1,"channel":"market_lifecycle_v2"}}"#,
@@ -1052,7 +1059,7 @@ mod tests {
     #[test]
     fn trade_ledger_evicts_oldest_entries_to_keep_memory_bounded() {
         let memory = Memory::default();
-        let mut adapter = Kalshi::new(memory.clone());
+        let mut adapter = Kalshi::new(memory.clone(), <&MarketSeries>::default().asset);
         let tickers = vec!["KXBTC15M-M".into()];
         adapter
             .decode(

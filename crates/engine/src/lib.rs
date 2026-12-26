@@ -598,7 +598,7 @@ impl Engine {
                                 && !fence.quit
                                 && (!fence.input_stopped || created_context)
                             {
-                                fence.paused = false;
+                                fence.paused = fence.held;
                                 fence.source_losses = 0;
                                 if created_context {
                                     fence.stop_after_market = false;
@@ -860,6 +860,20 @@ impl Engine {
         fence.quit = true;
         fence.paused = true;
         fence.generation = fence.generation.saturating_add(1);
+    }
+
+    /// Pauses purchases now and in every later run, with or without a run open. Releasing the
+    /// hold leaves an open run paused: it still needs its own Resume, which a hold outranks.
+    pub fn hold_paper(&self, held: bool) {
+        let mut fence = self.paper_fence.lock().unwrap();
+        fence.held = held;
+        if held {
+            fence.paused = true;
+            fence.generation = fence.generation.saturating_add(1);
+        }
+    }
+    pub fn paper_held(&self) -> bool {
+        self.paper_fence.lock().unwrap().held
     }
 
     pub fn paper_start(&self, start: paper::Start) -> Result<paper::Reply, paper::Failure> {
@@ -1373,6 +1387,69 @@ mod tests {
             engine.paper_start(next).unwrap_err().code,
             "continued_run_live"
         );
+    }
+    /// Issue #118: any 15-minute series runs on paper, only BTC 15m may run live, and an hourly
+    /// series runs nowhere.
+    #[test]
+    fn only_the_default_series_starts_live_and_hourly_series_never_start() {
+        for (series, on_paper, live) in [
+            ("KXBTC15M", true, true),
+            ("KXETH15M", true, false),
+            ("KXSOL15M", true, false),
+            ("KXBTCD", false, false),
+            ("KXETHD", false, false),
+        ] {
+            let json = include_str!("../../../examples/learning.json").replacen(
+                '{',
+                &format!(r#"{{"series":"{series}","#),
+                1,
+            );
+            for (is_live, allowed) in [(false, on_paper), (true, live)] {
+                let dir = tempfile::tempdir().unwrap();
+                let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+                let mut start = learning_paper_start(&engine);
+                let Ok(StrategyResponse::Saved { version }) =
+                    engine.strategies(StrategyRequest::Save {
+                        json: json.clone(),
+                        reviewed_json: json.clone(),
+                    })
+                else {
+                    panic!("{series} did not save");
+                };
+                start.strategy_version_id = version.id.parse().unwrap();
+                // The scenario's markets are BTC 15m: no other series' strategy may use them.
+                if !is_live && series != "KXBTC15M" {
+                    assert_eq!(
+                        engine.paper_start(start.clone()).unwrap_err().code,
+                        "unsupported_input",
+                        "{series} on BTC markets"
+                    );
+                }
+                start.settings.limits = Some(DailyLimits {
+                    maximum_loss: 100 * DOLLAR,
+                    profit_target: None,
+                    resume_next_day: false,
+                });
+                start.scenario_revision = paper::OBSERVED_REVISION.into();
+                start.markets.clear();
+                start.settlement_manifest.clear();
+                start.start_uuid.replace_range(35.., "2");
+                let started = if is_live {
+                    engine.fixture_live_start(start)
+                } else {
+                    engine.paper_start(start)
+                };
+                assert_eq!(
+                    started.map(|_| ()).map_err(|e| e.code),
+                    if allowed {
+                        Ok(())
+                    } else {
+                        Err("unsupported_input")
+                    },
+                    "{series} live {is_live}"
+                );
+            }
+        }
     }
     /// Issue #99 decision 2: a live run still commits its input record twice per input (the
     /// pending receipt, then its completion); a paper run's quiet inputs write nothing until an

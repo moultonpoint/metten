@@ -54,7 +54,8 @@ check clippy env CARGO_TARGET_DIR=target/gate-clippy \
 check test-build sh -c 'cargo test -p metten-engine --locked --no-run &&
   cargo test --workspace --exclude metten-engine --locked --no-run'
 check node node --test tests/examples.test.mjs tests/dashboard.test.mjs
-check scripts sh -c 'python3 tests/check-staged.test.py && python3 tests/paper-runner.test.py'
+check scripts sh -c 'python3 tests/check-staged.test.py && python3 tests/paper-runner.test.py &&
+  python3 tests/strategy-loop-eval.test.py'
 finish
 
 # Together these run every `cargo test --workspace` test. This one asserts wall-clock speed and fails

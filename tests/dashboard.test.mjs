@@ -172,6 +172,8 @@ test("dashboard pause banners never outlive the state they describe", async () =
   const controls = { paused: false, pause_saved: false, can_pause: true, can_resume: false, can_stop: true };
   let control;
   let poll;
+  let offline = false;
+  let slow = null;
   const reply = (status, body) => ({ ok: status < 400, status, json: async () => body });
   const localStorage = { getItem: () => null, setItem() {} };
   const sandbox = {
@@ -186,11 +188,14 @@ test("dashboard pause banners never outlive the state they describe", async () =
     localStorage, Intl, AbortController, setTimeout, clearTimeout,
     fetch: async (url) => {
       if (url.startsWith("/api/control/")) return control();
+      if (offline) throw new Error("offline");
       if (url !== "/api/status") return reply(200, { strategies: [], recordings: [] });
-      return reply(200, {
+      const body = {
         mode: "paper", runtime_state: "live_arena", scorecard: { strategies: [] },
         sources: { sources: [], markets: [] }, controls: { ...controls },
-      });
+      };
+      await slow;
+      return reply(200, body);
     },
   };
   vm.runInNewContext(fs.readFileSync(path.join(dashboardDir, "app.js"), "utf8"), sandbox);
@@ -225,14 +230,50 @@ test("dashboard pause banners never outlive the state they describe", async () =
   const saved = { paused: true, pause_saved: true, can_resume: true };
   await press("btn-pause", 200, {}, saved);
   await press("btn-pause", 200, {}, saved);
-  assert.match(banner(), /Pause All applied.*even after a restart/);
+  assert.match(banner(), /Pause All was accepted.*even after a restart/);
   await arena(false, false);
   assert.equal(banner(), null, "another tab resumed");
 
   // A partly refused Resume keeps its error until the rest resumes.
   await arena(true, true);
   await press("btn-resume", 409, { error: "b is still paused" }, { paused: false });
-  assert.match(banner(), /b is still paused/);
-  await arena(false, false);
+  assert.match(banner(), /b is still paused.*others can buy/);
+  await arena(false, true, false);
   assert.equal(banner(), null, "the refused strategy resumed");
+
+  // Paused when the page first sees it, resumed in another tab.
+  await arena(true, true);
+  assert.match(banner(), /even after a restart/);
+  await arena(true, false);
+  assert.match(banner(), /NOT saved/, "the saved pause was lost");
+  await arena(false, false);
+  assert.equal(banner(), null);
+
+  // An answer never repeats a state that was not read again, or that has changed since.
+  await arena(true, true);
+  offline = true;
+  await press("btn-resume", 200, {}, { paused: false, pause_saved: false, can_resume: false });
+  assert.match(banner(), /Resume was accepted.*could not be read/);
+  assert.doesNotMatch(banner(), /is paused/);
+  offline = false;
+  await arena(false, false);
+  await press("btn-pause", 200, {});
+  assert.match(banner(), /Pause All was accepted.*No strategy is paused/, "a Resume landed after it");
+
+  // A status read before the press but answered after it does not count as fresh.
+  let answerSlowPoll;
+  slow = new Promise((resolve) => { answerSlowPoll = resolve; });
+  poll();
+  slow = null;
+  await press("btn-pause", 409, { error: "disk full" }, unsaved);
+  answerSlowPoll();
+  await arena(true, false);
+  assert.match(banner(), /disk full.*NOT saved/);
+
+  // Another subject's banner is left alone.
+  await arena(true, true);
+  await press("btn-stop-confirm", 409, { error: "busy" });
+  assert.match(banner(), /Stop After Market was not completed: busy/);
+  await arena(false, false);
+  assert.match(banner(), /Stop After Market was not completed: busy/);
 });

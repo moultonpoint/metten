@@ -224,6 +224,14 @@
       : { message: "Arena is paused, but the pause is NOT saved: strategies can buy again if Metten restarts. Press Pause All to retry.", tone: "loss" };
   }
 
+  function pauseSummary(controls) {
+    const notice = pauseNotice(controls);
+    if (notice) return notice.message;
+    return controls && controls.can_resume
+      ? "Some strategies are paused; the others can buy."
+      : "No strategy is paused.";
+  }
+
   const exportedHelpers = {
     pauseNotice,
     safeBigInt,
@@ -267,7 +275,6 @@
     lastUpdatedMs: 0,
     cmdIndex: 0,
     cmdItems: [],
-    polling: null,
     polling: null,
     historySeq: 0,
     historyController: null,
@@ -1067,11 +1074,13 @@
       } catch (renderErr) {
         showBanner(`Display update error: ${renderErr.message}`, "warn");
       }
+      return true;
     } catch (err) {
       $("badge-runtime").textContent = "Offline";
       $("badge-runtime").className = "badge badge--loss";
       $("ticker-dot").className = "dot dot--loss";
       $("footer-updated").textContent = `Offline · ${err.message}`;
+      return false;
     }
   }
 
@@ -1431,6 +1440,8 @@
   }
 
   async function sendControl(endpoint, label) {
+    const isStop = endpoint === "/api/control/stop";
+    const show = isStop ? showBanner : showControlBanner;
     try {
       const res = await fetch(endpoint, {
         method: "POST",
@@ -1438,21 +1449,20 @@
         body: "{}",
       });
       const data = await res.json();
-      // Show the new state first, so its notice cannot replace this answer. A poll already
-      // running may have read the old state.
+      const answer = res.ok
+        ? `${label} was accepted.`
+        : `${label} was not completed: ${data.error || `HTTP ${res.status}`}.`;
+      const tone = res.ok ? "warn" : "loss";
+      show(answer, tone);
+      if (isStop) return;
+      // A poll already running may have read the old state. The answer is shown again after the
+      // refresh, with what is true by then: another Pause or Resume may have landed since.
       await state.polling;
-      await pollStatus();
-      if (!res.ok) {
-        showControlBanner(`${label} was not completed: ${data.error || `HTTP ${res.status}`}`, "loss");
-        return;
-      }
-      const notice = pauseNotice(state.status && state.status.controls);
-      showControlBanner(
-        `${label} applied to active strategies.${notice ? ` ${notice.message}` : ""}`,
-        notice ? notice.tone : "warn",
-      );
+      const fresh = await pollStatus();
+      const now = fresh ? pauseSummary(state.status.controls) : "The arena's current state could not be read.";
+      show(`${answer} ${now}`, tone);
     } catch (err) {
-      showBanner(`${label} failed: ${err.message}`, "loss");
+      show(`${label} failed: ${err.message}`, "loss");
     }
   }
 
@@ -1668,7 +1678,7 @@
     pollStatus();
     loadCatalog();
     loadRecordings();
-    state.polling = window.setInterval(() => {
+    window.setInterval(() => {
       if (!document.hidden) pollStatus();
     }, 2000);
   }

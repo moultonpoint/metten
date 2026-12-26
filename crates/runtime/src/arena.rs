@@ -710,10 +710,10 @@ impl ArenaControl {
             }
         }
         if !refused.is_empty() {
-            return Err(format!(
-                "{}; a restart would pause every strategy again",
-                refused.join("; ")
-            ));
+            if self.pause_saved() {
+                refused.push("a restart would pause every strategy again".into());
+            }
+            return Err(refused.join("; "));
         }
         match std::fs::remove_file(&self.pause_file) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -1577,9 +1577,11 @@ mod tests {
         assert!(paused(), "an older Resume lifted a newer pause");
 
         engine.fence_paper_quit();
-        assert!(control.resume_all().is_err());
+        let again = "a restart would pause every strategy again";
+        assert!(control.resume_all().unwrap_err().contains(again));
         assert!(control.held(), "a refused Resume released the hold");
-        assert!(ws.join(ARENA_PAUSE_FILE).exists());
+        std::fs::remove_file(ws.join(ARENA_PAUSE_FILE)).expect("a refused Resume keeps the file");
+        assert!(!control.resume_all().unwrap_err().contains(again));
         let _ = std::fs::remove_dir_all(&ws);
     }
 

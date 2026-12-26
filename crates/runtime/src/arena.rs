@@ -666,7 +666,7 @@ impl ArenaControl {
         }
         write_synced(&self.pause_file, b"")
             .and_then(|()| sync_dir(self.pause_file.parent().unwrap_or(Path::new("."))))
-            .map_err(|e| format!("paused until Metten restarts, because saving it failed: {e}"))
+            .map_err(|e| format!("paused now, but saving it failed, so a restart may lift it: {e}"))
     }
 
     fn hold_all(&self) {
@@ -710,7 +710,10 @@ impl ArenaControl {
             }
         }
         if !refused.is_empty() {
-            return Err(refused.join("; "));
+            return Err(format!(
+                "{}; a restart would pause every strategy again",
+                refused.join("; ")
+            ));
         }
         match std::fs::remove_file(&self.pause_file) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -1632,9 +1635,11 @@ mod tests {
         thread::scope(|scope| {
             let resuming = control.pause_order();
             let pause = scope.spawn(|| control.pause_all());
-            while !control.held() {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !control.held() && Instant::now() < deadline {
                 thread::yield_now();
             }
+            assert!(control.held(), "a waiting Pause must hold at once");
             engine.hold_paper(false);
             drop(resuming);
             pause.join().unwrap().unwrap();

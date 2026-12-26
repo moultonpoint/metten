@@ -35,9 +35,9 @@ A failing check is a finding. Never skip or loosen a test, or retry it until it 
 ## 4. Stop
 
 - Open at most one pull request per pass, and never push to `main`.
-- Do not merge. Merging needs green CI and the adversarial review in [AGENTS.md](../../AGENTS.md).
+- Run the adversarial review in [AGENTS.md](../../AGENTS.md) before handing over. Do not merge: that also needs green CI.
 - Never use live credentials, account access, real-money endpoints or a paid service.
 - Never put secrets or private run records in code, logs, issues or pull requests.
 - Stop and ask the owner when a fix changes trading behavior beyond the defect, risks stored data, or cannot pass the gate.
 
-The pull request description is the record: the defect, its effect, the test that failed first, the gate result, and the next best target.
+The pull request description is the record: the defect, its effect, the test that failed first, the gate result, what the review found and left open, and the next best target.

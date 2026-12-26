@@ -157,3 +157,82 @@ test("dashboard assets self-host Inter, honor strict CSP, token discipline, focu
   assert.match(indexHtml, /<dialog id="stop-dialog"/, "stop dialog required");
   assert.match(indexHtml, /<dialog id="overwrite-dialog"/, "overwrite dialog required");
 });
+
+test("dashboard pause banners never outlive the state they describe", async () => {
+  const elements = new Map();
+  const node = () => ({
+    textContent: "", className: "", hidden: false, value: "", options: [], selectedOptions: [],
+    dataset: {}, style: { setProperty() {} }, classList: { add() {}, remove() {}, toggle() {} }, on: {},
+    addEventListener(type, handler) { this.on[type] = handler; },
+    setAttribute() {}, removeAttribute() {}, getAttribute: () => null, appendChild: (child) => child,
+    replaceChildren() {}, querySelectorAll: () => [], querySelector: node, close() {}, showModal() {}, focus() {},
+  });
+  const $ = (id) => elements.get(id) ?? elements.set(id, node()).get(id);
+  $("status-banner").hidden = true;
+  const controls = { paused: false, pause_saved: false, can_pause: true, can_resume: false, can_stop: true };
+  let control;
+  let poll;
+  const reply = (status, body) => ({ ok: status < 400, status, json: async () => body });
+  const localStorage = { getItem: () => null, setItem() {} };
+  const sandbox = {
+    document: {
+      hidden: false, readyState: "complete", getElementById: $, createElement: node, createElementNS: node,
+      createTextNode: node, querySelectorAll: () => [], addEventListener() {}, documentElement: node(), body: node(),
+    },
+    window: {
+      location: { hash: "", pathname: "/", search: "" }, history: { replaceState() {} }, localStorage,
+      setInterval(handler) { poll = handler; }, matchMedia: () => ({ matches: false, addEventListener() {} }),
+    },
+    localStorage, Intl, AbortController, setTimeout, clearTimeout,
+    fetch: async (url) => {
+      if (url.startsWith("/api/control/")) return control();
+      if (url !== "/api/status") return reply(200, { strategies: [], recordings: [] });
+      return reply(200, {
+        mode: "paper", runtime_state: "live_arena", scorecard: { strategies: [] },
+        sources: { sources: [], markets: [] }, controls: { ...controls },
+      });
+    },
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(dashboardDir, "app.js"), "utf8"), sandbox);
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+  const arena = async (paused, pause_saved, can_resume = paused) => {
+    Object.assign(controls, { paused, pause_saved, can_resume });
+    poll();
+    await settle();
+  };
+  const press = async (id, status, body, after = {}) => {
+    control = () => { Object.assign(controls, after); return reply(status, body); };
+    $(id).on.click();
+    await settle();
+    poll();
+    await settle();
+  };
+  const banner = () => ($("status-banner").hidden ? null : $("status-banner-text").textContent);
+  await settle();
+  assert.equal(banner(), null);
+
+  // A failed save keeps its reason on screen, however often it is retried, until the pause ends.
+  const unsaved = { paused: true, pause_saved: false, can_resume: true };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await press("btn-pause", 409, { error: "disk full" }, unsaved);
+    assert.match(banner(), /Pause All was not completed: disk full/);
+    assert.match($("badge-runtime").textContent, /Not Saved/);
+  }
+  await arena(false, false);
+  assert.equal(banner(), null, "a restart lifted the pause");
+
+  // Pausing twice, then a Resume in another tab.
+  const saved = { paused: true, pause_saved: true, can_resume: true };
+  await press("btn-pause", 200, {}, saved);
+  await press("btn-pause", 200, {}, saved);
+  assert.match(banner(), /Pause All applied.*even after a restart/);
+  await arena(false, false);
+  assert.equal(banner(), null, "another tab resumed");
+
+  // A partly refused Resume keeps its error until the rest resumes.
+  await arena(true, true);
+  await press("btn-resume", 409, { error: "b is still paused" }, { paused: false });
+  assert.match(banner(), /b is still paused/);
+  await arena(false, false);
+  assert.equal(banner(), null, "the refused strategy resumed");
+});

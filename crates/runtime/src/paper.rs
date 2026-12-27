@@ -6363,7 +6363,7 @@ mod tests {
         let bought = |run: &str| -> Vec<String> {
             markets(&report)
                 .into_iter()
-                .filter(|(id, m)| id == run && m["filled_quantity"] != "0")
+                .filter(|(id, m)| id == run && m["attempt_state"] == "full")
                 .map(|(_, m)| m["source_market_id"].as_str().unwrap().to_owned())
                 .collect()
         };
@@ -6764,7 +6764,7 @@ mod tests {
         let bought = |report: &Value, run: &str| {
             markets(report)
                 .into_iter()
-                .find(|(id, m)| id == run && m["filled_quantity"] != "0")
+                .find(|(id, m)| id == run && m["attempt_state"] == "full")
                 .unwrap()
                 .1["close_day"]
                 .clone()

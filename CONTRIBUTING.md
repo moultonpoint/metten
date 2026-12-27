@@ -8,7 +8,7 @@ Check [open issues](https://github.com/moultonpoint/metten/issues) and their blo
 
 ## Set up and check changes
 
-Requires Rust `1.100.0` (pinned in `rust-toolchain.toml`), Python 3, Node.js 24, and Docker (for container image verification).
+Requires Rust `1.100.0` (pinned in `rust-toolchain.toml`), Python 3, Node.js 24, OpenSSL 3 or later as `openssl` on the PATH (macOS ships LibreSSL, which the signing test cannot use), and Docker (for container image verification).
 
 Run checks locally before opening a PR:
 

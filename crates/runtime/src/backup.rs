@@ -197,7 +197,8 @@ fn hash_file(from: &Path, to: Option<&Path>) -> Result<(u64, String), String> {
             target.write_all(&buffer[..n]).map_err(at(from, "copy"))?;
         }
     }
-    Ok((total, format!("{:x}", hash.finalize())))
+    let hex = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    Ok((total, hex))
 }
 
 /// One backup or restore at a time, so neither removes files the other is using.
@@ -623,5 +624,24 @@ fn redact(value: &mut Value, secrets: &[String]) {
         Value::Array(items) => items.iter_mut().for_each(|item| redact(item, secrets)),
         Value::Object(fields) => fields.values_mut().for_each(|item| redact(item, secrets)),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Saved manifests hold this exact text; another spelling would refuse every older backup.
+    #[test]
+    fn checksums_are_64_lowercase_hex_digits() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("abc");
+        fs::write(&file, "abc").unwrap();
+        let (bytes, sha256) = hash_file(&file, None).unwrap();
+        assert_eq!(bytes, 3);
+        assert_eq!(
+            sha256,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 }

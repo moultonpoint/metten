@@ -304,7 +304,9 @@ fn edit_database(from: &Path, resign: bool, change: impl Fn(&mut Vec<u8>)) {
     fs::write(&file, &bytes).unwrap();
     if resign {
         edit_manifest(from, |m| {
-            m["databases"][0]["sha256"] = json!(format!("{:x}", Sha256::digest(&bytes)));
+            let hash = Sha256::digest(&bytes);
+            m["databases"][0]["sha256"] =
+                json!(hash.iter().map(|b| format!("{b:02x}")).collect::<String>());
         });
     }
 }

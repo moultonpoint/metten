@@ -3119,21 +3119,15 @@ fn first_start(
 /// strategies (issue #142). A start that reads the stream ends with an error naming it; one that
 /// does not read it starts on the same connection. A stream that is only quiet, or a Kalshi that
 /// is down, is waited for. The unreadable index is read through the arena's shared feed.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_start_ends_only_when_a_stream_it_reads_is_blocked() {
+async fn start_with_kalshi(trouble: &'static str, reads: &str, blocked: Option<&str>) {
     use futures_util::{SinkExt, StreamExt};
     use tokio::io::AsyncWriteExt;
     use tokio_tungstenite::tungstenite::Message;
-    let index = serde_json::json!({"id":"index","source":"brti","instrument":"btc_usd","field":"index_value","unit":"usd_per_btc"});
-    let trades = serde_json::json!({"id":"trade","source":"kalshi","instrument":"current_contract","field":"last_trade","unit":"contract_cents","side":"yes"});
-    let mut wrong = Vec::new();
-    for (trouble, input, blocked) in [
-        ("index refused", &index, Some("index_blocked")),
-        ("index unreadable", &index, Some("index_blocked")),
-        ("trades refused", &trades, Some("trades_blocked")),
-        ("index quiet", &index, None),
-        ("down", &index, None),
-    ] {
+    let input = if reads == "index" {
+        serde_json::json!({"id":"index","source":"brti","instrument":"btc_usd","field":"index_value","unit":"usd_per_btc"})
+    } else {
+        serde_json::json!({"id":"trade","source":"kalshi","instrument":"current_contract","field":"last_trade","unit":"contract_cents","side":"yes"})
+    };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let transport = Arc::new(transport::Transport::controlled(
             listener.local_addr().unwrap(),
@@ -3244,25 +3238,19 @@ async fn a_start_ends_only_when_a_stream_it_reads_is_blocked() {
             hub.as_ref()
                 .map_or_else(|| observe.clone(), |hub| hub.subscribe())
         };
-        let (sources, input) = (reader(), input.clone());
+        let sources = reader();
         let (result, started, asks) =
             tokio::task::spawn_blocking(move || first_start(sources, Some(input)))
                 .await
                 .unwrap();
         println!("{trouble}: {result:?} after {asks} asks, started {started}");
-        let right = match blocked {
-            Some(code) => result.as_ref().is_err_and(|e| e.contains(code)),
-            None => result.is_ok() && asks == 12,
-        };
-        if started || !right {
-            wrong.push(trouble);
-        }
         if trouble != "down" {
             let sources = reader();
             let (result, started, _) =
                 tokio::task::spawn_blocking(move || first_start(sources, None))
                     .await
                     .unwrap();
+            println!("{trouble}: a start that reads only the book started {started}");
             assert!(started && result.is_ok(), "{trouble}, book only: {result:?}");
             let frame = observe(None).unwrap();
             assert_eq!(frame.open[..2], [true, blocked != Some("index_blocked")]);
@@ -3273,8 +3261,31 @@ async fn a_start_ends_only_when_a_stream_it_reads_is_blocked() {
         }
         owner.shutdown(Instant::now() + SHUTDOWN).await.unwrap();
         peer.abort();
-    }
-    assert!(wrong.is_empty(), "wrong start for: {wrong:?}");
+        assert!(!started);
+        match blocked {
+            Some(code) => assert!(result.unwrap_err().contains(code)),
+            None => assert!(result.is_ok() && asks == 12, "stopped waiting: {result:?}"),
+        }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_ends_when_kalshi_refuses_the_index_it_reads() {
+    start_with_kalshi("index refused", "index", Some("index_blocked")).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_ends_when_the_index_it_reads_is_unreadable() {
+    start_with_kalshi("index unreadable", "index", Some("index_blocked")).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_ends_when_kalshi_refuses_the_trades_it_reads() {
+    start_with_kalshi("trades refused", "trades", Some("trades_blocked")).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_waits_for_an_index_that_is_only_quiet() {
+    start_with_kalshi("index quiet", "index", None).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_that_reads_the_index_waits_while_kalshi_is_down() {
+    start_with_kalshi("down", "index", None).await;
 }
 
 #[tokio::test]

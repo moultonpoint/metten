@@ -3051,7 +3051,7 @@ async fn a_market_read_refused_or_unreadable_reconnects_instead_of_blocking_for_
 }
 
 /// A first start's outcome on `observe`, with `input` read besides the YES ask: its result, whether
-/// a run started, and how often it asked. Told to stop once a run starts or after 12 asks.
+/// a run started, and how often it asked. Told to stop once a run starts or after 20 asks.
 fn first_start(
     observe: crate::paper::Observe,
     input: Option<serde_json::Value>,
@@ -3101,7 +3101,7 @@ fn first_start(
             if start {
                 asks += 1;
                 started |= reply.is_ok();
-                if started || asks == 12 {
+                if started || asks == 20 {
                     stop.store(true, Ordering::SeqCst);
                 }
             }
@@ -3128,144 +3128,148 @@ async fn start_with_kalshi(trouble: &'static str, reads: &str, blocked: Option<&
     } else {
         serde_json::json!({"id":"trade","source":"kalshi","instrument":"current_contract","field":"last_trade","unit":"contract_cents","side":"yes"})
     };
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let transport = Arc::new(transport::Transport::controlled(
-            listener.local_addr().unwrap(),
-        ));
-        let peer = tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                let mut peek = [0; 4096];
-                let n = socket.peek(&mut peek).await.unwrap();
-                let socket_route = peek[..n].starts_with(b"GET /trade-api/ws/v2 ");
-                if !socket_route || trouble == "down" {
-                    let status = if trouble == "down" {
-                        "503 Service Unavailable"
-                    } else {
-                        "200 OK"
-                    };
-                    let body = r#"{"exchange_active":false}"#;
-                    let _ = socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
-                    continue;
-                }
-                tokio::spawn(async move {
-                    let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
-                    while let Some(Ok(Message::Text(text))) = socket.next().await {
-                        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-                        let mut frames = Vec::new();
-                        if value["cmd"] == "subscribe" {
-                            let channel = value["params"]["channels"][0].as_str().unwrap();
-                            let (sid, name) = match channel {
-                                "orderbook_delta" => (1, "book"),
-                                "trade" => (2, "trades"),
-                                "cfbenchmarks_value" => (3, "index"),
-                                _ => (4, "lifecycle"),
-                            };
-                            if trouble == format!("{name} refused") {
-                                frames.push(format!(
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let transport = Arc::new(transport::Transport::controlled(
+        listener.local_addr().unwrap(),
+    ));
+    let peer = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut peek = [0; 4096];
+            let n = socket.peek(&mut peek).await.unwrap();
+            let socket_route = peek[..n].starts_with(b"GET /trade-api/ws/v2 ");
+            if !socket_route || trouble == "down" {
+                let status = if trouble == "down" {
+                    "503 Service Unavailable"
+                } else {
+                    "200 OK"
+                };
+                let body = r#"{"exchange_active":false}"#;
+                let _ = socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                continue;
+            }
+            tokio::spawn(async move {
+                let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+                while let Some(Ok(Message::Text(text))) = socket.next().await {
+                    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    let mut frames = Vec::new();
+                    if value["cmd"] == "subscribe" {
+                        let channel = value["params"]["channels"][0].as_str().unwrap();
+                        let (sid, name) = match channel {
+                            "orderbook_delta" => (1, "book"),
+                            "trade" => (2, "trades"),
+                            "cfbenchmarks_value" => (3, "index"),
+                            _ => (4, "lifecycle"),
+                        };
+                        if trouble == format!("{name} refused") {
+                            frames.push(format!(
                                     r#"{{"type":"error","id":{},"msg":{{"code":9,"msg":"Authentication required"}}}}"#,
                                     value["id"]
                                 ));
-                            } else {
-                                frames.push(format!(
+                        } else {
+                            frames.push(format!(
                                     r#"{{"type":"subscribed","msg":{{"sid":{sid},"channel":"{channel}"}}}}"#
                                 ));
-                            }
-                            if sid == 1 {
-                                // A healthy book sends every market's snapshot.
-                                for (i, market) in value["params"]["market_tickers"]
-                                    .as_array()
-                                    .unwrap()
-                                    .iter()
-                                    .enumerate()
-                                {
-                                    frames.push(book_frame(
-                                        i as u64 + 1,
-                                        market.as_str().unwrap(),
-                                        r#"[["0.36","1"]]"#,
-                                        r#"[["0.64","1"]]"#,
-                                    ));
-                                }
-                            }
-                        } else if value["params"]["action"] == "indexlist" {
-                            frames.push(brti_index_list(1, true));
-                            if trouble == "index unreadable" {
-                                frames.extend((2..7).map(|seq| format!(
+                        }
+                        if trouble == "index unreadable" && sid == 3 {
+                            frames.extend((1..6).map(|seq| {
+                                format!(
                                     r#"{{"type":"cfbenchmarks_value","sid":3,"seq":{seq},"msg":{{"index_id":"BRTI","data":"{{\"id\":\"ETHUSD_RTI\",\"time\":2,\"value\":\"1\"}}"}}}}"#
-                                )));
+                                )
+                            }));
+                        }
+                        if sid == 1 {
+                            // A healthy book sends every market's snapshot.
+                            for (i, market) in value["params"]["market_tickers"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .enumerate()
+                            {
+                                frames.push(book_frame(
+                                    i as u64 + 1,
+                                    market.as_str().unwrap(),
+                                    r#"[["0.36","1"]]"#,
+                                    r#"[["0.64","1"]]"#,
+                                ));
                             }
                         }
-                        for frame in frames {
-                            if frame.contains("ETHUSD_RTI") {
-                                // One read before its request is confirmed would be skipped.
-                                tokio::time::sleep(Duration::from_millis(300)).await;
-                            }
-                            if socket.send(Message::Text(frame.into())).await.is_err() {
-                                return;
-                            }
+                    } else if value["params"]["action"] == "indexlist" {
+                        frames.push(brti_index_list(1, true));
+                    }
+                    for frame in frames {
+                        if frame.contains("ETHUSD_RTI") {
+                            // One read before its request is confirmed would be skipped.
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                        }
+                        if socket.send(Message::Text(frame.into())).await.is_err() {
+                            return;
                         }
                     }
-                });
-            }
-        });
-        let mut worker =
-            SourceWorker::prepare_display(transport.memory().clone(), Default::default()).unwrap();
-        worker.membership([true, true, false, false], 0).unwrap();
-        let mut owner = Coordinator::new();
-        let mut handle = owner.start_sources(worker).unwrap();
-        let prepared = handle.clone();
-        tokio::task::spawn_blocking(move || {
-            prepared.enable(0, true)?;
-            prepared.enable(1, true)?;
-            prepared.prepare_fixture_markets()
-        })
-        .await
-        .unwrap()
+                }
+            });
+        }
+    });
+    let mut worker =
+        SourceWorker::prepare_display(transport.memory().clone(), Default::default()).unwrap();
+    worker.membership([true, true, false, false], 0).unwrap();
+    let mut owner = Coordinator::new();
+    let mut handle = owner.start_sources(worker).unwrap();
+    let prepared = handle.clone();
+    tokio::task::spawn_blocking(move || {
+        prepared.enable(0, true)?;
+        prepared.enable(1, true)?;
+        prepared.prepare_fixture_markets()
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    owner
+        .start_provider(
+            Provider::Kalshi,
+            transport.clone(),
+            &mut handle,
+            Some(("synthetic".into(), signing::Key::parse(&ed_pem()).unwrap())),
+        )
         .unwrap();
-        owner
-            .start_provider(
-                Provider::Kalshi,
-                transport.clone(),
-                &mut handle,
-                Some(("synthetic".into(), signing::Key::parse(&ed_pem()).unwrap())),
-            )
+    let latest = handle.latest.clone();
+    let observe: crate::paper::Observe =
+        Arc::new(move |wanted| latest.borrow().clone()?.paper_frame(wanted).ok());
+    let hub = (trouble == "index unreadable")
+        .then(|| crate::arena::FeedHub::start(observe.clone(), [true; 6]));
+    let reader = || {
+        hub.as_ref()
+            .map_or_else(|| observe.clone(), |hub| hub.subscribe())
+    };
+    let sources = reader();
+    let (result, started, asks) =
+        tokio::task::spawn_blocking(move || first_start(sources, Some(input)))
+            .await
             .unwrap();
-        let latest = handle.latest.clone();
-        let observe: crate::paper::Observe =
-            Arc::new(move |wanted| latest.borrow().clone()?.paper_frame(wanted).ok());
-        let hub = (trouble == "index unreadable")
-            .then(|| crate::arena::FeedHub::start(observe.clone(), [true; 6]));
-        let reader = || {
-            hub.as_ref()
-                .map_or_else(|| observe.clone(), |hub| hub.subscribe())
-        };
+    println!("{trouble}: {result:?} after {asks} asks, started {started}");
+    if trouble != "down" {
         let sources = reader();
-        let (result, started, asks) =
-            tokio::task::spawn_blocking(move || first_start(sources, Some(input)))
-                .await
-                .unwrap();
-        println!("{trouble}: {result:?} after {asks} asks, started {started}");
-        if trouble != "down" {
-            let sources = reader();
-            let (result, started, _) =
-                tokio::task::spawn_blocking(move || first_start(sources, None))
-                    .await
-                    .unwrap();
-            println!("{trouble}: a start that reads only the book started {started}");
-            assert!(started && result.is_ok(), "{trouble}, book only: {result:?}");
-            let frame = observe(None).unwrap();
-            assert_eq!(frame.open[..2], [true, blocked != Some("index_blocked")]);
-            assert_eq!(transport.attempts(Provider::Kalshi).unwrap()[1], 1);
-        }
-        if let Some(hub) = hub {
-            hub.stop();
-        }
-        owner.shutdown(Instant::now() + SHUTDOWN).await.unwrap();
-        peer.abort();
-        assert!(!started);
-        match blocked {
-            Some(code) => assert!(result.unwrap_err().contains(code)),
-            None => assert!(result.is_ok() && asks == 12, "stopped waiting: {result:?}"),
-        }
+        let (result, started, _) = tokio::task::spawn_blocking(move || first_start(sources, None))
+            .await
+            .unwrap();
+        println!("{trouble}: a start that reads only the book started {started}");
+        assert!(
+            started && result.is_ok(),
+            "{trouble}, book only: {result:?}"
+        );
+        let frame = observe(None).unwrap();
+        assert_eq!(frame.open[..2], [true, blocked != Some("index_blocked")]);
+        assert_eq!(transport.attempts(Provider::Kalshi).unwrap()[1], 1);
+    }
+    if let Some(hub) = hub {
+        hub.stop();
+    }
+    owner.shutdown(Instant::now() + SHUTDOWN).await.unwrap();
+    peer.abort();
+    assert!(!started);
+    match blocked {
+        Some(code) => assert!(result.unwrap_err().contains(code)),
+        None => assert!(result.is_ok() && asks == 20, "stopped waiting: {result:?}"),
+    }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_start_ends_when_kalshi_refuses_the_index_it_reads() {

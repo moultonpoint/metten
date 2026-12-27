@@ -6753,18 +6753,23 @@ mod tests {
             outcome.unwrap()
         };
         let first = command();
-        let first_risk = &first["summary"]["run"]["daily_risk"];
-        assert_eq!(first_risk["stop_reason"], "daily_profit");
+        assert_eq!(
+            first["summary"]["run"]["daily_risk"]["stop_reason"],
+            "daily_profit"
+        );
         let second = command();
         let run = &second["summary"]["run"];
         assert_eq!(run["run_id"], "2");
-        assert_eq!(run["daily_risk"]["utc_day"], first_risk["utc_day"]);
         assert_eq!(second["earlier_runs"], json!([]));
-        assert!(
-            markets(&second)
-                .iter()
-                .any(|(id, m)| id == "2" && m["filled_quantity"] != "0")
-        );
+        let bought = |report: &Value, run: &str| {
+            markets(report)
+                .into_iter()
+                .find(|(id, m)| id == run && m["filled_quantity"] != "0")
+                .unwrap()
+                .1["close_day"]
+                .clone()
+        };
+        assert_eq!(bought(&second, "2"), bought(&first, "1"));
     }
     /// Touching the stop file while a restart waits for a feed that is down ends the command
     /// cleanly with the stopped run's report and no new run.

@@ -3264,8 +3264,12 @@ mod tests {
         }
     }
     /// How long before the source worker's clock 0 the run went: its markets close in the past,
-    /// so an explicit check on the real clock finds them closed. Reads move with it.
-    const BEHIND: i64 = 7_200_000;
+    /// so an explicit check on the real clock finds them closed. Reads move with it. Go is just
+    /// after noon UTC yesterday, so no run crosses UTC midnight, whatever time the tests run.
+    static BEHIND: std::sync::LazyLock<i64> = std::sync::LazyLock::new(|| {
+        const DAY: i64 = 86_400_000;
+        utc_now().unwrap().rem_euclid(DAY) + DAY / 2
+    });
     /// Moves a worker read's times `BEHIND`, onto the run's clock.
     fn behind(frame: &mut Frame) {
         for utc in [&mut frame.now_utc]
@@ -3276,15 +3280,15 @@ mod tests {
             .chain(frame.seeds.iter_mut().map(|c| &mut c.0))
             .chain(frame.markets.iter_mut().map(|m| &mut m.open_utc))
         {
-            *utc -= BEHIND;
+            *utc -= *BEHIND;
         }
         for (utc, market) in &mut frame.metadata {
-            *utc -= BEHIND;
-            market.open_utc -= BEHIND;
+            *utc -= *BEHIND;
+            market.open_utc -= *BEHIND;
         }
         for (_, _, close, receipt) in &mut frame.results {
-            *close -= BEHIND;
-            *receipt -= BEHIND;
+            *close -= *BEHIND;
+            *receipt -= *BEHIND;
         }
     }
     /// An observed run whose driver reads a real source worker; run time equals worker time.
@@ -3306,7 +3310,7 @@ mod tests {
             let engine = Arc::new(Engine::open(workspace.0.join("session.sqlite")).unwrap());
             let version = strategy.map_or_else(|| learning(&engine), |text| save(&engine, text));
             let reply = engine
-                .paper_start(observed_start(version, sources.go() - BEHIND))
+                .paper_start(observed_start(version, sources.go() - *BEHIND))
                 .unwrap();
             let driver = Driver::new(
                 engine.clone(),
@@ -3338,7 +3342,7 @@ mod tests {
                 .observed
                 .wanted
                 .iter()
-                .map(|(ticker, close)| (ticker.clone(), close + BEHIND))
+                .map(|(ticker, close)| (ticker.clone(), close + *BEHIND))
                 .collect::<Vec<_>>();
             let mut frame = self.sources.frame(at, Some(&wanted));
             behind(&mut frame);
@@ -4769,7 +4773,7 @@ mod tests {
         };
         assert_eq!(check(None).unwrap_err().code, "kalshi_disconnected");
         let mut frame = h.sources.frame(open(1) + 2000, None);
-        frame.now_utc -= BEHIND;
+        frame.now_utc -= *BEHIND;
         let close = h.observed.go_utc + open(1) as i64;
         let reads = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
         let seen = reads.clone();
@@ -5161,7 +5165,7 @@ mod tests {
         let workspace = Workspace::new();
         let engine = Arc::new(Engine::open(workspace.0.join("session.sqlite")).unwrap());
         let version = save(&engine, &yes_at_most_50());
-        let mut start = observed_start(version, sources.go() - BEHIND);
+        let mut start = observed_start(version, sources.go() - *BEHIND);
         start.settings.limits.as_mut().unwrap().profit_target = Some(DOLLAR);
         let reply = engine.paper_start(start).unwrap();
         let driver = Driver::new(
@@ -5641,10 +5645,10 @@ mod tests {
                 sources.book(n, (35, "100"), (70, "100"), at);
             }
             let fixture: Option<Vec<Wanted>> =
-                wanted.map(|w| w.iter().map(|(t, c)| (t.clone(), c + BEHIND)).collect());
+                wanted.map(|w| w.iter().map(|(t, c)| (t.clone(), c + *BEHIND)).collect());
             let mut frame = sources.frame(at, fixture.as_deref());
             behind(&mut frame);
-            frame.read_utc -= BEHIND;
+            frame.read_utc -= *BEHIND;
             if *reads >= result {
                 for (ticker, close) in wanted.unwrap_or_default() {
                     let receipt = frame.now_utc;
@@ -5684,10 +5688,10 @@ mod tests {
                 sources.book(n, (35, "100"), (70, "100"), at);
             }
             let fixture: Option<Vec<Wanted>> =
-                wanted.map(|w| w.iter().map(|(t, c)| (t.clone(), c + BEHIND)).collect());
+                wanted.map(|w| w.iter().map(|(t, c)| (t.clone(), c + *BEHIND)).collect());
             let mut frame = sources.frame(at, fixture.as_deref());
             behind(&mut frame);
-            frame.read_utc -= BEHIND;
+            frame.read_utc -= *BEHIND;
             for (ticker, close) in wanted.unwrap_or_default() {
                 let receipt = frame.now_utc;
                 frame
@@ -6359,7 +6363,7 @@ mod tests {
         let bought = |run: &str| -> Vec<String> {
             markets(&report)
                 .into_iter()
-                .filter(|(id, m)| id == run && m["filled_quantity"] != "0")
+                .filter(|(id, m)| id == run && m["attempt_state"] == "full")
                 .map(|(_, m)| m["source_market_id"].as_str().unwrap().to_owned())
                 .collect()
         };
@@ -6749,18 +6753,23 @@ mod tests {
             outcome.unwrap()
         };
         let first = command();
-        let first_risk = &first["summary"]["run"]["daily_risk"];
-        assert_eq!(first_risk["stop_reason"], "daily_profit");
+        assert_eq!(
+            first["summary"]["run"]["daily_risk"]["stop_reason"],
+            "daily_profit"
+        );
         let second = command();
         let run = &second["summary"]["run"];
         assert_eq!(run["run_id"], "2");
-        assert_eq!(run["daily_risk"]["utc_day"], first_risk["utc_day"]);
         assert_eq!(second["earlier_runs"], json!([]));
-        assert!(
-            markets(&second)
-                .iter()
-                .any(|(id, m)| id == "2" && m["filled_quantity"] != "0")
-        );
+        let bought = |report: &Value, run: &str| {
+            markets(report)
+                .into_iter()
+                .find(|(id, m)| id == run && m["attempt_state"] == "full")
+                .unwrap()
+                .1["close_day"]
+                .clone()
+        };
+        assert_eq!(bought(&second, "2"), bought(&first, "1"));
     }
     /// Touching the stop file while a restart waits for a feed that is down ends the command
     /// cleanly with the stopped run's report and no new run.

@@ -232,11 +232,10 @@ impl DashboardState {
                     if !p.is_file() {
                         return None;
                     }
-                    let ext = p.extension().and_then(|x| x.to_str())?;
-                    if !ext.eq_ignore_ascii_case("jsonl") {
+                    let name = p.file_name().and_then(|n| n.to_str())?.to_owned();
+                    if !replay::is_recording(&name) {
                         return None;
                     }
-                    let name = p.file_name().and_then(|n| n.to_str())?.to_owned();
                     let size = e.metadata().ok().map_or(0, |m| m.len());
                     Some((name, size))
                 })
@@ -276,7 +275,7 @@ impl DashboardState {
         if recording_id.contains('/')
             || recording_id.contains('\\')
             || recording_id.contains("..")
-            || !recording_id.ends_with(".jsonl")
+            || !replay::is_recording(recording_id)
         {
             return Err("invalid recording identifier".into());
         }

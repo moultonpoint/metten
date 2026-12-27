@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Harness logic checks against a stand-in metten binary; no feeds, credentials or Rust build."""
+import gzip
 import json
 from pathlib import Path
 import runpy
@@ -87,6 +88,21 @@ class StrategyLoop(unittest.TestCase):
         self.assertEqual(synthetic, [])
         self.assertIn("frames-000000.jsonl", flags[0])
         self.assertEqual(HARNESS["split_tapes"](expected[0])[1], [])
+
+    def test_compressed_tapes_are_timed_like_plain_ones(self):
+        plain = [self.tape(index) for index in range(3)]
+        lines = [{"v": 1, "now_utc": 3 * QUARTER, "markets": [{"open_utc": 3 * QUARTER}]},
+                 {"v": 3, "n": 40}, {"v": 3, "n": 7, "markets": [{"open_utc": 4 * QUARTER}]}]
+        packed = gzip.compress("".join(json.dumps(line) + "\n" for line in lines).encode())
+        whole, cut = self.tapes / "frames-000001.jsonl.gz", self.root / "cut.jsonl.gz"
+        whole.write_bytes(packed)
+        cut.write_bytes(packed[:-8])  # the trailer a crash never writes
+        for path in (whole, cut):
+            self.assertEqual(HARNESS["scan_tape"](path), (3 * QUARTER, 3 * QUARTER + 47, False))
+        self.assertEqual(HARNESS["split_tapes"](self.tapes)[:2], (plain, [whole]))
+        lines[2]["markets"][0]["open_utc"] += 1
+        whole.write_bytes(gzip.compress("\n".join(map(json.dumps, lines)).encode()))
+        self.assertTrue(HARNESS["scan_tape"](whole)[2])
 
     def test_verdicts_ranking_and_invalid_json(self):
         for index in range(10):

@@ -49,7 +49,7 @@ Usage:\n\
   metten --paper-run [--record] <strategy.json> <settings.json>\n\
   metten arena [--record] [--dashboard <addr>] <strategies-dir> <settings.json>\n\
   metten dashboard [--bind <addr>] [--strategies <dir>] [--allow-save]\n\
-  metten replay <strategy.json|strategies-dir> <settings.json> <recording.jsonl|dir>\n\
+  metten replay <strategy.json|strategies-dir> <settings.json> <recording.jsonl.gz|dir>\n\
   metten validate <strategy.json>\n\
   metten storage\n\
   metten export [--strategy <slug>]\n\
@@ -561,7 +561,7 @@ fn main() {
                 PathBuf::from(recording),
             ),
             _ => Err(
-                "usage: metten replay <strategy.json|strategies-dir> <settings.json> <recording.jsonl|dir>"
+                "usage: metten replay <strategy.json|strategies-dir> <settings.json> <recording.jsonl.gz|dir>"
                     .into(),
             ),
         },

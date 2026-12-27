@@ -685,25 +685,21 @@ impl SourceWorker {
                         )
                         .map_err(|_| Failure::Protocol)?,
                 )?;
-                if stream == metten_engine::sources::Stream::Book {
-                    let token = state.token(stream);
+                if stream == metten_engine::sources::Stream::Book
+                    && let Some(outbound) = &outbound
+                {
+                    *command_id = command_id.checked_add(1).ok_or(Failure::Capacity)?;
+                    let control = Control::KalshiBookUpdate {
+                        id: *command_id,
+                        sid,
+                        action: BookAction::Snapshot,
+                        markets: tickers.clone(),
+                        token: Some(state.token(stream)),
+                    };
                     if let Some(progress) = &item.progress {
-                        progress.send_modify(|p| p.desired_book = Some(token));
-                    }
-                    if let Some(outbound) = &outbound {
-                        *command_id = command_id.checked_add(1).ok_or(Failure::Capacity)?;
-                        let control = Control::KalshiBookUpdate {
-                            id: *command_id,
-                            sid,
-                            action: BookAction::Snapshot,
-                            markets: tickers.clone(),
-                            token: Some(state.token(stream)),
-                        };
-                        if let Some(progress) = &item.progress {
-                            progress.send_modify(|p| p.recover(control.clone()));
-                        } else {
-                            outbound.try_send(control).map_err(|_| Failure::Capacity)?;
-                        }
+                        progress.send_modify(|p| p.recover(control.clone()));
+                    } else {
+                        outbound.try_send(control).map_err(|_| Failure::Capacity)?;
                     }
                 }
                 if let Some(outbound) = &outbound {
@@ -2808,7 +2804,6 @@ impl SourceWorker {
                 && let Some(sid) = self.book_sid
             {
                 self.command_id = self.command_id.checked_add(1).ok_or(Failure::Capacity)?;
-                progress.send_modify(|p| p.desired_book = Some(token));
                 progress.send_modify(|p| {
                     p.recover(Control::KalshiBookUpdate {
                         id: self.command_id,

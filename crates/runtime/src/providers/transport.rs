@@ -831,19 +831,6 @@ impl Transport {
                         command=controls.recv()=>(false,Some(command.ok_or(Failure::Stopped)?)),
                     }
                 };
-                if let Some(Control::KalshiBookUpdate {
-                    token: Some(token),
-                    action: BookAction::Snapshot,
-                    ..
-                }) = &command
-                    && progress.as_ref().is_some_and(|p| {
-                        p.borrow()
-                            .desired_book
-                            .is_some_and(|desired| desired != *token)
-                    })
-                {
-                    continue;
-                }
                 let text = command
                     .as_ref()
                     .map(|command| command.encode(provider, self.series))
@@ -951,7 +938,6 @@ pub(super) struct Progress {
     pub recovery: [Option<Control>; 3],
     disabled: [bool; 6],
     pub tokens: [Option<metten_engine::sources::StreamToken>; 6],
-    pub desired_book: Option<metten_engine::sources::StreamToken>,
 }
 impl Progress {
     pub fn new() -> Self {
@@ -967,7 +953,6 @@ impl Progress {
             recovery: [None, None, None],
             disabled: [false; 6],
             tokens: [None; 6],
-            desired_book: None,
         }
     }
     fn request(&mut self, command: &Control) -> Result<(), Failure> {
@@ -1007,8 +992,12 @@ impl Progress {
         if let Control::KalshiTradeUpdate { token, .. } = command {
             self.tokens[Stream::Trades as usize] = Some(*token);
         }
+        // Only a snapshot renews every book. An "add" that counted here could overtake
+        // `install_markets` and hide that the other books still need one (issue #145).
         if let Control::KalshiBookUpdate {
-            token: Some(token), ..
+            token: Some(token),
+            action: BookAction::Snapshot,
+            ..
         } = command
         {
             self.tokens[Stream::Book as usize] = Some(*token);

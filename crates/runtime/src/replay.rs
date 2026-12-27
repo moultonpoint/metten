@@ -55,6 +55,7 @@ pub const DEFAULT_QUEUE_CAPACITY: usize = 2048;
 /// The most reads a replay holds in memory (about 1.2 GB), however small their file.
 /// shortcut: a few hours of tape at most, lifted once replay streams from disk.
 const MAX_LOADED_FRAMES: usize = 250_000;
+const _: () = assert!(MAX_SEGMENT_FRAMES < MAX_LOADED_FRAMES);
 
 const REPLAY_DISCLAIMER: &str = "Deterministic replay on recorded observed frames; never proves live exchange acceptance or fills.";
 
@@ -571,6 +572,7 @@ struct SegmentWriter {
     counters: Arc<RecorderCounters>,
     effective_segment_cap: u64,
     seq: u64,
+    thinner: Thinner,
     active: Option<Segment>,
     /// The time of the last failure. The next try waits, so a full disk does not keep it busy.
     failed_utc: Option<i64>,
@@ -580,7 +582,6 @@ struct SegmentWriter {
 struct Segment {
     path: PathBuf,
     writer: GzEncoder<File>,
-    thinner: Thinner,
     encoder: Encoder,
     /// Compressed bytes on disk.
     bytes: u64,
@@ -599,6 +600,7 @@ impl SegmentWriter {
             counters,
             effective_segment_cap,
             seq: 0,
+            thinner: Thinner::default(),
             active: None,
             failed_utc: None,
         };
@@ -632,7 +634,6 @@ impl SegmentWriter {
         Ok(Segment {
             path,
             writer: GzEncoder::new(file, Compression::default()),
-            thinner: Thinner::default(),
             encoder: Encoder::default(),
             bytes: 0,
             frames: 0,
@@ -665,7 +666,7 @@ impl SegmentWriter {
                 }
             },
         };
-        let frames = segment.thinner.push(frame);
+        let frames = self.thinner.push(frame);
         segment.frames += frames.len();
         let mut written = segment.write(&frames);
         if written.is_ok() && now_utc.abs_diff(segment.flushed_utc) >= FLUSH_MS {
@@ -676,6 +677,7 @@ impl SegmentWriter {
             self.active = Some(segment);
             self.failed_utc = None;
         } else {
+            self.thinner.finish();
             self.failed_utc = Some(now_utc);
         }
     }
@@ -702,7 +704,7 @@ impl SegmentWriter {
 
     fn close(&mut self) {
         if let Some(mut segment) = self.active.take() {
-            let frames = segment.thinner.finish();
+            let frames = self.thinner.finish();
             let written = segment
                 .write(&frames)
                 .and_then(|()| segment.writer.try_finish());
@@ -1224,10 +1226,7 @@ mod tests {
         dir
     }
 
-    #[test]
-    fn a_failed_write_is_tried_again_only_a_second_later() {
-        let parent = tempfile::tempdir().unwrap();
-        let dir = parent.path().join("recordings");
+    fn segment_writer(dir: &Path) -> (SegmentWriter, Arc<RecorderCounters>) {
         let counters = Arc::new(RecorderCounters {
             frames_written: AtomicU64::new(0),
             frames_dropped: AtomicU64::new(0),
@@ -1235,13 +1234,38 @@ mod tests {
             segments_pruned: AtomicU64::new(0),
         });
         let config = RecorderConfig {
-            dir: dir.clone(),
+            dir: dir.into(),
             max_total_bytes: 1 << 20,
             max_segment_bytes: 1 << 20,
             max_age: DEFAULT_MAX_AGE,
             queue_capacity: 1,
         };
-        let mut writer = SegmentWriter::new(config, counters.clone());
+        (SegmentWriter::new(config, counters.clone()), counters)
+    }
+
+    #[test]
+    fn a_segment_ends_while_a_replay_can_still_load_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut writer, _) = segment_writer(dir.path());
+        let mut write = |now_utc| {
+            writer.write_frame(Frame {
+                now_utc,
+                ..Default::default()
+            });
+            let files = list_segment_files(dir.path()).len();
+            // As if all but one of the reads a segment may hold were already in it.
+            let segment = writer.active.as_mut().unwrap();
+            segment.frames = segment.frames.max(MAX_SEGMENT_FRAMES - 1);
+            files
+        };
+        assert_eq!([0, 1_000, 2_000].map(&mut write), [1, 1, 2]);
+    }
+
+    #[test]
+    fn a_failed_write_is_tried_again_only_a_second_later() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("recordings");
+        let (mut writer, counters) = segment_writer(&dir);
         let mut write = |now_utc| {
             writer.write_frame(Frame {
                 now_utc,

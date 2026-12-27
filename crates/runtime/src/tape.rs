@@ -80,6 +80,13 @@ struct Lane {
     heard: [Option<i64>; 6],
     whole: u32,
     ready: Vec<Ready>,
+}
+
+/// What a run may still be waiting for. A new segment does not change it.
+struct Clock {
+    /// The latest `now_utc` so far. A run ignores reads from before it, after the clock steps
+    /// back, then starts over at the first read to reach it again.
+    latest: i64,
     /// When runs that could have started so far count from: `read_utc`, which may be ahead.
     starting: Vec<i64>,
 }
@@ -93,7 +100,10 @@ struct Lane {
 /// shortcut: with over 64 unsettled holdings a run asks for results a page per read, so a settlement
 /// can move to a later read, upgrade by keeping every `rotated` read.
 #[derive(Default)]
-pub(crate) struct Thinner(BTreeMap<&'static str, Lane>);
+pub(crate) struct Thinner {
+    lanes: BTreeMap<&'static str, Lane>,
+    clocks: BTreeMap<&'static str, Clock>,
+}
 
 impl Thinner {
     /// Returns the frames to write now, in order.
@@ -111,8 +121,14 @@ impl Thinner {
             .then_some(frame.read_utc)
             .into_iter()
             .collect();
-        let Some(lane) = self.0.get_mut(frame.series.ticker) else {
-            self.0.insert(
+        let clock = (self.clocks.entry(frame.series.ticker)).or_insert(Clock {
+            latest: now,
+            starting: vec![],
+        });
+        let Some(lane) = self.lanes.get_mut(frame.series.ticker) else {
+            clock.starting.extend(ahead);
+            clock.latest = clock.latest.max(now);
+            self.lanes.insert(
                 frame.series.ticker,
                 Lane {
                     kept: frame.clone(),
@@ -122,7 +138,6 @@ impl Thinner {
                     heard: own,
                     whole: WHOLE_FRAMES,
                     ready: vec![able],
-                    starting: ahead,
                 },
             );
             return vec![frame];
@@ -149,9 +164,11 @@ impl Thinner {
                         .is_some_and(|(a, b)| b.saturating_sub(a) >= HEARD_GAP_MS)
             });
         // A run ignores reads from before its start, so it sets up from the first one after.
-        let waiting = lane.starting.len();
-        lane.starting.retain(|start| *start > now);
-        let begins = lane.starting.len() < waiting;
+        // While the clock is behind where it was, every read is kept, up to the one that catches up.
+        let waiting = clock.starting.len();
+        clock.starting.retain(|start| *start > now);
+        let begins = clock.starting.len() < waiting || before < clock.latest;
+        clock.latest = clock.latest.max(now);
         let mut out = vec![];
         if critical {
             lane.ready.clear();
@@ -192,7 +209,7 @@ impl Thinner {
         };
         if starts {
             lane.ready.push(able);
-            lane.starting.extend(ahead);
+            clock.starting.extend(ahead);
         }
         lane.now_utc = now;
         // An interruption may have reset what a strategy has heard, so count afresh from here.
@@ -213,9 +230,10 @@ impl Thinner {
         out
     }
 
-    /// The last frame of each series, where it was dropped: a tape ends where its feed did.
+    /// The last frame of each series, where it was dropped: a segment ends where its feed did, and
+    /// the next frame of each starts another.
     pub(crate) fn finish(&mut self) -> Vec<Frame> {
-        let mut last: Vec<_> = std::mem::take(&mut self.0)
+        let mut last: Vec<_> = std::mem::take(&mut self.lanes)
             .into_values()
             .filter_map(|lane| lane.held)
             .collect();
@@ -1008,6 +1026,30 @@ mod tests {
         out
     }
 
+    /// Sets the feed's clock back a few seconds at a few reads, half the time losing every stream.
+    fn set_back(frames: &mut [Frame], seed: u64) {
+        let mut r = Random(seed);
+        for _ in 0..3 {
+            let at = r.below(frames.len() as u64) as usize;
+            let (back, lost) = (500 + r.below(4_000), r.one_in(2));
+            for (n, f) in frames[at..].iter_mut().enumerate() {
+                if lost {
+                    f.epochs.iter_mut().for_each(|epoch| *epoch += 1);
+                    if n == 0 {
+                        f.lost = [true; 6];
+                    }
+                }
+                f.now_utc -= back;
+                f.read_utc -= back;
+                f.heard_utc.iter_mut().flatten().for_each(|h| *h -= back);
+                f.confirmations.iter_mut().for_each(|c| c.0 -= back);
+                f.metadata.iter_mut().for_each(|m| m.0 -= back);
+                let values = f.changes.iter_mut().chain(&mut f.seeds);
+                values.for_each(|v| v.0 -= back);
+            }
+        }
+    }
+
     /// Strategies that between them read every feed, wait out durations, average history and count
     /// updates. Each buys in ordinary conditions.
     fn strategies() -> Vec<String> {
@@ -1176,7 +1218,10 @@ mod tests {
             let mut differ = vec![];
             // A replay takes the engine seconds, so the ordinary run is a small sample.
             let (markets, picks) = if seed > 3 { (2, 2) } else { (1, 1) };
-            let full = feed(Default::default(), seed * 7_919, markets);
+            let mut full = feed(Default::default(), seed * 7_919, markets);
+            if seed % 3 != 1 {
+                set_back(&mut full, seed);
+            }
             let dir = record(&full, 20_000);
             assert!(segments(dir.path()).len() > 1);
             let (compact, info) = load_recording(dir.path()).unwrap();
@@ -1222,10 +1267,11 @@ mod tests {
         assert!(traded >= 2 && sold >= 1, "{traded} purchases, {sold} sales");
     }
 
-    /// A run counts from the wall clock, which may be ahead of the reads. Its 10 s average must
-    /// start at the same read, or it is ready too late to buy before the ask leaves.
-    #[test]
-    fn a_run_that_starts_by_a_clock_ahead_buys_the_same() {
+    /// Replays reads that only confirm a book and an index, for a run that buys once its 10 s average
+    /// is ready. The ask leaves soon after, so a run set up from a later read buys nothing. Each
+    /// read is its time after `OPEN`, how far the wall clock is ahead, and whether the feed was lost
+    /// before it. The index is first heard at read `index_from`.
+    fn buys_the_same(name: &str, reads: &[(i64, i64, bool)], index_from: usize, leaves: i64) {
         let compare = |reference: &str, comparison: &str, right: Value| {
             json!({ "type": "compare", "left": { "reference": reference },
                 "comparison": comparison, "right": right })
@@ -1243,7 +1289,6 @@ mod tests {
                     compare("ask", "at_most", json!({ "value": "55", "unit": "contract_cents" })),
                     compare("index", "at_least", json!({ "reference": "average" }))] } }] })
         .to_string();
-        let start = OPEN - 3_000;
         let market = FrameMarket {
             ticker: "KXBTC15M-0".into(),
             contract: "KXBTC15M-0".into(),
@@ -1251,12 +1296,13 @@ mod tests {
             verified: true,
             opening: None,
         };
-        let frames: Vec<_> = (start..start + 11_000)
-            .map(|now| {
-                let cents = if now < start + 10_300 { 40 } else { 80 };
-                let book = |utc: i64| {
-                    let sides = [(Side::Yes, cents), (Side::No, 101 - cents)];
-                    let asks = sides.map(|(side, cents)| FrameValue {
+        let left = reads.iter().position(|r| r.0 >= leaves).unwrap();
+        let frames: Vec<_> = (reads.iter().enumerate())
+            .map(|(n, &(after, ahead, lost))| {
+                let now = OPEN + after;
+                let cents = if after < leaves { 40 } else { 80 };
+                let asks =
+                    [(Side::Yes, cents), (Side::No, 101 - cents)].map(|(side, cents)| FrameValue {
                         side: Some(side),
                         market: Some(market.ticker.clone()),
                         quantity: decimal(9_000_000),
@@ -1267,37 +1313,75 @@ mod tests {
                             String::new(),
                         )
                     });
-                    (utc, BOOK, asks.to_vec())
-                };
-                let index = value(Source::Brti, "index_value", 49_000_000_000, "1".into());
-                let changed = now == start + 10_300;
-                Frame {
-                    read_utc: now + 100,
+                let book = (now, BOOK, asks.to_vec());
+                let mut frame = Frame {
+                    read_utc: now + ahead,
                     now_utc: now,
                     open: [true; 4],
                     epochs: [1; 6],
-                    heard_utc: std::array::from_fn(|s| [BOOK, BRTI].contains(&s).then_some(now)),
+                    lost: [lost; 6],
                     markets: vec![market.clone()],
-                    metadata: if now == start {
-                        vec![(now, market.clone())]
-                    } else {
-                        vec![]
-                    },
-                    changes: if changed { vec![book(now)] } else { vec![] },
-                    seeds: vec![book(now), (now, BRTI, vec![index])],
-                    confirmations: vec![(now, BOOK), (now, BRTI)],
                     ..Default::default()
+                };
+                if n == 0 || lost {
+                    frame.metadata = vec![(now, market.clone())];
                 }
+                if n == left {
+                    frame.changes = vec![book.clone()];
+                }
+                frame.seeds = vec![book];
+                frame.confirmations = vec![(now, BOOK)];
+                if n >= index_from {
+                    let index = value(Source::Brti, "index_value", 49_000_000_000, "1".into());
+                    frame.seeds.push((now, BRTI, vec![index]));
+                    frame.confirmations.push((now, BRTI));
+                }
+                for &(utc, stream) in &frame.confirmations {
+                    frame.heard_utc[stream] = Some(utc);
+                }
+                frame
             })
             .collect();
-        let dir = record(&frames, 1 << 20);
-        let (compact, _) = load_recording(dir.path()).unwrap();
-        assert!(compact.len() * 50 < frames.len(), "{} kept", compact.len());
         let expected = outcome(&strategy, &frames);
-        assert_eq!(expected["report"]["full_fills"], 1);
-        let mut differ = vec![];
-        differences("", &expected, &outcome(&strategy, &compact), &mut differ);
-        assert!(differ.is_empty(), "{}", differ.join("\n"));
+        assert_eq!(expected["report"]["full_fills"], 1, "{name}");
+        // As one segment, and as one for each second.
+        for segment_bytes in [1 << 20, 100] {
+            let dir = record(&frames, segment_bytes);
+            let (compact, _) = load_recording(dir.path()).unwrap();
+            assert!(compact.len() * 2 < frames.len(), "{} kept", compact.len());
+            let mut differ = vec![];
+            differences(name, &expected, &outcome(&strategy, &compact), &mut differ);
+            assert!(differ.is_empty(), "{segment_bytes}: {}", differ.join("\n"));
+        }
+    }
+
+    /// A run counts from the wall clock, which may be ahead of the reads: it sets up from the first
+    /// read to reach that time.
+    #[test]
+    fn a_run_that_starts_by_a_clock_ahead_buys_the_same() {
+        let reads: Vec<_> = (-3_000..8_000).map(|at| (at, 100, false)).collect();
+        buys_the_same("ahead", &reads, 0, 7_300);
+    }
+
+    /// A clock set back: a run ignores the reads until one reaches its latest time again, and
+    /// starts over from that one.
+    #[test]
+    fn a_run_whose_clock_was_set_back_buys_the_same() {
+        let reads = |spans: &[(i64, i64)], lost: bool| {
+            let mut reads = vec![];
+            for (n, &(from, to)) in spans.iter().enumerate() {
+                let times = (from..to).step_by(10);
+                reads.extend(times.map(|at| (at, 0, lost && n > 0 && at == from)));
+            }
+            reads
+        };
+        let once = [(-8_000, -4_000), (-6_500, 7_500)];
+        buys_the_same("lost", &reads(&once, true), 0, 6_300);
+        buys_the_same("not lost", &reads(&once, false), 0, 6_300);
+        // The run starts while the clock is behind, then the clock is set back again: the run is
+        // waiting for a time the feed had passed long before.
+        let twice = [(-8_000, -4_000), (-7_500, -5_000), (-5_800, 7_500)];
+        buys_the_same("twice", &reads(&twice, true), 430, 5_300);
     }
 
     #[test]
@@ -1472,6 +1556,25 @@ mod tests {
             kept(&frames),
             [&once_a_second[..18], &begin, &[266, 366]].concat()
         );
+
+        // A clock set back: every read is kept until one is past where it was, in a new segment too.
+        let mut frames = quiet.clone();
+        for f in &mut frames[200..] {
+            f.now_utc -= 995;
+            f.read_utc -= 995;
+            f.confirmations[0].0 -= 995;
+        }
+        let mut thinner = Thinner::default();
+        let mut thin = |frames: &[Frame]| {
+            let kept = frames.iter().flat_map(|f| thinner.push(f.clone()));
+            let mut kept: Vec<_> = kept.collect();
+            kept.extend(thinner.finish());
+            kept.len()
+        };
+        thin(&frames[..260]);
+        // Read 299 is 1 ms past read 199.
+        assert_eq!(thin(&frames[260..300]), 40);
+        assert_eq!(thin(&frames[300..400]), 17 + 1);
 
         // So is one that shows a new value, or that the result reader has been round.
         let mut frames = quiet.clone();

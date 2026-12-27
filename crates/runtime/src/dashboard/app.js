@@ -155,7 +155,7 @@
       });
 
     if (!settled.length) return [];
-    const points = [{ label: "Start", delta: 0n, equity: 0n, side: null, price: null }];
+    const points = [{ label: "Start", delta: 0n, equity: 0n, side: null, price: null, close: null }];
     let running = 0n;
     for (const row of settled) {
       const net = realizedNet(row);
@@ -166,9 +166,30 @@
         equity: running,
         side: row.side || null,
         price: row.price || null,
+        close: Number(row.close_utc_ms) || null,
       });
     }
     return points;
+  }
+
+  const hourFormatter = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+  const dayHourFormatter = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+
+  // Local closing times under the chart, with the day once the points span more than one. Points are
+  // `gap` apart; every label is centred on its point, the last point always has one, and the rest
+  // are thinned evenly so that none touch each other or "Start".
+  function chartTimeLabels(points, gap, charWidth) {
+    const closes = points.map((p) => p.close).filter(Boolean);
+    const days = new Set(closes.map((close) => new Date(close).toDateString()));
+    const texts = points.map((p) => (p.close ? (days.size > 1 ? dayHourFormatter : hourFormatter).format(p.close) : ""));
+    const width = Math.max(...texts.map((text) => text.length)) * charWidth;
+    const space = 2 * charWidth;
+    const step = Math.ceil((width + space) / gap);
+    const labels = [];
+    for (let idx = points.length - 1; idx > 0 && (idx * gap - width / 2 > "Start".length * charWidth + space || !labels.length); idx -= step) {
+      if (texts[idx]) labels.unshift({ idx, text: texts[idx] });
+    }
+    return labels;
   }
 
   function extractStrategyBlueprint(rawJson) {
@@ -397,6 +418,7 @@
     formatContractCents1e6,
     summarizeArenaTotals,
     computeEquitySeries,
+    chartTimeLabels,
     realizedNet,
     totalFee,
     describeOutcome,
@@ -456,7 +478,6 @@
     minute: "2-digit",
     second: "2-digit",
   });
-  const hourFormatter = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
   const dateTimeFormatter = new Intl.DateTimeFormat(undefined, {
     month: "short",
     day: "numeric",
@@ -523,6 +544,11 @@
     banner.dataset.tone = tone || "info";
     $("status-banner-text").textContent = message;
     banner.hidden = false;
+  }
+
+  // For errors nobody asked about: they never replace one already shown, such as a failed Pause.
+  function showBackgroundError(message, tone) {
+    if ($("status-banner").hidden || $("status-banner").dataset.tone !== "loss") showBanner(message, tone);
   }
 
   // A banner about Pause or Resume, taken down once the arena leaves the state it describes.
@@ -736,7 +762,7 @@
     }
     svg.appendChild(svgEl("polyline", { class: `chart-line--${tone}`, points: coords.join(" ") }));
 
-    // Plotted market points with exact hover titles & x-axis labels
+    // Plotted market points with exact hover titles
     points.forEach((p, idx) => {
       const cx = xOf(idx);
       const cy = yOf(p.equity);
@@ -750,27 +776,16 @@
       const detail =
         idx === 0
           ? "Start: $0.00"
-          : `${p.label} (${(p.side || "").toUpperCase()} @ ${formatContractCents1e6(p.price)}): ${formatUsd1e8(p.delta, true)} · Cumulative ${formatUsd1e8(p.equity, true)}`;
+          : `${p.close ? `Closed ${dayHourFormatter.format(p.close)}, ` : ""}${p.label} (${(p.side || "").toUpperCase()} @ ${formatContractCents1e6(p.price)}): ${formatUsd1e8(p.delta, true)} · Cumulative ${formatUsd1e8(p.equity, true)}`;
       circle.appendChild(svgEl("title", null, detail));
       svg.appendChild(circle);
-
-      const showXLabel = (points.length <= 8 && !(phone && idx === 1)) || idx === 0 || idx === points.length - 1 || idx % Math.ceil(points.length / 6) === 0;
-      if (showXLabel) {
-        const shortLabel = idx === 0 ? "Start" : p.label.split("-").pop() || `M${idx}`;
-        svg.appendChild(
-          svgEl(
-            "text",
-            {
-              class: "chart-label",
-              x: cx.toFixed(1),
-              y: String(H - 6),
-              "text-anchor": idx === 0 ? "start" : idx === points.length - 1 ? "end" : "middle",
-            },
-            shortLabel
-          )
-        );
-      }
     });
+
+    // .chart-label is 12px on phones, 10px elsewhere, and its letters are 0.6 of that wide.
+    svg.appendChild(svgEl("text", { class: "chart-label", x: xOf(0), y: H - 6 }, "Start"));
+    for (const { idx, text } of chartTimeLabels(points, plotW / (points.length - 1), phone ? 7.2 : 6)) {
+      svg.appendChild(svgEl("text", { class: "chart-label chart-label--time", x: xOf(idx).toFixed(1), y: H - 6 }, text));
+    }
 
     container.appendChild(svg);
   }
@@ -797,7 +812,7 @@
     settledEl.dataset.sign = totals.settled > 0n ? "pos" : totals.settled < 0n ? "neg" : "zero";
     $("kpi-settled-note").textContent = isReplayPreview
       ? "Finished trades in this replay"
-      : "Finished trades since this run started";
+      : "Finished trades since each strategy last started or restarted itself";
     renderToday(isReplayPreview ? null : strategies);
 
     $("kpi-pending").textContent = formatUsd1e8(totals.pending, false);
@@ -828,8 +843,9 @@
     else if (total === 0) note.textContent = "No trades yet";
     else if (known === 0) note.textContent = "No figure for today yet";
     else {
-      const since = `Markets closed since ${hourFormatter.format(day * 86400000)}`;
-      note.textContent = known === total ? since : `${since}, ${known} of ${total} strategies`;
+      // The engine starts a new daily account when Metten starts, and keeps it when a strategy restarts itself.
+      const since = `Markets closed since ${hourFormatter.format(day * 86400000)} or Metten's last start, whichever is later`;
+      note.textContent = known === total ? since : `${since}. ${known} of ${total} strategies`;
     }
   }
 
@@ -1249,7 +1265,7 @@
       }
     } catch (err) {
       if (err && err.name === "AbortError") return;
-      showBanner(`Unable to load journal for ${slug}: ${err.message}`, "loss");
+      showBackgroundError(`Unable to load journal for ${slug}: ${err.message}`, "loss");
     } finally {
       if (beforeCursor) state.loadingMore = false;
     }
@@ -1321,7 +1337,7 @@
       try {
         renderStatus(data);
       } catch (renderErr) {
-        showBanner(`Display update error: ${renderErr.message}`, "warn");
+        showBackgroundError(`Display update error: ${renderErr.message}`, "warn");
       }
       return true;
     } catch (err) {
@@ -1698,6 +1714,9 @@
   async function sendControl(endpoint, label) {
     const isStop = endpoint === "/api/control/stop";
     const show = isStop ? showBanner : showControlBanner;
+    let answer;
+    let tone = "loss";
+    show(`${label} was sent. Waiting for Metten to answer…`, "warn");
     try {
       const res = await fetch(endpoint, {
         method: "POST",
@@ -1705,21 +1724,21 @@
         body: "{}",
       });
       const data = await res.json();
-      const answer = res.ok
+      answer = res.ok
         ? `${label} was accepted.`
         : `${label} was not completed: ${data.error || `HTTP ${res.status}`}.`;
-      const tone = res.ok ? "warn" : "loss";
-      show(answer, tone);
-      if (isStop) return;
-      // A poll already running may have read the old state. The answer is shown again after the
-      // refresh, with what is true by then: another Pause or Resume may have landed since.
-      await state.polling;
-      const fresh = await pollStatus();
-      const now = fresh ? pauseSummary(state.status.controls) : "The arena's current state could not be read.";
-      show(`${answer} ${now}`, tone);
+      if (res.ok) tone = "warn";
     } catch (err) {
-      show(`${label} failed: ${err.message}`, "loss");
+      answer = `${label} may not have worked: no answer from Metten (${err.message}).`;
     }
+    show(answer, tone);
+    // A poll already running may have read the old state. The answer is shown again after the
+    // refresh, with what is true by then: another Pause or Resume may have landed since.
+    await state.polling;
+    const fresh = await pollStatus();
+    if (isStop) return;
+    const now = fresh ? pauseSummary(state.status.controls) : "The arena's current state could not be read.";
+    show(`${answer} ${now}`, tone);
   }
 
   // On a touch screen a stray tap must not pause the bot, so it asks first, as Stop always does.

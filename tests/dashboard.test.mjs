@@ -176,15 +176,15 @@ test("dashboard assets self-host Inter, honor strict CSP, token discipline, focu
 });
 
 // Runs app.js against stand-in elements: `status()` answers /api/status, `tick(ms)` fires the timers
-// that run every `ms`, and `deviceNow` is the phone's own clock.
-function openPage(fetch, deviceNow = Date.now) {
+// that run every `ms`, `deviceNow` is the phone's own clock, and `touch` makes it a touch screen.
+function openPage(fetch, deviceNow = Date.now, touch = false) {
   const elements = new Map();
   const node = () => ({
     textContent: "", className: "", hidden: false, value: "", options: [], selectedOptions: [],
     dataset: {}, style: { setProperty() {} }, classList: { add() {}, remove() {}, toggle() {} }, on: {},
     addEventListener(type, handler) { this.on[type] = handler; },
     setAttribute() {}, removeAttribute() {}, getAttribute: () => null, appendChild: (child) => child,
-    replaceChildren() {}, querySelectorAll: () => [], querySelector: node, close() {}, showModal() {}, focus() {},
+    replaceChildren() {}, querySelectorAll: () => [], querySelector: node, open: false, close() { this.open = false; }, showModal() { this.open = true; }, focus() {},
   });
   const $ = (id) => elements.get(id) ?? elements.set(id, node()).get(id);
   $("status-banner").hidden = true;
@@ -198,7 +198,7 @@ function openPage(fetch, deviceNow = Date.now) {
     window: {
       location: { hash: "", pathname: "/", search: "" }, history: { replaceState() {} }, localStorage,
       setInterval(handler, ms) { timers.push([ms, handler]); },
-      matchMedia: () => ({ matches: false, addEventListener() {} }),
+      matchMedia: (query) => ({ matches: touch && query.includes("coarse"), addEventListener() {} }),
     },
     localStorage, Intl, AbortController, setTimeout, clearTimeout, fetch,
     Date: class extends Date { static now() { return deviceNow(); } },
@@ -344,6 +344,8 @@ test("dashboard shows today's result from the engine's figure for the current UT
   await settle();
   assert.equal($("kpi-today").textContent, "+$6.685");
   assert.equal($("kpi-settled").textContent, "+$9.00");
+  // The figure starts over when Metten starts, so the label must not promise the whole day.
+  assert.match($("kpi-today-note").textContent, /^Markets closed since .+ or Metten's last start, whichever is later$/);
   const before = asked;
   await poll();
   assert.equal(asked, before, "nothing changed, so nothing is read again");
@@ -451,4 +453,81 @@ test("dashboard pause banners never outlive the state they describe", async () =
   assert.match(banner(), /Stop After Market was not completed: busy/);
   await arena(false, false);
   assert.match(banner(), /Stop After Market was not completed: busy/);
+});
+
+test("dashboard touch Pause asks first, sends one request, and shows a failure", async () => {
+  const sent = [];
+  let answer;
+  const { $, settle } = openPage(async (url) => {
+    if (url.startsWith("/api/control/")) {
+      sent.push(url);
+      return answer();
+    }
+    if (url === "/api/strategies/a/history") return reply(500, {});
+    if (url !== "/api/status") return reply(200, { strategies: [], recordings: [] });
+    return reply(200, {
+      mode: "paper", runtime_state: "live_arena", sources: { sources: [], markets: [] },
+      scorecard: { strategies: [{ slug: "a", name: "A", control_state: "active" }] },
+      controls: { paused: false, pause_saved: false, can_pause: true, can_resume: false, can_stop: true },
+    });
+  }, Date.now, true);
+  const click = async (id) => { $(id).on.click(); await settle(); };
+  const banner = () => [$("status-banner").hidden, $("status-banner").dataset.tone, $("status-banner-text").textContent];
+  await settle();
+
+  await click("btn-pause");
+  assert.equal($("pause-dialog").open, true);
+  await click("btn-pause-cancel");
+  assert.equal($("pause-dialog").open, false);
+  assert.deepEqual(sent, [], "neither asking nor Cancel sends anything");
+
+  // From the press until Metten answers, the page says it is waiting, never that it worked.
+  let fail;
+  answer = () => new Promise((resolve, reject) => { fail = reject; });
+  await click("btn-pause");
+  await click("btn-pause-confirm");
+  assert.deepEqual(sent, ["/api/control/pause"], "one press, one request");
+  assert.equal($("pause-dialog").open, false);
+  assert.match(banner()[2], /Pause All was sent\. Waiting/);
+  fail(new Error("connection lost"));
+  await settle();
+  assert.deepEqual(banner().slice(0, 2), [false, "loss"]);
+  assert.match(banner()[2], /Pause All may not have worked.*connection lost.*No strategy is paused/);
+  assert.equal($("run-state-title").textContent, "Running");
+
+  answer = () => reply(409, { error: "disk full" });
+  await click("btn-pause");
+  await click("btn-pause-confirm");
+  assert.equal(sent.length, 2);
+  assert.deepEqual(banner(), [false, "loss", "Pause All was not completed: disk full. No strategy is paused."]);
+  // An error from the page's own background reading does not take its place.
+  await click("btn-refresh");
+  assert.match(banner()[2], /disk full/);
+});
+
+test("dashboard chart names points by local closing time and thins them so they never touch", () => {
+  const { chartTimeLabels, computeEquitySeries } = loadDashboardHelpers();
+  const noon = new Date(2026, 11, 26, 12, 0).getTime();
+  const points = (count, every) => computeEquitySeries(Array.from({ length: count }, (_, i) => ({
+    source_market_id: `KXBTC15M-26DEC261845-${i}`, paper_market_id: String(i), settled_net: "1",
+    open_utc_ms: String(noon + i * every - 900000), close_utc_ms: String(noon + i * every),
+  })));
+  const hour = (ms) => new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(ms);
+  const day = (ms) => new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(ms);
+
+  assert.deepEqual([...chartTimeLabels(points(3, 900000), 280, 6)].map((l) => l.text), [0, 1, 2].map((i) => hour(noon + i * 900000)));
+  assert.deepEqual([...chartTimeLabels(points(2, 86400000), 280, 6)].map((l) => l.text), [day(noon), day(noon + 86400000)]);
+  for (const every of [900000, 86400000]) {
+    for (const count of [1, 2, 5, 12, 50, 200]) {
+      const gap = 258 / count;
+      const labels = [...chartTimeLabels(points(count, every), gap, 7.2)];
+      assert.equal(labels.at(-1).idx, count, "the latest point is always named");
+      let end = "Start".length * 7.2;
+      for (const { idx, text } of labels) {
+        const half = (text.length * 7.2) / 2;
+        assert.ok(idx * gap - half > end, `${count} points: ${text} touches the label before it`);
+        end = idx * gap + half;
+      }
+    }
+  }
 });

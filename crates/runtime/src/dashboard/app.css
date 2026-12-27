@@ -642,8 +642,12 @@ body {
   color: var(--loss);
 }
 
-/* Status Banner & Standby Callout */
+/* Status Banner & Standby Callout. The banner stays on screen, under the top bar: Pause and Stop
+   are pressed far down a phone's page, and their failure must be seen there. */
 .status-banner {
+  position: sticky;
+  top: calc(65px + var(--space-2));
+  z-index: 30;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -654,6 +658,17 @@ body {
   background-color: var(--bg-surface);
   font-size: var(--text-sm);
   color: var(--text-secondary);
+}
+
+/* Keeps whatever has keyboard focus clear of it */
+html:has(.status-banner:not([hidden])) {
+  scroll-padding-top: calc(65px + 8rem);
+}
+
+#status-banner-text {
+  max-height: 30vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
 }
 
 .status-banner[data-tone="gain"] {
@@ -866,6 +881,10 @@ body {
   fill: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 10px;
+}
+
+.chart-label--time {
+  text-anchor: middle;
 }
 
 .chart-empty {
@@ -1750,6 +1769,13 @@ textarea:focus-visible,
 @media (max-width: 640px) {
   .topbar {
     position: static;
+  }
+  .status-banner {
+    top: var(--space-2);
+  }
+  /* Keeps whatever has keyboard focus clear of the bottom bar */
+  html {
+    scroll-padding-bottom: calc(80px + env(safe-area-inset-bottom));
   }
   .topbar-inner {
     gap: var(--space-2);

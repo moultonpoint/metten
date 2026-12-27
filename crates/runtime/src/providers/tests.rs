@@ -3050,6 +3050,227 @@ async fn a_market_read_refused_or_unreadable_reconnects_instead_of_blocking_for_
     }
 }
 
+/// A first start's outcome on `observe`, with `input` read besides the YES ask: its result, whether
+/// a run started, and how often it asked. Told to stop once a run starts or after 12 asks.
+fn first_start(
+    observe: crate::paper::Observe,
+    input: Option<serde_json::Value>,
+) -> (Result<serde_json::Value, String>, bool, usize) {
+    use crate::paper;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "metten-blocked-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut inputs = vec![
+        serde_json::json!({"id":"yes_ask","source":"kalshi","instrument":"current_contract","field":"buyable_ask","unit":"contract_cents","side":"yes"}),
+    ];
+    inputs.extend(input);
+    let conditions: Vec<_> = inputs
+        .iter()
+        .map(|i| serde_json::json!({"type":"compare","left":{"reference":i["id"]},"comparison":"at_least","right":{"value":"1","unit":i["unit"]}}))
+        .collect();
+    let strategy = serde_json::json!({"format":2,"name":"Blocked stream","inputs":inputs,
+        "purchase_options":[{"id":"buy","side":{"type":"fixed","side":"yes"},"when":{"type":"all","conditions":conditions}}]});
+    let files = [dir.join("strategy.json"), dir.join("settings.json")];
+    std::fs::write(&files[0], strategy.to_string()).unwrap();
+    std::fs::write(
+        &files[1],
+        include_str!("../../../../examples/paper-settings.example.json"),
+    )
+    .unwrap();
+    let engine = Arc::new(metten_engine::Engine::open(dir.join("session.sqlite")).unwrap());
+    let mut native = paper::NativePaper::default();
+    native.observe = Some(observe);
+    let native = std::sync::Mutex::new(native);
+    let stop = AtomicBool::new(false);
+    let (mut started, mut asks) = (false, 0);
+    let result = paper::paper_run_with_stop(
+        &dir,
+        &Ok(engine.clone()),
+        &files,
+        &stop,
+        &mut |_, _| Ok(()),
+        &|| None,
+        &mut |request| {
+            let start = matches!(request, metten_engine::paper::Request::Start { .. });
+            let reply = paper::route_request(&engine, &native, request);
+            if start {
+                asks += 1;
+                started |= reply.is_ok();
+                if started || asks == 12 {
+                    stop.store(true, Ordering::SeqCst);
+                }
+            }
+            reply
+        },
+    );
+    let _ = paper::NativePaper::stop_owner(&native, std::time::Instant::now() + SHUTDOWN);
+    drop((native, engine));
+    let _ = std::fs::remove_dir_all(&dir);
+    (result, started, asks)
+}
+
+/// Kalshi refuses only the index or the trades stream (code 9), or sends an index message that
+/// cannot be read: that stream stays blocked while its connection and book stay up for the other
+/// strategies (issue #142). A start that reads the stream ends with an error naming it; one that
+/// does not read it starts on the same connection. A stream that is only quiet, or a Kalshi that
+/// is down, is waited for. The unreadable index is read through the arena's shared feed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_ends_only_when_a_stream_it_reads_is_blocked() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::AsyncWriteExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let index = serde_json::json!({"id":"index","source":"brti","instrument":"btc_usd","field":"index_value","unit":"usd_per_btc"});
+    let trades = serde_json::json!({"id":"trade","source":"kalshi","instrument":"current_contract","field":"last_trade","unit":"contract_cents","side":"yes"});
+    let mut wrong = Vec::new();
+    for (trouble, input, blocked) in [
+        ("index refused", &index, Some("index_blocked")),
+        ("index unreadable", &index, Some("index_blocked")),
+        ("trades refused", &trades, Some("trades_blocked")),
+        ("index quiet", &index, None),
+        ("down", &index, None),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let transport = Arc::new(transport::Transport::controlled(
+            listener.local_addr().unwrap(),
+        ));
+        let peer = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut peek = [0; 4096];
+                let n = socket.peek(&mut peek).await.unwrap();
+                let socket_route = peek[..n].starts_with(b"GET /trade-api/ws/v2 ");
+                if !socket_route || trouble == "down" {
+                    let status = if trouble == "down" {
+                        "503 Service Unavailable"
+                    } else {
+                        "200 OK"
+                    };
+                    let body = r#"{"exchange_active":false}"#;
+                    let _ = socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                    continue;
+                }
+                tokio::spawn(async move {
+                    let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+                    while let Some(Ok(Message::Text(text))) = socket.next().await {
+                        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        let mut frames = Vec::new();
+                        if value["cmd"] == "subscribe" {
+                            let channel = value["params"]["channels"][0].as_str().unwrap();
+                            let (sid, name) = match channel {
+                                "orderbook_delta" => (1, "book"),
+                                "trade" => (2, "trades"),
+                                "cfbenchmarks_value" => (3, "index"),
+                                _ => (4, "lifecycle"),
+                            };
+                            if trouble == format!("{name} refused") {
+                                frames.push(format!(
+                                    r#"{{"type":"error","id":{},"msg":{{"code":9,"msg":"Authentication required"}}}}"#,
+                                    value["id"]
+                                ));
+                            } else {
+                                frames.push(format!(
+                                    r#"{{"type":"subscribed","msg":{{"sid":{sid},"channel":"{channel}"}}}}"#
+                                ));
+                            }
+                            if sid == 1 {
+                                // A healthy book sends every market's snapshot.
+                                for (i, market) in value["params"]["market_tickers"]
+                                    .as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .enumerate()
+                                {
+                                    frames.push(book_frame(
+                                        i as u64 + 1,
+                                        market.as_str().unwrap(),
+                                        r#"[["0.36","1"]]"#,
+                                        r#"[["0.64","1"]]"#,
+                                    ));
+                                }
+                            }
+                        } else if value["params"]["action"] == "indexlist" {
+                            frames.push(brti_index_list(1, true));
+                            if trouble == "index unreadable" {
+                                frames.push(r#"{"type":"cfbenchmarks_value","sid":3,"seq":2,"msg":{"index_id":"BRTI","data":"{\"id\":\"ETHUSD_RTI\",\"time\":2,\"value\":\"1\"}"}}"#.into());
+                            }
+                        }
+                        for frame in frames {
+                            if socket.send(Message::Text(frame.into())).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let mut worker =
+            SourceWorker::prepare_display(transport.memory().clone(), Default::default()).unwrap();
+        worker.membership([true, true, false, false], 0).unwrap();
+        let mut owner = Coordinator::new();
+        let mut handle = owner.start_sources(worker).unwrap();
+        let prepared = handle.clone();
+        tokio::task::spawn_blocking(move || {
+            prepared.enable(0, true)?;
+            prepared.enable(1, true)?;
+            prepared.prepare_fixture_markets()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        owner
+            .start_provider(
+                Provider::Kalshi,
+                transport.clone(),
+                &mut handle,
+                Some(("synthetic".into(), signing::Key::parse(&ed_pem()).unwrap())),
+            )
+            .unwrap();
+        let latest = handle.latest.clone();
+        let observe: crate::paper::Observe =
+            Arc::new(move |wanted| latest.borrow().clone()?.paper_frame(wanted).ok());
+        let hub = (trouble == "index unreadable")
+            .then(|| crate::arena::FeedHub::start(observe.clone(), [true; 6]));
+        let reader = || {
+            hub.as_ref()
+                .map_or_else(|| observe.clone(), |hub| hub.subscribe())
+        };
+        let (sources, input) = (reader(), input.clone());
+        let (result, started, asks) =
+            tokio::task::spawn_blocking(move || first_start(sources, Some(input)))
+                .await
+                .unwrap();
+        println!("{trouble}: {result:?} after {asks} asks, started {started}");
+        let right = match blocked {
+            Some(code) => result.as_ref().is_err_and(|e| e.contains(code)),
+            None => result.is_ok() && asks == 12,
+        };
+        if started || !right {
+            wrong.push(trouble);
+        }
+        if trouble != "down" {
+            let sources = reader();
+            let (result, started, _) =
+                tokio::task::spawn_blocking(move || first_start(sources, None))
+                    .await
+                    .unwrap();
+            assert!(started && result.is_ok(), "{trouble}, book only: {result:?}");
+            let frame = observe(None).unwrap();
+            assert_eq!(frame.open[..2], [true, blocked != Some("index_blocked")]);
+            assert_eq!(transport.attempts(Provider::Kalshi).unwrap()[1], 1);
+        }
+        if let Some(hub) = hub {
+            hub.stop();
+        }
+        owner.shutdown(Instant::now() + SHUTDOWN).await.unwrap();
+        peer.abort();
+    }
+    assert!(wrong.is_empty(), "wrong start for: {wrong:?}");
+}
+
 #[tokio::test]
 async fn unpolled_owned_service_drop_revokes_its_session_and_releases_the_socket() {
     use futures_util::StreamExt;

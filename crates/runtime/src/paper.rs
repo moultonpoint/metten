@@ -6072,9 +6072,114 @@ mod tests {
         // A settlement check's reply has no playback error field.
         let (outcome, _, requests) =
             run(|s| s.get("playback_error").is_none() && s["run"]["pending_holdings"] == true);
-        let error = outcome.unwrap_err();
-        assert!(error.starts_with("paper run not started: ") && error.ends_with(" was touched"));
+        // Clean, so Docker does not start the command again and undo the stop (issue #142).
+        assert_eq!(outcome.unwrap(), json!({"earlier_runs": []}));
         assert!(!requests.iter().any(|r| r.starts_with("Start")));
+    }
+    /// The stop file ends a wait for the last run's holding in an outage for good. Docker starts a
+    /// command that failed again (`on-failure`), and that start deletes the stop file.
+    #[test]
+    fn paper_run_stop_in_an_old_holdings_outage_is_not_undone_by_a_restart() {
+        let workspace = Workspace::new();
+        let engine = Engine::open(workspace.0.join("session.sqlite")).map(Arc::new);
+        let (first, _, _) = headless(
+            &engine,
+            &workspace.0,
+            [&yes_at_most_50(), RUN_SETTINGS],
+            moving(u64::MAX),
+            |_| Ok(()),
+            None,
+            0,
+            any,
+        );
+        assert!(first.is_err());
+        let files = ["strategy.json", "settings.json"].map(|name| workspace.0.join(name));
+        let stop = workspace.0.join(STOP_FILE);
+        let mut failed = None;
+        loop {
+            let mut polls = 0;
+            let result = paper_run_with_stop(
+                &workspace.0,
+                &engine,
+                &files,
+                &AtomicBool::new(false),
+                &mut |_, _| Ok(()),
+                &|| None,
+                &mut |request| {
+                    assert!(
+                        matches!(request, Request::CheckSettlement { .. }),
+                        "{request:?}"
+                    );
+                    if let Some(error) = &failed {
+                        panic!(
+                            "restarted after {error:?} and waiting again; stop file present: {}",
+                            stop.exists()
+                        );
+                    }
+                    polls += 1;
+                    assert!(polls <= 2, "the stop was ignored");
+                    if polls == 2 {
+                        std::fs::write(&stop, "").unwrap();
+                    }
+                    Err(Failure::new("kalshi_disconnected"))
+                },
+            );
+            match result {
+                Ok(_) => break,
+                Err(error) => failed = Some(error),
+            }
+        }
+        assert!(stop.exists());
+        let run = engine.unwrap().paper_latest().unwrap().unwrap();
+        assert!(run.run_id == "1" && run.pending_holdings);
+    }
+    /// An arena whose only strategy is stopped in that wait ends without an error: with every
+    /// strategy in error it would exit as failed, and Docker would start it again.
+    #[test]
+    fn an_arena_stopped_while_it_waits_for_an_old_holding_ends_cleanly() {
+        let root = Workspace::new();
+        let held = root.0.join("arena/held");
+        std::fs::create_dir_all(&held).unwrap();
+        let engine = Engine::open(held.join("session.sqlite")).map(Arc::new);
+        let (first, _, _) = headless(
+            &engine,
+            &held,
+            [&yes_at_most_50(), RUN_SETTINGS],
+            moving(u64::MAX),
+            |_| Ok(()),
+            None,
+            0,
+            any,
+        );
+        assert!(first.is_err());
+        drop(engine);
+        let strategies = root.0.join("strategies");
+        std::fs::create_dir_all(&strategies).unwrap();
+        std::fs::write(strategies.join("held.json"), yes_at_most_50()).unwrap();
+        let settings = root.0.join("settings.json");
+        std::fs::write(&settings, RUN_SETTINGS).unwrap();
+        let stop = root.0.join(STOP_FILE);
+        let card = crate::arena::run_arena_with_feed(
+            &root.0,
+            crate::arena::discover_strategies(&strategies, &settings).unwrap(),
+            &settings,
+            &|_| Arc::new(|_| None),
+            Arc::new(AtomicBool::new(false)),
+            None,
+            Arc::new(|_| None),
+            None,
+            Some(Box::new(move |_| {
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_secs(1));
+                    std::fs::write(stop, "").unwrap();
+                });
+            })),
+        )
+        .unwrap();
+        assert_eq!(card.strategies.len(), 1);
+        assert_eq!(card.strategies[0].error, None);
+        let engine = Engine::open(held.join("session.sqlite")).unwrap();
+        assert!(engine.paper_latest().unwrap().unwrap().pending_holdings);
     }
     /// `observe` with Kalshi's live stream down from read `from` on, as the live run's source
     /// reported it at the close (issue #99); results read over HTTP still arrive.

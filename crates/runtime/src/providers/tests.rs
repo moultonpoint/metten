@@ -45,11 +45,14 @@ fn openssl_keys_load_and_openssl_accepts_our_signatures() {
             .args(args.split(' '))
             .current_dir(dir.path())
             .output()
-            .unwrap()
+            .expect("this test needs OpenSSL 3 or later on the PATH")
     };
     let made = |args| {
         let out = openssl(args);
-        assert!(out.status.success(), "{args}: {out:?}");
+        assert!(
+            out.status.success(),
+            "needs OpenSSL 3 or later: {args}: {out:?}"
+        );
     };
     made("genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out pkcs8.pem");
     made("rsa -traditional -in pkcs8.pem -out pkcs1.pem");

@@ -117,8 +117,8 @@ test("dashboard computes arena totals, chronological equity series, and strategy
   assert.equal(bp.windowLabel, "0s–720s");
   assert.deepEqual([...bp.fields], ["kalshi.bid", "kalshi.buyable_ask"]);
 
-  assert.equal(topSkipReason({ rule_not_met: 5, daily_limit: 2 }), "rule_not_met (5)");
-  assert.equal(topSkipReason({}), "None");
+  assert.deepEqual([...topSkipReason({ rule_not_met: 5, daily_limit: 2 })], ["rule_not_met", 5]);
+  assert.equal(topSkipReason({}), null);
 
   const markets = [
     { source_market_id: "M1", filled_quantity: "2" },
@@ -170,27 +170,25 @@ test("dashboard assets self-host Inter, honor strict CSP, token discipline, focu
   assert.match(indexHtml, /id="btn-replay"/, "Fast Replay CTA required");
   assert.match(indexHtml, /id="btn-resume"/, "Resume control required");
   assert.match(indexHtml, /<dialog id="cmd-dialog"/, "command palette dialog required");
+  assert.match(indexHtml, /<dialog id="pause-dialog"/, "pause dialog required");
   assert.match(indexHtml, /<dialog id="stop-dialog"/, "stop dialog required");
   assert.match(indexHtml, /<dialog id="overwrite-dialog"/, "overwrite dialog required");
 });
 
-test("dashboard pause banners never outlive the state they describe", async () => {
+// Runs app.js against stand-in elements: `status()` answers /api/status, `tick(ms)` fires the timers
+// that run every `ms`, `deviceNow` is the phone's own clock, and `touch` makes it a touch screen.
+function openPage(fetch, deviceNow = Date.now, touch = false) {
   const elements = new Map();
   const node = () => ({
     textContent: "", className: "", hidden: false, value: "", options: [], selectedOptions: [],
     dataset: {}, style: { setProperty() {} }, classList: { add() {}, remove() {}, toggle() {} }, on: {},
     addEventListener(type, handler) { this.on[type] = handler; },
     setAttribute() {}, removeAttribute() {}, getAttribute: () => null, appendChild: (child) => child,
-    replaceChildren() {}, querySelectorAll: () => [], querySelector: node, close() {}, showModal() {}, focus() {},
+    replaceChildren() {}, querySelectorAll: () => [], querySelector: node, open: false, close() { this.open = false; }, showModal() { this.open = true; }, focus() {},
   });
   const $ = (id) => elements.get(id) ?? elements.set(id, node()).get(id);
   $("status-banner").hidden = true;
-  const controls = { paused: false, pause_saved: false, can_pause: true, can_resume: false, can_stop: true };
-  let control;
-  let poll;
-  let offline = false;
-  let slow = null;
-  const reply = (status, body) => ({ ok: status < 400, status, json: async () => body });
+  const timers = [];
   const localStorage = { getItem: () => null, setItem() {} };
   const sandbox = {
     document: {
@@ -199,23 +197,186 @@ test("dashboard pause banners never outlive the state they describe", async () =
     },
     window: {
       location: { hash: "", pathname: "/", search: "" }, history: { replaceState() {} }, localStorage,
-      setInterval(handler) { poll = handler; }, matchMedia: () => ({ matches: false, addEventListener() {} }),
+      setInterval(handler, ms) { timers.push([ms, handler]); },
+      matchMedia: (query) => ({ matches: touch && query.includes("coarse"), addEventListener() {} }),
     },
-    localStorage, Intl, AbortController, setTimeout, clearTimeout,
-    fetch: async (url) => {
-      if (url.startsWith("/api/control/")) return control();
-      if (offline) throw new Error("offline");
-      if (url !== "/api/status") return reply(200, { strategies: [], recordings: [] });
-      const body = {
-        mode: "paper", runtime_state: "live_arena", scorecard: { strategies: [] },
-        sources: { sources: [], markets: [] }, controls: { ...controls },
-      };
-      await slow;
-      return reply(200, body);
-    },
+    localStorage, Intl, AbortController, setTimeout, clearTimeout, fetch,
+    Date: class extends Date { static now() { return deviceNow(); } },
   };
   vm.runInNewContext(fs.readFileSync(path.join(dashboardDir, "app.js"), "utf8"), sandbox);
-  const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+  return {
+    $,
+    tick: (every) => timers.forEach(([ms, handler]) => { if (ms === every) handler(); }),
+    settle: () => new Promise((resolve) => setTimeout(resolve, 5)),
+  };
+}
+
+const reply = (status, body) => ({ ok: status < 400, status, json: async () => body });
+
+test("dashboard counts down to the market's real close, by the server's clock", async () => {
+  // The two readings taken from a live bot that started at 22:51:59 UTC: open_ms and close_ms count
+  // from that start, not from the time of the answer.
+  const started = Date.parse("2026-12-26T22:51:59Z");
+  const row = (market_id, close) => ({
+    market_id,
+    open_ms: String(Date.parse(close) - 900000 - started),
+    close_ms: String(Date.parse(close) - started),
+  });
+  const m2300 = row("KXBTC15M-26DEC261800-00", "2026-12-26T23:00:00Z");
+  const m2315 = row("KXBTC15M-26DEC261815-15", "2026-12-26T23:15:00Z");
+  const m2345 = row("KXBTC15M-26DEC261845-45", "2026-12-26T23:45:00Z");
+  const m0000 = row("KXBTC15M-26DEC261900-00", "2026-12-27T00:00:00Z");
+
+  let server;
+  let deviceAhead = 0;
+  let markets;
+  const page = openPage(async (url) => {
+    if (url !== "/api/status") return reply(200, { strategies: [], recordings: [] });
+    return reply(200, {
+      mode: "paper", runtime_state: "live_arena", server_utc_ms: server, scorecard: { strategies: [] },
+      sources: { sources: [], markets }, controls: {},
+    });
+  }, () => server + deviceAhead);
+  const at = async (iso, rows) => {
+    server = Date.parse(iso);
+    markets = rows;
+    page.tick(2000);
+    await page.settle();
+  };
+  const shown = () => [
+    page.$("active-market-ticker").textContent, page.$("active-market-clock").textContent, page.$("window-progress").value,
+  ];
+  await page.settle();
+
+  await at("2026-12-26T23:44:39Z", [m2345, m0000]);
+  assert.deepEqual(shown(), [m2345.market_id, "00:21", 98]);
+  await at("2026-12-26T22:53:57Z", [m2300, m2315]);
+  assert.deepEqual(shown(), [m2300.market_id, "06:03", 60]);
+
+  // A phone clock an hour out changes nothing.
+  for (deviceAhead of [3600000, -3600000]) {
+    await at("2026-12-26T22:53:57Z", [m2300, m2315]);
+    assert.deepEqual(shown(), [m2300.market_id, "06:03", 60]);
+  }
+
+  // Between answers the page counts by itself, and moves to the next market at the close.
+  server += 3000;
+  page.tick(1000);
+  assert.deepEqual(shown(), [m2300.market_id, "06:00", 60]);
+  server = Date.parse("2026-12-26T22:59:59.500Z");
+  page.tick(1000);
+  assert.equal(shown()[1], "00:01");
+  server = Date.parse("2026-12-26T23:00:00Z");
+  page.tick(1000);
+  assert.deepEqual(shown(), [m2315.market_id, "15:00", 0]);
+
+  // Left open for hours without an answer, it says the market closed; the next answer puts it right.
+  server = Date.parse("2026-12-27T03:10:00Z");
+  page.tick(1000);
+  assert.deepEqual(shown(), [m2315.market_id, "Closed", 100]);
+  await at("2026-12-26T23:44:39Z", [m2345, m0000]);
+  assert.deepEqual(shown(), [m2345.market_id, "00:21", 98]);
+
+  // Tickers are in New York time: four hours behind UTC in summer. Only an upcoming market is known.
+  await at("2026-07-01T16:58:00Z", [{ market_id: "KXETH15M-26JUL011315-15" }]);
+  assert.deepEqual(shown(), ["KXETH15M-26JUL011315-15", "Opens in 02:00", 0]);
+
+  // Never a made-up time.
+  await at("2026-12-26T23:44:39Z", [{ ...m2345, market_id: "KXBTC15M-NEW-FORMAT" }]);
+  assert.deepEqual(shown(), ["KXBTC15M-NEW-FORMAT", "--:--", 0]);
+});
+
+test("dashboard says in plain words what happened and whether the bot is running", () => {
+  const { plainWords, runState, summarizeToday, marketClock, classifySourceConnection } = loadDashboardHelpers();
+
+  assert.equal(plainWords("condition_false"), "Entry conditions not met");
+  assert.equal(plainWords("some_new_code"), "Some new code");
+  assert.equal(plainWords("constructor"), "Constructor");
+  assert.equal(classifySourceConnection("missing_credentials").label, "Needs a key");
+
+  const live = (strategies, controls = {}, connection = "open") => runState({
+    mode: "paper", runtime_state: "live_arena", scorecard: { strategies }, controls,
+    sources: { sources: [{ source: "kalshi", connection }] },
+  });
+  const active = { control_state: "active" };
+  assert.equal(live([active]).title, "Running");
+  assert.equal(live([active]).detail, "Paper money, no real trades.");
+  assert.match(live([active, { control_state: "stopped" }]).detail, /1 of 2 strategies stopped or failed/);
+  assert.equal(live([{ ...active, error: "storage" }, { control_state: "stopped" }]).title, "Not trading");
+  assert.match(live([active], {}, "disconnected").detail, /Kalshi is not connected/);
+  assert.equal(live([active], { paused: true, pause_saved: true, can_resume: true }).title, "Paused");
+  assert.equal(live([active], { paused: true, pause_saved: false, can_resume: true }).title, "Paused, Not Saved");
+  assert.equal(live([active], { can_resume: true }).title, "Partly paused");
+  assert.equal(runState({ mode: "live", runtime_state: "standby" }).title, "Not running");
+  assert.equal(runState({ mode: "live", runtime_state: "standby" }).detail, "Real money.");
+
+  // Exact, and never a guess for a strategy whose figure is missing or from another day.
+  const daily = new Map([
+    ["a", { day: "20813", net: "700240001" }], ["b", { day: "20813", net: "-31740000" }],
+    ["c", { day: "20812", net: "500000000" }], ["d", { day: null, net: null }],
+  ]);
+  const today = summarizeToday(["a", "b", "c", "d", "e"].map((slug) => ({ slug })), daily, "20813");
+  assert.deepEqual({ ...today }, { net: 668500001n, known: 2, total: 5 });
+
+  // 01:45 happens twice when New York's clocks go back; the server's time tells which one is meant.
+  const twice = [{ market_id: "KXBTC15M-26NOV010145-45" }];
+  assert.equal(marketClock(twice, Date.parse("2026-11-01T05:40:00Z")).text, "05:00");
+  assert.equal(marketClock(twice, Date.parse("2026-11-01T06:40:00Z")).text, "05:00");
+  assert.equal(marketClock([], 0), null);
+});
+
+test("dashboard shows today's result from the engine's figure for the current UTC day", async () => {
+  let server = Date.parse("2026-12-26T23:59:58Z");
+  let risk = { utc_day: "20813", settled_net: "668500000" };
+  let asked = 0;
+  const { $, tick, settle } = openPage(async (url) => {
+    if (url.endsWith("/history")) {
+      asked += 1;
+      return reply(200, { slug: "a", name: "A", markets: [], run: { daily_risk: risk } });
+    }
+    if (url !== "/api/status") return reply(200, { strategies: [], recordings: [] });
+    return reply(200, {
+      mode: "paper", runtime_state: "live_arena", server_utc_ms: server, sources: { sources: [], markets: [] },
+      scorecard: { strategies: [{ slug: "a", name: "A", control_state: "active", settled_net_usd: "9.00" }] }, controls: {},
+    });
+  }, () => server);
+  const poll = async () => { tick(2000); await settle(); };
+  await settle();
+  assert.equal($("kpi-today").textContent, "+$6.685");
+  assert.equal($("kpi-settled").textContent, "+$9.00");
+  // The figure starts over when Metten starts, so the label must not promise the whole day.
+  assert.match($("kpi-today-note").textContent, /^Markets closed since .+ or Metten's last start, whichever is later$/);
+  const before = asked;
+  await poll();
+  assert.equal(asked, before, "nothing changed, so nothing is read again");
+
+  // Past midnight UTC yesterday's result is not today's, even while the engine still reports it.
+  server += 4000;
+  await poll();
+  assert.equal($("kpi-today").textContent, "—");
+  risk = { utc_day: "20814", settled_net: "0" };
+  server += 31000;
+  await poll();
+  assert.equal($("kpi-today").textContent, "$0.00");
+});
+
+test("dashboard pause banners never outlive the state they describe", async () => {
+  const controls = { paused: false, pause_saved: false, can_pause: true, can_resume: false, can_stop: true };
+  let control;
+  let offline = false;
+  let slow = null;
+  const { $, tick, settle } = openPage(async (url) => {
+    if (url.startsWith("/api/control/")) return control();
+    if (offline) throw new Error("offline");
+    if (url !== "/api/status") return reply(200, { strategies: [], recordings: [] });
+    const body = {
+      mode: "paper", runtime_state: "live_arena", scorecard: { strategies: [] },
+      sources: { sources: [], markets: [] }, controls: { ...controls },
+    };
+    await slow;
+    return reply(200, body);
+  });
+  const poll = () => tick(2000);
   const arena = async (paused, pause_saved, can_resume = paused) => {
     Object.assign(controls, { paused, pause_saved, can_resume });
     poll();
@@ -292,4 +453,180 @@ test("dashboard pause banners never outlive the state they describe", async () =
   assert.match(banner(), /Stop After Market was not completed: busy/);
   await arena(false, false);
   assert.match(banner(), /Stop After Market was not completed: busy/);
+});
+
+test("dashboard touch Pause asks first, sends one request, and shows a failure", async () => {
+  const sent = [];
+  let answer;
+  const { $, settle } = openPage(async (url) => {
+    if (url.startsWith("/api/control/")) {
+      sent.push(url);
+      return answer();
+    }
+    if (url === "/api/strategies/a/history") return reply(500, {});
+    if (url !== "/api/status") return reply(200, { strategies: [], recordings: [] });
+    return reply(200, {
+      mode: "paper", runtime_state: "live_arena", sources: { sources: [], markets: [] },
+      scorecard: { strategies: [{ slug: "a", name: "A", control_state: "active" }] },
+      controls: { paused: false, pause_saved: false, can_pause: true, can_resume: false, can_stop: true },
+    });
+  }, Date.now, true);
+  const click = async (id) => { $(id).on.click(); await settle(); };
+  const banner = () => [$("status-banner").hidden, $("status-banner").dataset.tone, $("status-banner-text").textContent];
+  await settle();
+
+  await click("btn-pause");
+  assert.equal($("pause-dialog").open, true);
+  await click("btn-pause-cancel");
+  assert.equal($("pause-dialog").open, false);
+  assert.deepEqual(sent, [], "neither asking nor Cancel sends anything");
+
+  // From the press until Metten answers, the page says it is waiting, never that it worked.
+  let fail;
+  answer = () => new Promise((resolve, reject) => { fail = reject; });
+  await click("btn-pause");
+  await click("btn-pause-confirm");
+  assert.deepEqual(sent, ["/api/control/pause"], "one press, one request");
+  assert.equal($("pause-dialog").open, false);
+  assert.match(banner()[2], /Pause All was sent\. Waiting/);
+  fail(new Error("connection lost"));
+  await settle();
+  assert.deepEqual(banner().slice(0, 2), [false, "loss"]);
+  assert.match(banner()[2], /Pause All may not have worked.*connection lost.*No strategy is paused/);
+  assert.equal($("run-state-title").textContent, "Running");
+
+  answer = () => reply(409, { error: "disk full" });
+  await click("btn-pause");
+  await click("btn-pause-confirm");
+  assert.equal(sent.length, 2);
+  assert.deepEqual(banner(), [false, "loss", "Pause All was not completed: disk full. No strategy is paused."]);
+  // An error from the page's own background reading does not take its place.
+  await click("btn-refresh");
+  assert.match(banner()[2], /disk full/);
+});
+
+test("dashboard keeps a control's failure on screen whatever another control answers", async () => {
+  const controls = { paused: false, pause_saved: false, can_pause: true, can_resume: false, can_stop: true };
+  const open = [];
+  const page = () => openPage(async (url) => {
+    if (url.startsWith("/api/control/")) return new Promise((resolve) => open.push([url.split("/").pop(), resolve]));
+    if (url !== "/api/status") return reply(200, { strategies: [], recordings: [] });
+    return reply(200, {
+      mode: "paper", runtime_state: "live_arena", scorecard: { strategies: [] },
+      sources: { sources: [], markets: [] }, controls: { ...controls },
+    });
+  });
+  const set = (paused, pause_saved, can_resume = paused) => Object.assign(controls, { paused, pause_saved, can_resume });
+  // Answers the oldest unanswered press of `name`, leaving the arena in the state `after` sets.
+  const answer = async (p, name, status, after = () => {}) => {
+    const [[, resolve]] = open.splice(open.findIndex(([sent]) => sent === name), 1);
+    after();
+    resolve(reply(status, status < 400 ? {} : { error: `${name} broke` }));
+    await p.settle();
+  };
+  const start = async () => {
+    open.length = 0;
+    set(false, false);
+    const p = page();
+    await p.settle();
+    return Object.assign(p, {
+      press: (id) => p.$(id).on.click(),
+      text: () => (p.$("status-banner").hidden ? null : p.$("status-banner-text").textContent),
+      tone: () => p.$("status-banner").dataset.tone,
+      poll: async () => { p.tick(2000); await p.settle(); },
+    });
+  };
+
+  // Pause goes out at once, though Stop and Resume are unanswered; its failure outlasts their success.
+  let p = await start();
+  p.press("btn-stop-confirm");
+  p.press("btn-resume");
+  p.press("btn-pause");
+  assert.deepEqual(open.map(([name]) => name), ["stop", "resume", "pause"]);
+  await answer(p, "pause", 409);
+  assert.match(p.text(), /Pause All was not completed: pause broke/);
+  await answer(p, "stop", 200);
+  assert.match(p.text(), /pause broke/);
+  assert.match(p.text(), /Stop After Market was accepted/);
+  assert.equal(p.tone(), "loss");
+  await answer(p, "resume", 200);
+  await p.poll();
+  assert.match(p.text(), /pause broke/);
+  p.$("btn-dismiss-banner").on.click();
+  assert.equal(p.text(), null);
+
+  // The other order: a failed Stop, then a Pause that works, and then a Resume elsewhere.
+  p = await start();
+  p.press("btn-pause");
+  p.press("btn-stop-confirm");
+  await answer(p, "stop", 409);
+  await answer(p, "pause", 200, () => set(true, true));
+  assert.match(p.text(), /Stop After Market was not completed: stop broke/);
+  assert.match(p.text(), /Pause All was accepted.*even after a restart/);
+  assert.equal(p.tone(), "loss");
+  set(false, false);
+  await p.poll();
+  assert.equal(p.text(), "Stop After Market was not completed: stop broke.");
+
+  // A slow Resume that lands after a partly failed Pause changes the pause state, but was pressed here:
+  // the failure stays, with the state as it now is. A later change from elsewhere takes it down.
+  p = await start();
+  set(true, true);
+  await p.poll();
+  p.press("btn-resume");
+  p.press("btn-pause");
+  await answer(p, "pause", 409, () => set(true, false));
+  assert.match(p.text(), /pause broke.*NOT saved/);
+  await answer(p, "resume", 200, () => set(false, false));
+  assert.match(p.text(), /pause broke/);
+  assert.match(p.text(), /No strategy is paused/);
+  assert.doesNotMatch(p.text(), /NOT saved/);
+  set(true, true);
+  await p.poll();
+  assert.match(p.text(), /^Arena is paused/);
+
+  // Pressed again, the same control's answer takes the place of its failure, and only the latest
+  // press counts when they are answered out of order.
+  p = await start();
+  p.press("btn-pause");
+  await answer(p, "pause", 409);
+  p.press("btn-pause");
+  await answer(p, "pause", 200, () => set(true, true));
+  assert.match(p.text(), /^Pause All was accepted\. Arena is paused[^\n]*$/);
+  assert.equal(p.tone(), "warn");
+  p = await start();
+  p.press("btn-pause");
+  p.press("btn-pause");
+  const [first] = open.splice(0, 1);
+  await answer(p, "pause", 409);
+  open.push(first);
+  await answer(p, "pause", 200);
+  assert.match(p.text(), /pause broke/);
+});
+
+test("dashboard chart names points by local closing time and thins them so they never touch", () => {
+  const { chartTimeLabels, computeEquitySeries } = loadDashboardHelpers();
+  const noon = new Date(2026, 11, 26, 12, 0).getTime();
+  const points = (count, every) => computeEquitySeries(Array.from({ length: count }, (_, i) => ({
+    source_market_id: `KXBTC15M-26DEC261845-${i}`, paper_market_id: String(i), settled_net: "1",
+    open_utc_ms: String(noon + i * every - 900000), close_utc_ms: String(noon + i * every),
+  })));
+  const hour = (ms) => new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(ms);
+  const day = (ms) => new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(ms);
+
+  assert.deepEqual([...chartTimeLabels(points(3, 900000), 280, 6)].map((l) => l.text), [0, 1, 2].map((i) => hour(noon + i * 900000)));
+  assert.deepEqual([...chartTimeLabels(points(2, 86400000), 280, 6)].map((l) => l.text), [day(noon), day(noon + 86400000)]);
+  for (const every of [900000, 86400000]) {
+    for (const count of [1, 2, 5, 12, 50, 200]) {
+      const gap = 258 / count;
+      const labels = [...chartTimeLabels(points(count, every), gap, 7.2)];
+      assert.equal(labels.at(-1).idx, count, "the latest point is always named");
+      let end = "Start".length * 7.2;
+      for (const { idx, text } of labels) {
+        const half = (text.length * 7.2) / 2;
+        assert.ok(idx * gap - half > end, `${count} points: ${text} touches the label before it`);
+        end = idx * gap + half;
+      }
+    }
+  }
 });

@@ -899,6 +899,12 @@
     container.appendChild(svg);
   }
 
+  // A total that leaves strategies out says so in the same large text, and is not green: a loss may be missing.
+  function showTotal(node, value, signed, missing) {
+    node.textContent = `${formatUsd1e8(value, signed)}${missing ? ` + ${missing} unknown` : ""}`;
+    node.dataset.sign = !signed || value === 0n || (value > 0n && missing) ? "zero" : value > 0n ? "pos" : "neg";
+  }
+
   function renderOverviewFromList(strategies, options) {
     const isReplayPreview = Boolean(options && options.isReplayPreview);
     const openCount = Number((options && options.openFeedsCount) || 0);
@@ -906,7 +912,8 @@
     const read = strategies.filter((s) => !moneyUnknown(s));
     const totals = summarizeArenaTotals(read);
     const unknown = strategies.length > 0 && !read.length;
-    const some = read.length < strategies.length ? `. ${read.length} of ${strategies.length} strategies` : "";
+    const missing = strategies.length - read.length;
+    const some = missing ? `. ${read.length} of ${strategies.length} strategies` : "";
 
     $("overview-source-badge").hidden = !isReplayPreview;
     $("btn-clear-overview-replay").hidden = !isReplayPreview;
@@ -919,24 +926,23 @@
       $("leaderboard-meta").textContent = "Best result first";
     }
 
-    const settledEl = $("kpi-settled");
-    settledEl.textContent = unknown ? "—" : formatUsd1e8(totals.settled, true);
-    settledEl.dataset.sign = totals.settled > 0n ? "pos" : totals.settled < 0n ? "neg" : "zero";
+    showTotal($("kpi-settled"), totals.settled, true, missing);
     $("kpi-settled-note").textContent = isReplayPreview
       ? "Finished trades in this replay"
       : `Finished trades since each strategy last started or restarted itself${some}`;
     renderToday(isReplayPreview ? null : strategies);
 
-    $("kpi-pending").textContent = unknown ? "—" : formatUsd1e8(totals.pending, false);
+    showTotal($("kpi-pending"), totals.pending, false, missing);
+    if (unknown) for (const id of ["kpi-settled", "kpi-pending"]) $(id).textContent = "—";
     $("kpi-pending-note").textContent = unknown ? "Could not be read" : `Biggest drop so far ${formatUsd1e8(totals.maxDrawdown, false)}${strategies.length > 1 ? " (one strategy)" : ""}${some}`;
 
     $("kpi-fills").textContent = unknown ? "—" : `${totals.filledMarkets} / ${totals.attempts}`;
-    $("kpi-fills-note").textContent = unknown ? "Could not be read" : `${totals.fullFills} full · ${totals.partialFills} partial · ${totals.zeroFills} not filled`;
+    $("kpi-fills-note").textContent = unknown ? "Could not be read" : `${totals.fullFills} full · ${totals.partialFills} partial · ${totals.zeroFills} not filled${some}`;
 
     const decided = totals.wins + totals.losses;
     $("kpi-winrate").textContent =
       decided > 0 ? `${((totals.wins * 100) / decided).toFixed(1)}% (${totals.wins}–${totals.losses})` : "—";
-    $("kpi-winrate-note").textContent = `${unknown ? "" : `${formatUsd1e8(totals.fees, false)} fees · `}${openCount} of ${totalFeeds} feeds connected`;
+    $("kpi-winrate-note").textContent = `${unknown ? "" : `${formatUsd1e8(totals.fees, false)} fees · `}${openCount} of ${totalFeeds} feeds connected${some}`;
 
     $("nav-count-arena").textContent = String(strategies.length);
     renderArenaTableIfChanged(strategies, isReplayPreview);
@@ -949,8 +955,8 @@
     const day = Math.floor(nowMs / 86400000);
     const { net, known, total } = summarizeToday(strategies || [], state.daily, String(day));
     const shown = known > 0 || (strategies && total === 0);
-    value.textContent = shown ? formatUsd1e8(net, true) : "—";
-    value.dataset.sign = shown && net > 0n ? "pos" : shown && net < 0n ? "neg" : "zero";
+    showTotal(value, net, true, total - known);
+    if (!shown) value.textContent = "—";
     if (!strategies) note.textContent = "Not counted in a replay";
     else if (total === 0) note.textContent = "No trades yet";
     else if (known === 0) note.textContent = "No figure for today yet";

@@ -441,6 +441,7 @@ test("dashboard never shows zeros for money it could not read", async () => {
   let strategies = [unread];
   const { $, tick, settle } = openPage(async (url) => reply(200, url === "/api/status"
     ? { mode: "paper", runtime_state: "live_arena", scorecard: { strategies }, sources: { sources: [], markets: [] }, controls: {} }
+    : url === "/api/strategies/a/history" ? { run: { daily_risk: { utc_day: Math.floor(Date.now() / 86400000), settled_net: "100000000" } } }
     : { strategies: [], recordings: [] }));
   await settle();
   assert.equal($("run-state-title").textContent, "1 of 1 strategies could not be read", "it may well be trading");
@@ -449,8 +450,19 @@ test("dashboard never shows zeros for money it could not read", async () => {
   strategies = [good, unread];
   tick(2000);
   await settle();
-  assert.equal($("kpi-settled").textContent, "-$3.00");
-  assert.match($("kpi-settled-note").textContent, /1 of 2 strategies/);
+  // The one that could not be read may hold a trade or a loss, so no large figure stands alone.
+  assert.equal($("kpi-settled").textContent, "-$3.00 + 1 unknown");
+  assert.equal($("kpi-settled").dataset.sign, "neg");
+  assert.equal($("kpi-pending").textContent, "$0.00 + 1 unknown");
+  assert.equal($("kpi-today").textContent, "+$1.00 + 1 unknown");
+  assert.equal($("kpi-today").dataset.sign, "zero", "not green while a loss may be missing");
+  for (const id of ["kpi-settled-note", "kpi-today-note", "kpi-pending-note", "kpi-fills-note", "kpi-winrate-note"]) {
+    assert.match($(id).textContent, /1 of 2 strategies/, id);
+  }
+  strategies = [good, { ...unread, error: null, starting_balance_usd: "100.00" }];
+  tick(2000);
+  await settle();
+  assert.equal($("kpi-pending").textContent, "$0.00");
 });
 
 test("dashboard shows today's result from the engine's figure for the current UTC day", async () => {

@@ -3195,10 +3195,16 @@ async fn a_start_ends_only_when_a_stream_it_reads_is_blocked() {
                         } else if value["params"]["action"] == "indexlist" {
                             frames.push(brti_index_list(1, true));
                             if trouble == "index unreadable" {
-                                frames.push(r#"{"type":"cfbenchmarks_value","sid":3,"seq":2,"msg":{"index_id":"BRTI","data":"{\"id\":\"ETHUSD_RTI\",\"time\":2,\"value\":\"1\"}"}}"#.into());
+                                frames.extend((2..7).map(|seq| format!(
+                                    r#"{{"type":"cfbenchmarks_value","sid":3,"seq":{seq},"msg":{{"index_id":"BRTI","data":"{{\"id\":\"ETHUSD_RTI\",\"time\":2,\"value\":\"1\"}}"}}}}"#
+                                )));
                             }
                         }
                         for frame in frames {
+                            if frame.contains("ETHUSD_RTI") {
+                                // One read before its request is confirmed would be skipped.
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                            }
                             if socket.send(Message::Text(frame.into())).await.is_err() {
                                 return;
                             }

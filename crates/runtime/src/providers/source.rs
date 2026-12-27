@@ -3583,8 +3583,6 @@ async fn run_metadata(
                         )
                         .await
                     };
-                    // A market read as it closes can already show a status an open one never has.
-                    let closing = open > 0 && epoch_utc.saturating_add(open) - utc_now_ms()? < 2000;
                     let failed = match result {
                         Ok(discovered) => {
                             *metadata_validated = true;
@@ -3614,7 +3612,6 @@ async fn run_metadata(
                             | Failure::Deadline
                             | Failure::Stopped),
                         ) => Some(error),
-                        Err(Failure::Protocol) if closing => Some(Failure::Protocol),
                         Err(error) => {
                             use metten_engine::sources::Unavailable;
                             view.schedule_loss(ScheduleLoss {
@@ -3643,17 +3640,22 @@ async fn run_metadata(
                         }
                     };
                     // A stop is a newer revocation or shutdown, not a failed read: no line, no wait.
-                    if let Some(error) = failed
-                        && error != Failure::Stopped
-                        && !failure_logged
-                    {
-                        failure_logged = true;
-                        eprintln!(
-                            "{} market list not read ({error:?}); retrying every 2 s",
-                            transport.series().ticker
-                        );
+                    let line = match failed {
+                        None if failure_logged => Some("confirmed again".to_owned()),
+                        Some(error) if error != Failure::Stopped && !failure_logged => {
+                            Some(format!("not confirmed ({error:?}); retrying"))
+                        }
+                        _ => None,
+                    };
+                    if let Some(line) = line {
+                        failure_logged = failed.is_some();
+                        use std::io::Write;
+                        let at = utc_text(utc_now_ms()?);
+                        let series = transport.series().ticker;
+                        let _ = writeln!(std::io::stderr(), "{series} market at {at}: {line}");
                     }
-                    failure_logged &= failed.is_some();
+                    // shortcut: a fixed 2 s, about one read every 2 s per series while Kalshi is
+                    // closed, grow it if Kalshi limits us. Server errors back off on their own.
                     retry_at = failed.map(|error| {
                         let wait = if error == Failure::Stopped { 0 } else { 2 };
                         Instant::now() + Duration::from_secs(wait)

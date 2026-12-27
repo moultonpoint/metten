@@ -94,6 +94,22 @@ test("dashboard computes arena totals, chronological equity series, and strategy
   assert.equal(curve[1].equity, 100000000n);
   assert.equal(curve[2].equity, 50000000n);
 
+  // A sale before settlement is its own outcome and counts in the result and the fees.
+  const { realizedNet, totalFee, describeOutcome } = loadDashboardHelpers();
+  const exit = { rule_id: "stop_loss", price: "20000000", filled_quantity: "2", fee: "3", net: "-70" };
+  const sold = { reason: "exited", filled_quantity: "2", fee: "5", settled_net: null, exit };
+  assert.equal(realizedNet(sold), -70n);
+  assert.equal(totalFee(sold), 8n);
+  assert.equal(describeOutcome(sold), "exited · sold 2 of 2 at 20¢ (stop_loss)");
+  assert.equal(realizedNet({ ...sold, filled_quantity: "5", settled_net: "100" }), 30n);
+  const unsold = { ...sold, reason: "holding", exit: { ...exit, filled_quantity: "0", fee: "0", net: "0" } };
+  assert.equal(realizedNet(unsold), null);
+  assert.equal(describeOutcome(unsold), "holding · nothing sold (stop_loss)");
+  const settledOnly = { reason: "settled", fee: "5", settled_net: "100" };
+  assert.equal(describeOutcome(settledOnly), "settled");
+  assert.equal(realizedNet(settledOnly), 100n);
+  assert.equal(computeEquitySeries([sold, settledOnly]).at(-1).equity, 30n);
+
   const reversalJson = fs.readFileSync(path.resolve("examples/reversal-2tick.json"), "utf8");
   const bp = extractStrategyBlueprint(reversalJson);
   assert.equal(bp.checkpointCount, 2);
@@ -116,8 +132,8 @@ test("dashboard computes arena totals, chronological equity series, and strategy
   // Pause notice: only a saved pause is promised to outlast a restart
   assert.equal(pauseNotice(undefined), null);
   assert.equal(pauseNotice({ paused: false, pause_saved: true }), null);
-  assert.match(pauseNotice({ paused: true, pause_saved: true }).message, /even after a restart/);
-  assert.match(pauseNotice({ paused: true, pause_saved: false }).message, /NOT saved/);
+  assert.match(pauseNotice({ paused: true, pause_saved: true }).message, /even after a restart\. Exits can still sell/);
+  assert.match(pauseNotice({ paused: true, pause_saved: false }).message, /NOT saved.*Exits can still sell/);
 });
 
 test("dashboard assets self-host Inter, honor strict CSP, token discipline, focus precedence, and workbench controls", () => {

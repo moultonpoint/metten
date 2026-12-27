@@ -177,7 +177,7 @@
 
         <section class="kpi-strip" aria-label="Performance summary">
           <div class="kpi-cell">
-            <span class="kpi-label">Settled Net P&amp;L</span>
+            <span class="kpi-label">Realized Net P&amp;L</span>
             <span class="kpi-value" id="kpi-settled">$0.00</span>
             <span class="kpi-note" id="kpi-settled-note">Realized across closed markets</span>
           </div>
@@ -200,8 +200,8 @@
 
         <section class="panel" aria-label="Cumulative equity curve">
           <div class="panel-head">
-            <h2 class="panel-title" id="overview-chart-title">Cumulative Settled Equity Curve</h2>
-            <div class="panel-meta" id="overview-chart-meta">Exact fixed-point settled P&amp;L per market</div>
+            <h2 class="panel-title" id="overview-chart-title">Cumulative Realized Equity Curve</h2>
+            <div class="panel-meta" id="overview-chart-meta">Exact fixed-point realized P&amp;L per market</div>
           </div>
           <div class="chart-body" id="overview-chart-wrap">
             <div class="chart-empty">No settled trades recorded yet. Click <strong>Run Replay Benchmark</strong> above to plot settled equity across the bundled 5-market sample tape.</div>
@@ -213,7 +213,7 @@
             <h2 class="panel-title" id="leaderboard-title">Strategy Leaderboard</h2>
             <div class="panel-meta">
               <button type="button" class="btn btn--sm" id="btn-clear-overview-replay" hidden>Back to Workspace</button>
-              <span id="leaderboard-meta">Ranked by settled net P&amp;L</span>
+              <span id="leaderboard-meta">Ranked by realized net P&amp;L</span>
             </div>
           </div>
           <div class="table-scroll" tabindex="0" role="region" aria-label="Strategy leaderboard">
@@ -221,7 +221,7 @@
               <thead>
                 <tr>
                   <th scope="col">Strategy</th>
-                  <th scope="col" class="num">Settled P&amp;L</th>
+                  <th scope="col" class="num">Realized P&amp;L</th>
                   <th scope="col" class="num">Drawdown</th>
                   <th scope="col" class="num">Cash</th>
                   <th scope="col" class="num">Filled / Att</th>
@@ -353,7 +353,7 @@
               <h1 class="view-title">Market Journal</h1>
               <span class="badge badge--cobalt" id="badge-journal-origin" hidden>Replay</span>
             </div>
-            <p class="view-sub" id="journal-subtitle">Per-market entries, fill prices, fees, settlements, and skip reasons.</p>
+            <p class="view-sub" id="journal-subtitle">Per-market entries, fill prices, fees, early exits, settlements, and skip reasons.</p>
           </div>
 
           <div class="action-row">
@@ -392,7 +392,7 @@
                   <th scope="col" class="num">Attempt</th>
                   <th scope="col" class="num">Filled</th>
                   <th scope="col" class="num">Fee</th>
-                  <th scope="col" class="num">Settled Net</th>
+                  <th scope="col" class="num">Realized Net</th>
                 </tr>
               </thead>
               <tbody id="journal-tbody">

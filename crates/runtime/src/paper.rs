@@ -39,6 +39,8 @@ pub struct NativePaper {
     pub observe: Option<Observe>,
     /// Where the next explicit check's page of unsettled holdings starts.
     check_cursor: Option<String>,
+    /// When stopped runs were reopened to watch a holding's exits (`restart_allowed`).
+    reopened: Vec<Instant>,
 }
 struct Playback {
     run_id: i64,
@@ -101,6 +103,41 @@ impl NativePaper {
             thread::sleep(Duration::from_millis(2));
         }
         true
+    }
+    /// A restart or an engine error can leave a stopped run holding contracts in a market that is
+    /// still open. When its strategy has exits, that run plays again until the market closes or
+    /// they are sold, and never buys. `None` when there is nothing to watch, or not yet.
+    fn reopen(&mut self, engine: &Arc<Engine>, run: &RunSummary) -> Result<Option<Reply>, Failure> {
+        let rules = rules(engine, positive_id(&run.strategy_version_id)?)?;
+        let mut recent = self.reopened.clone();
+        if !run.pending_holdings
+            || rules.exit_bid().is_none()
+            || !restart_allowed(&mut recent, Instant::now())
+        {
+            return Ok(None);
+        }
+        // The feed may now read another series; that holding stays until its result.
+        let Some(frame) = self
+            .observe
+            .as_ref()
+            .and_then(|observe| observe(None))
+            .filter(|frame| frame.series == rules.series())
+        else {
+            return Ok(None);
+        };
+        let go: i64 = run.go_utc_ms.parse().map_err(|_| Failure::new("storage"))?;
+        let Ok(at) = u64::try_from(frame.read_utc - go) else {
+            return Ok(None);
+        };
+        let id = positive_id(&run.run_id)?;
+        let Ok(reply) = engine.paper_reopen(id, at) else {
+            return Ok(None);
+        };
+        self.reopened = recent;
+        self.playback = None;
+        self.begin(engine.clone(), &reply, None, None)?;
+        eprintln!("paper run {id} reopened: watching its holding's exits until the market closes");
+        Ok(Some(reply))
     }
     fn begin(
         &mut self,
@@ -398,14 +435,14 @@ pub fn dispatch(
             {
                 return Err(Failure::new("run_active"));
             }
+            let run = engine.paper_summary(run_id)?;
+            if let Some(reply) = state.reopen(&engine, &run)? {
+                return Ok(reply_value(reply));
+            }
             // Ask for one page of closed holdings' results and wait a bounded time for the reads;
             // a result that has not arrived stays pending for a later check, which reads the next
             // page.
-            let go: i64 = engine
-                .paper_summary(run_id)?
-                .go_utc_ms
-                .parse()
-                .map_err(|_| Failure::new("storage"))?;
+            let go: i64 = run.go_utc_ms.parse().map_err(|_| Failure::new("storage"))?;
             let deadline = Instant::now() + Duration::from_secs(8);
             let results = loop {
                 let at = u64::try_from(utc_now()? - go).map_err(|_| Failure::new("range"))?;
@@ -775,7 +812,8 @@ struct Sent {
     /// When the value was initialized: coverage starts no earlier (the binding's recovery).
     since: u64,
     lease: u64,
-    /// The execution book last sent for an ask; it renews with the price's lease.
+    /// The book last sent for an ask, or for a bid that exits sell at; it renews with the price's
+    /// lease.
     book: Option<Book>,
 }
 
@@ -786,6 +824,10 @@ struct Observed {
     go_utc: i64,
     series: &'static strategy::MarketSeries,
     requirements: Vec<strategy::SourceRequirement>,
+    /// The input whose bids the strategy's exits sell at.
+    exit_bid: Option<String>,
+    /// Reopened to watch one holding: every market it lists is already open.
+    resumed: bool,
     /// Rule window edges, ms after each market's open: evaluated there with no new evidence.
     deadlines: Vec<u64>,
     catalog: Vec<strategy::BindingDescriptor>,
@@ -1014,6 +1056,8 @@ impl Observed {
             go_utc: run.go_utc_ms.parse().map_err(|_| Failure::new("storage"))?,
             series: rules.series(),
             requirements: rules.source_requirements(),
+            exit_bid: rules.exit_bid().map(str::to_owned),
+            resumed: run.virtual_frontier_ms != "0",
             deadlines: rules.deadlines(),
             catalog: engine.paper_catalog(positive_id(&run.run_id)?)?,
             epoch_ms: 0,
@@ -1230,7 +1274,7 @@ impl Observed {
                 stop,
             )?;
             self.markets.push((m.ticker.clone(), open, None));
-            if at > open {
+            if at > open && !self.resumed {
                 // Metadata first heard after an opening cannot authorize it: the journal row
                 // stays `prepared`, so say why (issue #99).
                 eprintln!(
@@ -1760,7 +1804,9 @@ impl Observed {
                     value: Some(update),
                     valid_until_ms: Some(lease),
                 });
-                let book = if value.field == "buyable_ask" {
+                let book = if value.field == "buyable_ask"
+                    || self.exit_bid.as_ref() == Some(&requirement.input_id)
+                {
                     if let (
                         Some(side),
                         Some(market),
@@ -1848,10 +1894,10 @@ impl Driver {
             engine,
             context,
             bindings,
+            ordinal: summary.completed_ordinal.parse().unwrap_or(0),
+            virtual_ms: summary.virtual_frontier_ms.parse().unwrap_or(0),
             summary,
             scenario,
-            ordinal: 0,
-            virtual_ms: 0,
             #[cfg(test)]
             log: Vec::new(),
         }
@@ -5694,6 +5740,9 @@ mod tests {
             }
             fill.filter(|_| self.answer)
         }
+        fn sell(&mut self, order: &Order) -> Option<Fill> {
+            self.venue.sell(order).filter(|_| self.answer)
+        }
         fn lookup(&mut self, id: &str) -> Option<(Order, Fill)> {
             self.venue.lookup(id).filter(|_| self.answer)
         }
@@ -6324,6 +6373,86 @@ mod tests {
         assert!(ms(&second["go_utc_ms"]) < ms(&first_market["close_utc_ms"]));
         assert!(!bought("2").is_empty());
         assert!(!bought("2").contains(&ticker(0)), "{:?}", bought("2"));
+    }
+    /// `yes_at_most_50` that sells once its bid is 3 or more below what it paid.
+    fn with_a_stop_loss() -> String {
+        let bid = ask_input("held_bid", "selected_side").replace("buyable_ask", "bid");
+        let sell = compare("position_gain", "at_most", "-3", "contract_cents");
+        let exits = format!(r#"],"exits":[{{"id":"stop_loss","when":{sell}}}],"measurements":["#);
+        yes_at_most_50()
+            .replacen(r#"],"measurements":["#, &exits, 1)
+            .replacen(r#""inputs":["#, &format!(r#""inputs":[{bid},"#), 1)
+    }
+    /// A feed failure during the purchase stops a run that then holds a contract in a market still
+    /// open. The command reopens that run, whose stop-loss sells the contract at the bid, before
+    /// it starts the next run; the market's later result pays nothing.
+    #[test]
+    fn paper_run_reopens_a_stopped_runs_holding_and_its_exit_sells_it() {
+        let workspace = Workspace::new();
+        let (engine, observe) = losing(&workspace.0, 1, true, rolling(strategy::Side::Yes));
+        let (outcome, _, _) = headless(
+            &engine,
+            &workspace.0,
+            [&with_a_stop_loss(), RUN_SETTINGS],
+            observe,
+            |_| Ok(()),
+            None,
+            0,
+            |s| s["run"]["run_id"] == "2",
+        );
+        let report = outcome.unwrap();
+        let first = engine.as_ref().unwrap().paper_summary(1).unwrap();
+        assert_eq!(
+            (first.control_state.as_str(), first.pending_holdings),
+            ("stopped", false)
+        );
+        let (_, market) = markets(&report)
+            .into_iter()
+            .find(|(id, _)| id == "1")
+            .unwrap();
+        assert_eq!(market["source_market_id"], ticker(0));
+        assert_eq!(market["reason"], "exited");
+        assert!(market["settled_net"].is_null());
+        assert_eq!(market["exit"]["rule_id"], "stop_loss");
+        assert_eq!(market["exit"]["price"], "30000000");
+        // Bought at 35 with a 1.6 cent fee, sold at 30 with a 1.47 cent fee.
+        assert_eq!(market["exit"]["net"], "-8070000");
+        assert_eq!(first.cash, "9991930000");
+        // It carried on in the same open market; the next run starts with that money.
+        let second = &report["summary"]["run"];
+        assert_eq!(second["run_id"], "2");
+        assert_eq!(second["starting_balance"], first.cash);
+    }
+    /// A reopened run whose exit never fires ends at the close, and the result settles its holding.
+    #[test]
+    fn a_reopened_run_that_never_sells_ends_at_the_close_and_settles() {
+        let workspace = Workspace::new();
+        let (engine, observe) = losing(&workspace.0, 1, true, rolling(strategy::Side::Yes));
+        let text = with_a_stop_loss().replace("\"-3\"", "\"-30\"");
+        let (outcome, _, _) = headless(
+            &engine,
+            &workspace.0,
+            [&text, RUN_SETTINGS],
+            observe,
+            |_| Ok(()),
+            None,
+            0,
+            |s| s["run"]["run_id"] == "2",
+        );
+        let report = outcome.unwrap();
+        let (_, market) = markets(&report)
+            .into_iter()
+            .find(|(id, _)| id == "1")
+            .unwrap();
+        assert!(market.get("exit").is_none());
+        assert_eq!(market["settled_net"], "63400000");
+        let first = &report["earlier_runs"][0]["summary"]["run"];
+        assert_eq!(first["control_state"], "stopped");
+        let ms = |v: &Value| v.as_str().unwrap().parse::<i64>().unwrap();
+        assert_eq!(
+            ms(&first["go_utc_ms"]) + ms(&first["last_evaluated_through_ms"]),
+            ms(&market["close_utc_ms"])
+        );
     }
     /// A run that ends on a feed failure and then settles past its daily profit target, with
     /// `resume_next_day` true, restarts the same UTC day still stopped for that day, with the

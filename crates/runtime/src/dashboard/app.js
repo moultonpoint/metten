@@ -114,10 +114,38 @@
     };
   }
 
-  // Chronological cumulative settled equity curve points from MarketReceipt[]
+  // A sale before settlement, when any contracts were sold.
+  function soldExit(row) {
+    return row.exit && Number(row.exit.filled_quantity || 0) > 0 ? row.exit : null;
+  }
+
+  // Sale and settlement results together; null while nothing is realized.
+  function realizedNet(row) {
+    const exit = soldExit(row);
+    const settled = safeBigInt(row.settled_net);
+    const sold = exit ? safeBigInt(exit.net) : null;
+    return settled === null && sold === null ? null : (settled || 0n) + (sold || 0n);
+  }
+
+  function totalFee(row) {
+    const fee = safeBigInt(row.fee);
+    return fee === null ? null : fee + ((row.exit && safeBigInt(row.exit.fee)) || 0n);
+  }
+
+  // The reason, then what an exit rule sold, so a sale never reads as a settlement.
+  function describeOutcome(row) {
+    const reason = row.risk_block ? `${row.reason} (${row.risk_block})` : row.reason;
+    if (!row.exit) return reason;
+    const exit = soldExit(row);
+    return exit
+      ? `${reason} · sold ${exit.filled_quantity} of ${row.filled_quantity} at ${formatContractCents1e6(exit.price)} (${exit.rule_id})`
+      : `${reason} · nothing sold (${row.exit.rule_id})`;
+  }
+
+  // Chronological cumulative realized equity curve points from MarketReceipt[]
   function computeEquitySeries(markets) {
     const settled = (Array.isArray(markets) ? markets : [])
-      .filter((m) => safeBigInt(m.settled_net) !== null)
+      .filter((m) => realizedNet(m) !== null)
       .slice()
       .sort((a, b) => {
         const oa = Number(a.open_utc_ms || 0);
@@ -130,7 +158,7 @@
     const points = [{ label: "Start", delta: 0n, equity: 0n, side: null, price: null }];
     let running = 0n;
     for (const row of settled) {
-      const net = safeBigInt(row.settled_net) || 0n;
+      const net = realizedNet(row);
       running += net;
       points.push({
         label: row.source_market_id || "Market",
@@ -220,8 +248,8 @@
   function pauseNotice(controls) {
     if (!controls || !controls.paused) return null;
     return controls.pause_saved
-      ? { message: "Arena is paused: no strategy will buy until you press Resume, even after a restart.", tone: "warn" }
-      : { message: "Arena is paused, but the pause is NOT saved: strategies can buy again if Metten restarts. Press Pause All to retry.", tone: "loss" };
+      ? { message: "Arena is paused: no strategy will buy until you press Resume, even after a restart. Exits can still sell.", tone: "warn" }
+      : { message: "Arena is paused, but the pause is NOT saved: strategies can buy again if Metten restarts. Press Pause All to retry. Exits can still sell.", tone: "loss" };
   }
 
   function pauseSummary(controls) {
@@ -242,6 +270,9 @@
     formatContractCents1e6,
     summarizeArenaTotals,
     computeEquitySeries,
+    realizedNet,
+    totalFee,
+    describeOutcome,
     extractStrategyBlueprint,
     topSkipReason,
     classifySourceConnection,
@@ -485,7 +516,7 @@
       class: "equity-svg",
       viewBox: `0 0 ${W} ${H}`,
       role: "img",
-      "aria-label": `Cumulative settled P&L curve ending at ${formatUsd1e8(points[points.length - 1].equity, true)}`,
+      "aria-label": `Cumulative realized P&L curve ending at ${formatUsd1e8(points[points.length - 1].equity, true)}`,
     });
 
     // Horizontal hairlines
@@ -569,7 +600,7 @@
       $("leaderboard-meta").textContent = `${state.overviewReplayMeta.frames} frames · ${state.overviewReplayMeta.recordingPath}`;
     } else {
       $("leaderboard-title").textContent = "Strategy Leaderboard";
-      $("leaderboard-meta").textContent = "Ranked by settled net P&L";
+      $("leaderboard-meta").textContent = "Ranked by realized net P&L";
     }
 
     const settledEl = $("kpi-settled");
@@ -1032,8 +1063,7 @@
       const openedMs = Number(row.open_utc_ms || 0);
       tr.appendChild(el("td", null, openedMs > 0 ? dateTimeFormatter.format(new Date(openedMs)) : "—"));
 
-      const outcomeText = row.risk_block ? `${row.reason} (${row.risk_block})` : row.reason;
-      tr.appendChild(el("td", null, outcomeText));
+      tr.appendChild(el("td", null, describeOutcome(row)));
 
       const sideTd = el("td");
       if (row.side === "yes" || row.side === "no") {
@@ -1050,11 +1080,11 @@
         : row.attempt_count || "0";
       tr.appendChild(el("td", { class: "num" }, attemptLabel));
       tr.appendChild(el("td", { class: "num" }, row.filled_quantity || "0"));
-      tr.appendChild(el("td", { class: "num" }, formatEngineRaw1e8(row.fee, false)));
+      tr.appendChild(el("td", { class: "num" }, formatEngineRaw1e8(totalFee(row), false)));
 
-      const netBig = safeBigInt(row.settled_net);
+      const netBig = realizedNet(row);
       const netCls = netBig === null ? "num" : netBig > 0n ? "num num--pos" : netBig < 0n ? "num num--neg" : "num";
-      tr.appendChild(el("td", { class: netCls }, formatEngineRaw1e8(row.settled_net, true)));
+      tr.appendChild(el("td", { class: netCls }, formatEngineRaw1e8(netBig, true)));
       tbody.appendChild(tr);
     }
   }
@@ -1234,7 +1264,7 @@
       cell.appendChild(el("span", attrs, value));
       grid.appendChild(cell);
     };
-    add("Settled Net", formatUsd1e8(netVal, true), netVal > 0n ? "pos" : netVal < 0n ? "neg" : "");
+    add("Realized Net", formatUsd1e8(netVal, true), netVal > 0n ? "pos" : netVal < 0n ? "neg" : "");
     add("Max Drawdown", formatUsdString(r.max_drawdown_usd, false));
     add("Ending Cash", formatUsdString(r.ending_cash_usd, false));
     add("Filled / Attempts", `${r.markets_traded} / ${r.attempts}`);
@@ -1273,7 +1303,7 @@
     const table = el("table", { class: "data-table" });
     const thead = el("thead");
     const hr = el("tr");
-    for (const [label, cls] of [["Strategy", ""], ["Settled Net", "num"], ["Drawdown", "num"], ["Win Rate", "num"], ["", "num"]]) {
+    for (const [label, cls] of [["Strategy", ""], ["Realized Net", "num"], ["Drawdown", "num"], ["Win Rate", "num"], ["", "num"]]) {
       hr.appendChild(el("th", cls ? { class: cls } : null, label));
     }
     thead.appendChild(hr);

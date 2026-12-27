@@ -39,7 +39,7 @@ fn schema_three_migration_preserves_original_rows_and_is_transactional() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        9
+        10
     );
     assert_eq!(
         db.query_row("SELECT json FROM strategy_versions WHERE id=1", [], |r| {
@@ -148,7 +148,7 @@ fn failed_schema_four_migration_rolls_back_and_newer_workspace_refuses() {
         1
     );
     assert_eq!(db.query_row("SELECT count(*) FROM sqlite_schema WHERE name IN ('paper_runs','paper_markets','paper_attempts','paper_settlements')", [], |r|r.get::<_,i64>(0)).unwrap(),0);
-    db.execute_batch("PRAGMA user_version=10").unwrap();
+    db.execute_batch("PRAGMA user_version=11").unwrap();
     drop(db);
     assert!(Engine::open(&path).err().unwrap().contains("newer Metten"));
 }
@@ -204,6 +204,7 @@ fn schema_four_workspace(path: &std::path::Path) -> Vec<(i64, String, i64, i64, 
         "PRAGMA foreign_keys=ON; BEGIN;
         INSERT INTO paper_runs(run_id,start_uuid,strategy_version_id,format_revision,meaning_id,quantity,minimum_price,maximum_price,starting_balance,fee_model,simulation_model,scenario_revision,settlement_manifest,go_utc_ms,control_state,cash) VALUES(1,'00000000-0000-4000-8000-000000000001',STRATEGY_ID,2,'metten_rules_2',10,0,100000000,10000000000,'fee','controlled_best_ask_full_or_zero_v1','v1','[]',1000000,'stopped',10000000000),(2,'00000000-0000-4000-8000-000000000002',STRATEGY_ID,2,'metten_rules_2',101,0,100000000,10000000000,'fee','controlled_best_ask_full_or_zero_v1','v1','[]',1000000,'stopped',10000000000);
         INSERT INTO paper_markets(run_id,source_market_id,source_contract_id,series_id,open_utc_ms,close_utc_ms,close_day,participated,reason,summary) VALUES(1,'m1','c1','btc15m',0,900000,0,1,'confirmed_full_fill_pending_settlement','{}'),(2,'m2','c2','btc15m',0,900000,0,1,'insufficient_quantity','{}');
+        DROP VIEW paper_unconfirmed; DROP TRIGGER paper_attempt_after_exit; DROP TABLE paper_exits;
         DROP TABLE paper_venue_orders;
         ALTER TABLE paper_attempts RENAME TO current_attempts; DROP TRIGGER paper_attempt_fixed; DROP TRIGGER paper_attempt_objective;"
             .replace("STRATEGY_ID", &strategy_id)
@@ -248,7 +249,7 @@ fn schema_four_attempts_migrate_unchanged_and_reconcile() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        9
+        10
     );
     assert_eq!(db.query_row("SELECT count(*) FROM sqlite_schema WHERE name IN ('paper_attempts_v4','paper_one_dispatch')", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     // The migrated table enforces the finite objective: nothing beyond the filled 10.
@@ -350,6 +351,7 @@ fn schema_five_workspace(path: &std::path::Path) -> Vec<(i64, String, i64, i64, 
     let db = Connection::open(path).unwrap();
     db.execute_batch(
         &format!("PRAGMA foreign_keys=ON; BEGIN;
+        DROP VIEW paper_unconfirmed; DROP TRIGGER paper_attempt_after_exit; DROP TABLE paper_exits;
         DROP TABLE paper_venue_orders; DROP TRIGGER paper_attempt_fixed; DROP TRIGGER paper_attempt_objective;
         ALTER TABLE paper_attempts DROP COLUMN interrupted;
         {SCHEMA_FIVE_TRIGGERS}
@@ -397,7 +399,7 @@ fn schema_five_unmarked_intent_stays_uncertain_and_keeps_the_confirmed_partial()
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        9
+        10
     );
     let mut after = before.clone();
     after[1].1 = "unknown".into();

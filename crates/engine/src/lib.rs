@@ -576,7 +576,8 @@ impl Engine {
                 let mut paper_owner = paper::Owner::new();
                 for request in receiver {
                     if let Some((job, admitted_generation, completion)) = request.paper {
-                        let starting = matches!(&job, paper::Job::Start(..));
+                        let starting =
+                            matches!(&job, paper::Job::Start(..) | paper::Job::Reopen(..));
                         let resuming =
                             matches!(&job, paper::Job::Control(_, paper::Control::Resume));
                         let mut result =
@@ -888,6 +889,12 @@ impl Engine {
     fn fixture_live_funds(&self, run: i64, funds: paper::LiveFunds) -> Result<(), paper::Failure> {
         self.paper_job(paper::Job::FixtureFunds(run, funds), None)
             .map(|_| ())
+    }
+
+    /// Reopens the latest stopped observed paper run, only to watch the exits of a holding it left
+    /// in a market still open `at_ms` after its Go. `stopped_context` when it left none.
+    pub fn paper_reopen(&self, run: i64, at_ms: u64) -> Result<paper::Reply, paper::Failure> {
+        self.paper_job(paper::Job::Reopen(run, at_ms), None)
     }
 
     pub fn paper_input(&self, input: paper::Input) -> Result<paper::Reply, paper::Failure> {
@@ -1448,6 +1455,213 @@ mod tests {
                     },
                     "{series} live {is_live}"
                 );
+            }
+        }
+    }
+    const WITH_EXIT: &str = r#"{"format":2,"name":"Exit","inputs":[
+        {"id":"selected_side_ask","source":"kalshi","instrument":"current_contract","field":"buyable_ask","unit":"contract_cents","side":"selected_side"},
+        {"id":"selected_side_bid","source":"kalshi","instrument":"current_contract","field":"bid","unit":"contract_cents","side":"selected_side"}],
+        "purchase_options":[{"id":"buy","side":{"type":"fixed","side":"yes"},"when":{"type":"compare","left":{"reference":"selected_side_ask"},"comparison":"at_most","right":{"value":"40","unit":"contract_cents"}}}],
+        "exits":[{"id":"out","during":{"start_seconds":60,"end_seconds":900},"when":{"type":"compare","left":{"reference":"selected_side_bid"},"comparison":"at_least","right":{"value":"1","unit":"contract_cents"}}}]}"#;
+    fn exit_start(engine: &Engine) -> Start {
+        let mut start = learning_paper_start(engine);
+        let Ok(StrategyResponse::Saved { version }) = engine.strategies(StrategyRequest::Save {
+            json: WITH_EXIT.into(),
+            reviewed_json: WITH_EXIT.into(),
+        }) else {
+            panic!("exit strategy did not save");
+        };
+        start.strategy_version_id = version.id.parse().unwrap();
+        start.settings.limits = Some(DailyLimits {
+            maximum_loss: 100 * DOLLAR,
+            profit_target: None,
+            resume_next_day: false,
+        });
+        start.scenario_revision = paper::OBSERVED_REVISION.into();
+        start.markets.clear();
+        start.settlement_manifest.clear();
+        start.start_uuid.replace_range(35.., "2");
+        start
+    }
+    /// Issue #117: live exits need separate owner authorization, so such a strategy never goes
+    /// live, while the same start on paper is accepted.
+    #[test]
+    fn a_strategy_with_exits_never_starts_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path().join("paper.sqlite")).unwrap();
+        let start = exit_start(&engine);
+        assert_eq!(
+            engine.fixture_live_start(start.clone()).unwrap_err().code,
+            "unsupported_input"
+        );
+        assert!(engine.paper_latest().unwrap().is_none());
+        engine.paper_start(start).unwrap();
+    }
+    /// A Kalshi loss admitted between a sale's saved intent and its dispatch cancels the sale;
+    /// a Pause there does not.
+    #[test]
+    fn a_feed_loss_during_an_exit_fences_it_but_a_pause_does_not() {
+        for loss in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("paper.sqlite");
+            let engine = Arc::new(Engine::open(&path).unwrap());
+            let mut driver = Driver::from_start(&engine, exit_start(&engine));
+            let run = driver.context.run_id;
+            driver.source(
+                0,
+                src::SourceEvent::Connection {
+                    provider: src::Provider::Kalshi,
+                    token: driver.context.tokens[src::Stream::Book as usize],
+                    state: src::Connection::Open,
+                },
+            );
+            let token = driver.context.tokens[src::Stream::Metadata as usize];
+            driver.source(
+                0,
+                src::SourceEvent::RegisterMarket {
+                    token,
+                    descriptor: crate::strategy::MarketDescriptor {
+                        series_id: "btc15m".into(),
+                        market_id: "M".into(),
+                        contract_id: "C".into(),
+                        open_ms: 1000,
+                        close_ms: 901_000,
+                    },
+                    bindings: vec![],
+                    capabilities: vec![],
+                },
+            );
+            driver.source(
+                0,
+                src::SourceEvent::Metadata {
+                    token,
+                    market_id: "M".into(),
+                    verified: true,
+                },
+            );
+            let quotes = |driver: &Driver, at: u64, ask: Option<u64>| {
+                let quoted = driver
+                    .engine
+                    .paper_catalog(run)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|b| {
+                        matches!(
+                            b.scope,
+                            crate::strategy::BindingScope::Contract {
+                                side: rules::Side::Yes,
+                                ..
+                            }
+                        )
+                    })
+                    .filter(|b| ask.is_none() || b.input_id == "selected_side_ask")
+                    .map(|binding| {
+                        let value = price(match (ask, binding.input_id.as_str()) {
+                            (Some(_), _) => "40",
+                            (None, "selected_side_ask") => "60",
+                            _ => "38",
+                        });
+                        let book = Book {
+                            source_market_id: "M".into(),
+                            source_contract_id: "C".into(),
+                            side: rules::Side::Yes,
+                            binding_id: binding.binding_id,
+                            source_generation: 0,
+                            value_transaction: 0,
+                            observation_number: ask.unwrap_or(0),
+                            ask: value,
+                            available_millionths: 10_000_000,
+                            accepted_ms: at,
+                            valid_until_ms: 901_000,
+                        };
+                        let update = src::BindingUpdate {
+                            binding,
+                            unit: rules::RuleUnit::ContractCents,
+                            value: Some(match ask {
+                                Some(number) => src::ValueUpdate::Observation { number, value },
+                                None => src::ValueUpdate::Initialize(value),
+                            }),
+                            valid_until_ms: Some(901_000),
+                        };
+                        (update, book)
+                    });
+                let (updates, books) = quoted.unzip();
+                Payload::SourceBook {
+                    envelope: src::Envelope {
+                        clock: src::Clock {
+                            at_ms: at,
+                            receipt_ms: at,
+                            received_through_ms: at,
+                            completed_frontier_ms: driver
+                                .summary
+                                .last_evaluated_through_ms
+                                .parse()
+                                .unwrap(),
+                        },
+                        provider_identity: None,
+                        provider_time_utc: None,
+                        event: src::SourceEvent::Update {
+                            stream: src::Stream::Book,
+                            token: driver.context.tokens[src::Stream::Book as usize],
+                            updates,
+                            coverage: vec![],
+                        },
+                    },
+                    books,
+                }
+            };
+            let first = quotes(&driver, 0, None);
+            driver.input(0, first);
+            driver.source(
+                1000,
+                src::SourceEvent::Boundary {
+                    market_id: "M".into(),
+                },
+            );
+            let ask = quotes(&driver, 2000, Some(1));
+            driver.input(2000, ask);
+            let held = driver.summary.cash.clone();
+            assert_eq!(held, "9583200000");
+            let (entered, at_stop) = mpsc::channel();
+            let (resume, proceed) = mpsc::channel();
+            engine.paper_fence.lock().unwrap().dispatch_barrier = Some((entered, proceed));
+            let jump = Input {
+                context: driver.context,
+                ordinal: driver.ordinal + 1,
+                virtual_ms: 90_000,
+                payload: Payload::Advance,
+            };
+            let worker = engine.clone();
+            let jump = thread::spawn(move || worker.paper_input(jump));
+            // The sale's intent is committed; its dispatch marker is not.
+            at_stop.recv_timeout(Duration::from_secs(5)).unwrap();
+            if loss {
+                let loss = kalshi_loss(driver.context, driver.ordinal + 2, 90_000);
+                assert_eq!(engine.paper_input(loss).unwrap_err().code, "busy");
+            } else {
+                engine.fence_paper_control(run, Control::Pause).unwrap();
+            }
+            resume.send(()).unwrap();
+            if !loss {
+                at_stop.recv_timeout(Duration::from_secs(5)).unwrap();
+                resume.send(()).unwrap();
+            }
+            let reply = jump.join().unwrap().unwrap();
+            let sold = rusqlite::Connection::open(&path)
+                .unwrap()
+                .query_row(
+                    "SELECT state,(SELECT count(*) FROM paper_venue_orders WHERE action='sell') FROM paper_exits",
+                    [],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                )
+                .unwrap();
+            if loss {
+                assert_eq!(sold, ("canceled".into(), 0));
+                assert_eq!(reply.summary.cash, held);
+                assert!(reply.summary.pending_holdings);
+            } else {
+                assert_eq!(sold, ("full".into(), 1));
+                assert!(!reply.summary.pending_holdings);
             }
         }
     }

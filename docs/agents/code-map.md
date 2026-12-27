@@ -7,7 +7,7 @@ Use this map to find a change's entry point, boundaries, and existing tests.
 | Concern | Source | Tests & docs |
 | --- | --- | --- |
 | Strategy JSON grammar, validation, explanation, evaluator | [crates/engine/src/strategy.rs](../../crates/engine/src/strategy.rs) | [crates/engine/tests/strategy.rs](../../crates/engine/tests/strategy.rs); [strategy reference](../strategies/reference.md) |
-| Paper order lifecycle, partial fills, recovery, qualification | [crates/engine/src/paper.rs](../../crates/engine/src/paper.rs), [crates/engine/src/lib.rs](../../crates/engine/src/lib.rs) | `crates/engine/tests/{paper,observed,interruptions,recovery}.rs` |
+| Paper order lifecycle, partial fills, recovery, qualification | [crates/engine/src/paper.rs](../../crates/engine/src/paper.rs), [crates/engine/src/lib.rs](../../crates/engine/src/lib.rs) | `crates/engine/tests/{paper,observed,interruptions,recovery}.rs`; early sales in [crates/engine/tests/exits.rs](../../crates/engine/tests/exits.rs) |
 | SQLite persistence, WAL durability, migrations, daily risk | [crates/engine/src/storage.rs](../../crates/engine/src/storage.rs), [crates/engine/src/storage/risk.rs](../../crates/engine/src/storage/risk.rs) | `crates/engine/tests/{session,strategy_storage,paper_storage}.rs` |
 | Synchronous source state, freshness, coverage | [crates/engine/src/sources.rs](../../crates/engine/src/sources.rs) | [crates/engine/tests/sources.rs](../../crates/engine/tests/sources.rs) |
 | Live provider adapters (Kalshi, BRTI, Coinbase, Kraken) & transport | `crates/runtime/src/providers/{kalshi,kalshi_orders,coinbase,kraken,discovery,signing,transport,source,budget,memory,wire}.rs` | `crates/runtime/src/providers/tests.rs` and inline `kalshi_orders::tests` (V2 single-book `bid`/`ask` IOC schema, hard HTTP 400 refusal, training-wheels caps, lost-reply paginated reconciliation) |
@@ -25,6 +25,7 @@ Use this map to find a change's entry point, boundaries, and existing tests.
 
 - Series & assets: `MarketSeries` and `Asset`, the one table of supported Kalshi series; every provider name, window and saved series ID is looked up from it
 - Grammar & validation: `Document`, `Decimal`, `StrictJson`, `ValidatedStrategy`, `resolve_measurement`, `validate_option`
+- Exits: `ExitSpec`, `validate_exits`, `choose_exit`; `POSITION_GAIN` is the held side's bid less the average price paid
 - Explanation & history sizing: `explain`, `Requirements`, `history_bytes`
 - Evaluator & lifecycle: `RunContext`, `AdvanceBatch`, `EvidenceChange`, `Evaluator`, `SliceControl`, `SliceResult`
 - History & rolling series: `History`, `Series`, `Pending`
@@ -32,5 +33,6 @@ Use this map to find a change's entry point, boundaries, and existing tests.
 ## Connected boundaries
 
 - **Observed paper run:** `metten paper-run` → `ContainerSession::open` → `Engine::strategies(Save)` → `ContainerSession::connect_source` → `paper::paper_run_with_stop` → `NativePaper` / `Observed::step` → `Engine::paper_input` → SQLite WAL commit → `SIGTERM`/stop file → `ContainerSession::shutdown`.
+- **Selling before settlement:** `Evaluator::choose_exit` → `paper::Run::input` (`Leg::Exit`) → `Recorder::paper_exit_intent` → dispatch marker → `Venue::sell` → `paper_finish`, in table `paper_exits`. After a restart `NativePaper::reopen` → `Engine::paper_reopen` watches the stopped run's holding. `ledger::score_markets` and the dashboard's `realizedNet` add sales to settlements.
 - **Several series at once:** `SourceFeed` holds one isolated feed (connections, books, schedule, memory) per series, the arena one `FeedHub` per series, and each `Frame` and recorded line names its series; `paper::replay_observed_frames` keeps only the strategy's own.
 - **Kalshi metadata resilience:** `Kalshi::decode` (`crates/runtime/src/providers/kalshi.rs`) enforces outer envelope, `sid`, and `seq` continuity on `market_lifecycle_v2`, logs & ignores unknown informational event types as `Event::Heartbeat`, and bounds per-market trade dedup entries (`MAX_MARKET_TRADES`).

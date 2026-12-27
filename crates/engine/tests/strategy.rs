@@ -130,6 +130,7 @@ fn objective() -> ObjectiveView {
                 maximum: Decimal::parse("100").unwrap(),
             },
         },
+        position: None,
     }
 }
 fn batch(time: u64, number: u64, changes: Vec<EvidenceChange>) -> AdvanceBatch {
@@ -3601,6 +3602,7 @@ fn a_strategy_without_a_series_is_still_bitcoin_fifteen_minutes() {
         include_str!("../../../examples/learning.json"),
         include_str!("../../../examples/learning-tight-cap.json"),
         include_str!("../../../examples/reversal-2tick.json"),
+        include_str!("../../../examples/reversal-2tick-exits.json"),
         &asset_rule(None, "brti", "btc_usd", "usd_per_btc").to_string(),
     ] {
         let strategy = ValidatedStrategy::parse(text).unwrap();
@@ -3703,4 +3705,127 @@ fn an_unsupported_series_names_the_supported_ones() {
         );
         assert!(error.accepted_form.contains("KXETH15M, KXSOL15M, KXBTCD"));
     }
+}
+
+/// Issue #117: an exit sells at the held side's bid.
+fn exit_rule(exits: Value) -> Value {
+    let input = |id: &str, field: &str| json!({"id":id,"source":"kalshi","instrument":"current_contract","field":field,"unit":"contract_cents","side":"selected_side"});
+    json!({
+        "format": 2,
+        "name": "Exits",
+        "inputs": [input("ask", "buyable_ask"), input("held_bid", "bid")],
+        "purchase_options": [{
+            "id": "buy",
+            "during": {"start_seconds": 60, "end_seconds": 600},
+            "side": {"type": "fixed", "side": "yes"},
+            "when": compared("ask", "at_most", "40")
+        }],
+        "exits": exits
+    })
+}
+fn compared(reference: &str, comparison: &str, cents: &str) -> Value {
+    json!({"type":"compare","left":{"reference":reference},"comparison":comparison,"right":{"value":cents,"unit":"contract_cents"}})
+}
+
+#[test]
+fn exits_validate_and_explain_themselves_in_plain_english() {
+    let rule = exit_rule(json!([
+        {"id": "take_profit", "when": compared("position_gain", "at_least", "10")},
+        {"id": "stop_loss", "during": {"start_seconds": 0, "end_seconds": 840},
+         "when": compared("position_gain", "at_most", "-15")},
+        {"id": "faded", "when": {"type": "held_for", "duration_seconds": 5,
+         "condition": compared("held_bid", "less_than", "20")}}
+    ]));
+    let strategy = ValidatedStrategy::parse(&rule.to_string()).unwrap();
+    assert_eq!(strategy.exit_bid(), Some("held_bid"));
+    // Its rules are evaluated at every exit window's edges too.
+    assert_eq!(strategy.deadlines(), [0, 60_000, 600_000, 840_000, 900_000]);
+    for text in [
+        "Exit stop_loss: while holding a position, during [0, 840) seconds, sell all of it at the held side's bid when",
+        "position_gain is the held side's bid minus the average price paid, before fees",
+        "Pausing stops purchases, not exits.",
+    ] {
+        assert!(strategy.explanation().contains(text), "{text}");
+    }
+    // No exits, or an empty list, is a strategy that holds to settlement.
+    let mut held = rule.clone();
+    held["exits"] = json!([]);
+    let empty = ValidatedStrategy::parse(&held.to_string()).unwrap();
+    held.as_object_mut().unwrap().remove("exits");
+    let none = ValidatedStrategy::parse(&held.to_string()).unwrap();
+    assert_eq!((empty.exit_bid(), none.exit_bid()), (None, None));
+    assert_eq!(empty.explanation(), none.explanation());
+    assert!(!none.explanation().contains("\nExit"));
+}
+
+#[test]
+fn an_exit_that_cannot_sell_or_never_fires_is_refused() {
+    let gain = |comparison: &str, cents: &str| json!([{"id":"out","when":compared("position_gain", comparison, cents)}]);
+    // It has nothing to sell at: no bid, or only one side's.
+    for side in [None, Some("yes")] {
+        let mut rule = exit_rule(gain("at_least", "10"));
+        match side {
+            Some(side) => rule["inputs"][1]["side"] = side.into(),
+            None => rule["inputs"][1]["field"] = "last_trade".into(),
+        }
+        let error = rejection(&rule);
+        assert_eq!(
+            (error.path.as_str(), error.code),
+            ("$.exits", "exit_needs_bid")
+        );
+        assert!(error.message.contains("held side's bid"));
+    }
+    let flipped = |cents: &str, comparison: &str, reference: &str| {
+        json!([{"id":"out","when":{"type":"compare","left":{"value":cents,"unit":"contract_cents"},
+            "comparison":comparison,"right":{"reference":reference}}}])
+    };
+    // Prices no contract reaches, and windows closed before anything can be bought at 60 s.
+    let window = |start: u32, end: u32| {
+        json!([{"id":"out","during":{"start_seconds":start,"end_seconds":end},
+            "when":compared("position_gain", "at_least", "10")}])
+    };
+    for exits in [
+        gain("at_least", "100"),
+        gain("at_most", "-100"),
+        gain("less_than", "-99.999999"),
+        json!([{"id":"out","when":compared("held_bid", "greater_than", "100")}]),
+        // A bid of 0 never sells.
+        json!([{"id":"out","when":compared("held_bid", "at_most", "0")}]),
+        flipped("200", "at_most", "position_gain"),
+        flipped("0", "at_least", "held_bid"),
+        json!([{"id":"out","when":{"type":"all","conditions":[
+            compared("position_gain", "at_least", "10"), compared("held_bid", "less_than", "0")]}}]),
+        window(0, 60),
+    ] {
+        let error = rejection(&exit_rule(exits.clone()));
+        assert_eq!(
+            (error.path.as_str(), error.code),
+            ("$.exits[0]", "exit_never_fires"),
+            "{exits}"
+        );
+    }
+    for exits in [
+        gain("at_least", "99"),
+        gain("at_most", "-99"),
+        json!([{"id":"out","when":compared("held_bid", "at_most", "0.1")}]),
+        // The other side's ask can be 0.
+        json!([{"id":"out","when":compared("ask", "at_most", "0")}]),
+        flipped("10", "at_most", "position_gain"),
+        window(0, 61),
+    ] {
+        assert!(ValidatedStrategy::parse(&exit_rule(exits).to_string()).is_ok());
+    }
+    // A hold that cannot finish, a gain outside an exit, a taken name and an unknown field.
+    let mut hold = window(590, 600);
+    hold[0]["when"] = json!({"type":"held_for","duration_seconds":10,"condition":compared("held_bid", "at_least", "1")});
+    assert_eq!(rejection(&exit_rule(hold)).code, "unreachable_duration");
+    let mut outside = exit_rule(gain("at_least", "10"));
+    outside["purchase_options"][0]["when"] = compared("position_gain", "at_least", "10");
+    assert_eq!(rejection(&outside).code, "reference");
+    let mut taken = exit_rule(gain("at_least", "10"));
+    taken["exits"][0]["id"] = "buy".into();
+    assert_eq!(rejection(&taken).code, "reference");
+    let mut unknown = exit_rule(gain("at_least", "10"));
+    unknown["exits"][0]["quantity"] = "1".into();
+    assert_eq!(rejection(&unknown).code, "unknown");
 }

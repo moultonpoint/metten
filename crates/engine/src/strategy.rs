@@ -57,6 +57,10 @@ fn rule_error(path: &str, code: &'static str) -> RuleError {
             "unknown" => "This object contains an unsupported field.",
             "unknown_series" => "This Kalshi series is not supported.",
             "series_mismatch" => "This input belongs to a different asset than the strategy's series.",
+            "exit_needs_bid" => {
+                "An exit sells at the held side's bid, and this strategy has no input for it."
+            }
+            "exit_never_fires" => "This exit can never fire.",
             _ => "Rule is outside the supported contract.",
         },
         accepted_form: match code {
@@ -72,6 +76,12 @@ fn rule_error(path: &str, code: &'static str) -> RuleError {
             }
             "unknown" => {
                 "Remove unsupported fields; use only the documented fields for this object."
+            }
+            "exit_needs_bid" => {
+                "Add an input with source kalshi, instrument current_contract, field bid, unit contract_cents and side selected_side."
+            }
+            "exit_never_fires" => {
+                "End its window after a purchase option can open, and compare prices a contract can reach: 0 to 100 cents, or a position_gain between -100 and 100."
             }
             _ => "Use the format-2 contract at this field.",
         }.into(),
@@ -315,6 +325,9 @@ enum Selector {
         relation: RuleRelation,
     },
     UniqueSide,
+    /// Every exit's side: the one the open position holds. Not a selector an author writes.
+    #[serde(skip)]
+    HeldSide,
 }
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -345,6 +358,17 @@ struct OptionSpec {
     options: Option<Vec<OptionSpec>>,
     side: Option<Selector>,
 }
+/// Sells the whole position when `when` holds for the side it holds.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExitSpec {
+    id: String,
+    when: Predicate,
+    during: Interval,
+}
+/// What an exit compares for take-profit and stop-loss: the held side's bid minus the average
+/// price paid, before fees. Reserved only in a strategy that has exits.
+const POSITION_GAIN: &str = "position_gain";
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
@@ -359,6 +383,8 @@ struct Document {
     #[serde(default)]
     checkpoints: Vec<CheckpointSpec>,
     purchase_options: Vec<OptionSpec>,
+    #[serde(default)]
+    exits: Vec<ExitSpec>,
 }
 
 /// Exact six-place values. No binary floating point or feed rounding.
@@ -422,7 +448,7 @@ impl std::fmt::Display for Decimal {
         )
     }
 }
-fn divide_even(a: i128, b: i128) -> Option<i128> {
+pub(crate) fn divide_even(a: i128, b: i128) -> Option<i128> {
     fixed_work(1);
     let q = a.checked_div(b)?;
     let r = a.checked_rem(b)?;
@@ -592,6 +618,8 @@ pub struct ValidatedStrategy {
     numeric_info: std::collections::BTreeMap<String, NumericInfo>,
     requirements: Requirements,
     explanation: String,
+    /// The `bid` input exits sell at; only a strategy with exits has one.
+    exit_bid: Option<String>,
 }
 impl ValidatedStrategy {
     pub fn json(&self) -> &str {
@@ -609,7 +637,12 @@ impl ValidatedStrategy {
     pub fn requirements(&self) -> &Requirements {
         &self.requirements
     }
-    /// Every checkpoint and option window edge, in ms after market open: when a rule can change
+    /// The input whose quotes its exits sell at; `None` for a strategy that only holds to
+    /// settlement.
+    pub fn exit_bid(&self) -> Option<&str> {
+        self.exit_bid.as_deref()
+    }
+    /// Every checkpoint, option and exit window edge, in ms after market open: when a rule can change
     /// with time alone, so a driver evaluates there even with no new evidence.
     pub fn deadlines(&self) -> Vec<u64> {
         fn option(o: &OptionSpec, out: &mut Vec<u64>) {
@@ -624,6 +657,9 @@ impl ValidatedStrategy {
         }
         for o in &self.document.purchase_options {
             option(o, &mut out);
+        }
+        for e in &self.document.exits {
+            out.extend([e.during.start_seconds, e.during.end_seconds].map(|s| u64::from(s) * 1000));
         }
         out.sort_unstable();
         out.dedup();
@@ -728,6 +764,7 @@ impl ValidatedStrategy {
         };
         fill_during(value.get_mut("checkpoints"), series);
         fill_during(value.get_mut("purchase_options"), series);
+        fill_during(value.get_mut("exits"), series);
         let mut document: Document = serde_json::from_value(value).map_err(|_| err("malformed"))?;
         document.series = series;
         if document.format != 2 {
@@ -743,11 +780,15 @@ impl ValidatedStrategy {
             || document.inputs.len() > 32
             || document.measurements.len() > 64
             || document.checkpoints.len() > 32
+            || document.exits.len() > 32
             || document.purchase_options.is_empty()
         {
             return Err(err("resource_limit"));
         }
         let mut ids = BTreeSet::new();
+        if !document.exits.is_empty() {
+            ids.insert(POSITION_GAIN.into());
+        }
         for (i, input) in document.inputs.iter().enumerate() {
             let p = format!("$.inputs[{i}]");
             check_id(&input.id, &mut ids, &p)?;
@@ -876,8 +917,9 @@ impl ValidatedStrategy {
                 &mut leaves,
             )?;
         }
+        let mut first_entry = u64::MAX;
         for (i, o) in document.purchase_options.iter().enumerate() {
-            option_selector_reachability(
+            first_entry = first_entry.min(option_selector_reachability(
                 o,
                 series.window(),
                 &[],
@@ -885,8 +927,16 @@ impl ValidatedStrategy {
                 &document,
                 &resolved,
                 &cp_earliest,
-            )?;
+            )?);
         }
+        let exit_bid = validate_exits(
+            &document,
+            &resolved,
+            &cp_earliest,
+            first_entry,
+            &mut options,
+            &mut count,
+        )?;
         if count > 512 || leaves == 0 {
             return Err(err("resource_limit"));
         }
@@ -931,6 +981,10 @@ impl ValidatedStrategy {
                 }
             }
             numeric_info.insert(m.id.clone(), info);
+        }
+        if let Some(bid) = &exit_bid {
+            // It changes exactly when its bid does, once a position is held.
+            numeric_info.insert(POSITION_GAIN.into(), numeric_info[bid]);
         }
         let mut per_node_bytes = std::collections::BTreeMap::new();
         let mut shared_underlying_bytes = 0usize;
@@ -987,6 +1041,7 @@ impl ValidatedStrategy {
             numeric_info,
             requirements,
             explanation,
+            exit_bid,
         })
     }
 }
@@ -1480,13 +1535,14 @@ fn option_selector_reachability(
     d: &Document,
     resolved: &Resolved,
     cp: &std::collections::BTreeMap<String, u64>,
-) -> Result<(), RuleError> {
+) -> Result<u64, RuleError> {
     let window = interval(o.during, parent, d.series, path)?;
     let mut conditions = ancestors.to_vec();
     conditions.push((&o.when, window, path.into()));
+    let mut earliest = u64::MAX;
     if let Some(children) = &o.options {
         for (i, child) in children.iter().enumerate() {
-            option_selector_reachability(
+            earliest = earliest.min(option_selector_reachability(
                 child,
                 window,
                 &conditions,
@@ -1494,15 +1550,16 @@ fn option_selector_reachability(
                 d,
                 resolved,
                 cp,
-            )?;
+            )?);
         }
     } else {
         let side_ready = match &o.side {
             Some(Selector::CheckpointSide { checkpoint, .. }) => cp[checkpoint],
             _ => 0,
         };
+        earliest = side_ready;
         for (condition, own_window, p) in conditions {
-            predicate_bound(
+            earliest = earliest.max(predicate_bound(
                 condition,
                 d,
                 resolved,
@@ -1513,10 +1570,94 @@ fn option_selector_reachability(
                 0,
                 &mut 0,
                 &p,
-            )?;
+            )?);
         }
     }
-    Ok(())
+    Ok(earliest)
+}
+/// Checks every exit and returns the bid input they sell at. `first_entry` is the earliest, in ms
+/// after open, that any purchase option can qualify.
+fn validate_exits(
+    d: &Document,
+    r: &Resolved,
+    cp: &std::collections::BTreeMap<String, u64>,
+    first_entry: u64,
+    ids: &mut BTreeSet<String>,
+    count: &mut usize,
+) -> Result<Option<String>, RuleError> {
+    if d.exits.is_empty() {
+        return Ok(None);
+    }
+    let bid = d
+        .inputs
+        .iter()
+        .find(|i| i.field == "bid" && i.side.as_deref() == Some("selected_side"))
+        .ok_or_else(|| rule_error("$.exits", "exit_needs_bid"))?;
+    let mut resolved = r.clone();
+    resolved.insert(POSITION_GAIN.into(), (RuleUnit::ContractCents, 0, true));
+    for (i, e) in d.exits.iter().enumerate() {
+        let p = format!("$.exits[{i}]");
+        check_id(&e.id, ids, &p)?;
+        let window = interval(e.during, d.series.window(), d.series, &p)?;
+        let (start, end) = (
+            first_entry.max(u64::from(window.start_seconds) * 1000),
+            u64::from(window.end_seconds) * 1000,
+        );
+        if start >= end || !reachable(&e.when, d, &bid.id) {
+            return Err(rule_error(&p, "exit_never_fires"));
+        }
+        // An exit watches only a held position, so its holds and counts start no earlier.
+        predicate_bound(&e.when, d, &resolved, cp, start, end, true, 0, count, &p)?;
+    }
+    Ok(Some(bid.id.clone()))
+}
+/// False only when no contract price or gain can meet a comparison while `bid` could sell.
+fn reachable(c: &Predicate, d: &Document, bid: &str) -> bool {
+    let (left, comparison, right) = match c {
+        Predicate::Compare {
+            left,
+            comparison,
+            right,
+        } => (left, *comparison, right),
+        Predicate::CrossedBelow { left, right } => (left, ComparisonOp::LessThan, right),
+        Predicate::CrossedAbove { left, right } => (left, ComparisonOp::GreaterThan, right),
+        Predicate::All { conditions } => return conditions.iter().all(|c| reachable(c, d, bid)),
+        Predicate::Any { conditions } => return conditions.iter().any(|c| reachable(c, d, bid)),
+        Predicate::HeldFor { condition, .. } | Predicate::ConfirmedUpdates { condition, .. } => {
+            return reachable(condition, d, bid);
+        }
+        Predicate::CheckpointReached { .. } | Predicate::AfterCheckpointUpdate { .. } => {
+            return true;
+        }
+    };
+    // The lowest and highest value a side of the comparison can take when the exit fires.
+    let range = |v: &ValueSpec| match v {
+        ValueSpec::Literal { value, .. } => {
+            Decimal::parse(value).map_or((i128::MIN, i128::MAX), |v| (v.0, v.0))
+        }
+        // Nothing is bought at 0 cents or worth 100 before settlement.
+        ValueSpec::Reference { reference } if reference == POSITION_GAIN => {
+            (1 - 100 * SCALE, 100 * SCALE - 1)
+        }
+        // A bid of 0 never sells.
+        ValueSpec::Reference { reference } if reference == bid => (1, 100 * SCALE),
+        ValueSpec::Reference { reference } => {
+            let price = |i: &InputSpec| i.id == *reference && i.unit == RuleUnit::ContractCents;
+            if d.inputs.iter().any(price) {
+                (0, 100 * SCALE)
+            } else {
+                (i128::MIN, i128::MAX)
+            }
+        }
+    };
+    let ((left_low, left_high), (right_low, right_high)) = (range(left), range(right));
+    match comparison {
+        ComparisonOp::LessThan => left_low < right_high,
+        ComparisonOp::AtMost => left_low <= right_high,
+        ComparisonOp::EqualTo => left_low <= right_high && right_low <= left_high,
+        ComparisonOp::AtLeast => left_high >= right_low,
+        ComparisonOp::GreaterThan => left_high > right_low,
+    }
 }
 fn explain_value(v: &ValueSpec) -> String {
     match v {
@@ -1594,7 +1735,7 @@ fn explain_condition(c: &Predicate) -> String {
     }
 }
 fn explain_selector(s: &Selector) -> String {
-    match s {Selector::Fixed{side}=>format!("fixed {side:?}"),Selector::CheckpointSide{checkpoint,relation}=>format!("the {} side of {checkpoint}",if matches!(relation,RuleRelation::Same){"same"}else{"opposite"}),Selector::UniqueSide=>"exactly one qualifying side with the other false; both true is ambiguous and either unavailable prevents selection".into()}
+    match s {Selector::Fixed{side}=>format!("fixed {side:?}"),Selector::CheckpointSide{checkpoint,relation}=>format!("the {} side of {checkpoint}",if matches!(relation,RuleRelation::Same){"same"}else{"opposite"}),Selector::UniqueSide=>"exactly one qualifying side with the other false; both true is ambiguous and either unavailable prevents selection".into(),Selector::HeldSide=>"the held side".into()}
 }
 fn explain(d: &Document, r: &Requirements, series_declared: bool) -> String {
     let mut s = format!(
@@ -1682,6 +1823,18 @@ fn explain(d: &Document, r: &Requirements, series_declared: bool) -> String {
         }
     }
     options(&d.purchase_options, &mut s, 0);
+    for e in &d.exits {
+        s.push_str(&format!(
+            "Exit {}: while holding a position, during [{}, {}) seconds, sell all of it at the held side's bid when {}.\n",
+            e.id,
+            e.during.start_seconds,
+            e.during.end_seconds,
+            explain_condition(&e.when)
+        ));
+    }
+    if !d.exits.is_empty() {
+        s.push_str("Exits watch the held side from the moment a purchase is confirmed, so holds, counts and crossings start there. position_gain is the held side's bid minus the average price paid, before fees. The first true exit in array order wins, ahead of any purchase. It sells once into the bid size shown: whatever does not sell stays held to settlement, and only a sale that sells nothing is tried again, on a genuinely newer bid. Once a sale is tried, that market buys no more. Pausing stops purchases, not exits.\n");
+    }
     s.push_str("Intervals include start and exclude end; nested windows intersect. The first eligible leaf in depth-first array order wins. Missing evidence is unavailable only to dependent paths. Verified quiet coverage adds no observations, confirmations or crossings. Completed checkpoints survive gaps. Collect all required post-Go history, then wait for the next full market; collection becoming ready exactly at open waits for the following open. Market entry clears checkpoints and temporal/objective state while preserving that exact entering contract's history and compatible underlying history; another contract's history cannot substitute. Unknown/in-flight attempts block all purchases. Confirmed zero fill permits reselection; any fill locks the side and leaves only the original remaining quantity. Every candidate requires its current buyable ask, user price range and common safeguards. No trade is executed.\n");
     for (node, bytes) in &r.per_node_bytes {
         s.push_str(&format!("Calculation {node}: {bytes} history bytes per resolved market instance (including side expansion).\n"));
@@ -1899,6 +2052,12 @@ pub struct Safeguards {
     pub yes: PriceRange,
     pub no: PriceRange,
 }
+/// Contracts an exit may still sell, and the average price paid for them before fees.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Position {
+    pub quantity: u64,
+    pub entry_price: Decimal,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ObjectiveView {
     pub market_id: String,
@@ -1907,6 +2066,8 @@ pub struct ObjectiveView {
     pub locked_side: Option<Side>,
     pub attempt_state: AttemptState,
     pub safeguards: Safeguards,
+    /// Set only for a strategy with exits, while it holds contracts no exit has sold from.
+    pub position: Option<Position>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AskWitness {
@@ -1919,10 +2080,15 @@ pub struct AskWitness {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
     pub market_id: String,
+    /// The purchase option, or for a sale the exit, that qualified.
     pub option_id: String,
     pub side: Side,
+    /// Contracts left to buy, or to sell.
     pub remaining_quantity: u64,
+    /// The ask to buy at, or for a sale the bid to sell at.
     pub ask: AskWitness,
+    /// Whether this sells the position instead of buying.
+    pub exit: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckpointSnapshot {
@@ -2311,6 +2477,11 @@ fn condition_instances(document: &Document) -> usize {
             .iter()
             .map(|o| options(o, 0))
             .sum::<usize>()
+        + document
+            .exits
+            .iter()
+            .map(|e| nodes(&e.when) * sides(Some(&Selector::HeldSide)))
+            .sum::<usize>()
 }
 #[derive(Clone)]
 struct LeafNode {
@@ -2585,6 +2756,18 @@ fn condition_plans(strategy: &ValidatedStrategy) -> Vec<ConditionPlan> {
             &mut out,
         );
     }
+    // After every leaf plan: a plan index past the last leaf is an exit.
+    for e in &strategy.document.exits {
+        out.push(ConditionPlan {
+            checkpoint: None,
+            selector: Some(Selector::HeldSide),
+            nodes: vec![ConditionNode::new(
+                &e.when,
+                format!("exit.{}", e.id),
+                e.during,
+            )],
+        });
+    }
     out
 }
 #[derive(Default)]
@@ -2775,9 +2958,10 @@ heap_fields!(InputSpec: id, source, instrument, field, side);
 heap_fields!(MeasurementSpec: id, calculation);
 heap_fields!(CheckpointSpec: id, when, remember_side);
 heap_fields!(OptionSpec: id, when, options, side);
-heap_fields!(Document: name, inputs, measurements, checkpoints, purchase_options);
+heap_fields!(ExitSpec: id, when);
+heap_fields!(Document: name, inputs, measurements, checkpoints, purchase_options, exits);
 heap_fields!(Requirements: startup_ms, per_node_bytes, implicit_buyable_asks);
-heap_fields!(ValidatedStrategy: text, document, order, checkpoint_order, numeric_scopes, numeric_info, requirements, explanation);
+heap_fields!(ValidatedStrategy: text, document, order, checkpoint_order, numeric_scopes, numeric_info, requirements, explanation, exit_bid);
 heap_fields!(LeafNode: id, side);
 heap_fields!(LeafPlan: leaf, ancestors, path);
 heap_fields!(ConditionNode: steps, path);
@@ -3063,6 +3247,7 @@ impl Evaluator {
             .leaf_plans
             .iter()
             .map(|leaf| leaf.leaf.id.len())
+            .chain(self.strategy.document.exits.iter().map(|e| e.id.len()))
             .max()
             .unwrap_or(0);
         // Vec growth from an arbitrary admitted length can approach twice 128.
@@ -3167,6 +3352,25 @@ impl Evaluator {
         if self.ready_at.is_some() {
             self.ready_at = Some(frontier_ms);
         }
+        Ok(())
+    }
+    /// Enters a registered market that is already open, only to watch the exits of a position a
+    /// restarted run still holds. Checkpoints and history from before the restart are gone.
+    pub(crate) fn adopt(&mut self, market_id: &str) -> Result<(), EvidenceError> {
+        let frontier = i128::from(self.frontier);
+        let index = self
+            .context
+            .markets
+            .iter()
+            .position(|m| {
+                m.market_id == market_id
+                    && i128::from(m.open_ms) <= frontier
+                    && frontier < i128::from(m.close_ms)
+            })
+            .filter(|_| self.market.is_none() && self.pending.is_none())
+            .ok_or_else(|| evidence("incompatible_market"))?;
+        self.entered_markets |= 1u128 << index;
+        self.market = Some(market_id.into());
         Ok(())
     }
     pub fn begin(&mut self, batch: AdvanceBatch) -> Result<(), EvidenceError> {
@@ -3338,6 +3542,8 @@ impl Evaluator {
         {
             // Trusted fills remain binding even if pending evidence is later rejected.
             self.last_objective = Some(view.clone());
+            // A position just opened or changed: its exits need the next millisecond.
+            self.action_changed |= self.strategy.exit_bid.is_some();
             return Ok(None);
         }
         // Reserve the wrapper, objective-retention prologue and final publication
@@ -3712,13 +3918,15 @@ impl Evaluator {
                 p.final_evaluated |= matches!(event, ComputeEvent::Final);
                 p.compute_event = None;
                 p.compute_cursor = 0;
-                let may_purchase = yield_actions
+                let may_act = yield_actions
                     && self.frontier < p.batch.target_ms
                     && self.market.is_some()
-                    && objective.as_ref().is_some_and(|o| o.safeguards.allowed);
-                p.checking_action = may_purchase
+                    && objective
+                        .as_ref()
+                        .is_some_and(|o| o.safeguards.allowed || o.position.is_some());
+                p.checking_action = may_act
                     && (self.action_changed || matches!(event, ComputeEvent::Transaction(_)));
-                p.probe_window_edge = may_purchase && !p.checking_action;
+                p.probe_window_edge = may_act && !p.checking_action;
                 self.action_changed = false;
                 return Ok(None);
             }
@@ -4289,6 +4497,7 @@ impl Evaluator {
     }
     fn raw_state(&self, id: &str, market: Option<&str>, side: Side) -> Option<&RawState> {
         fixed_work(1);
+        let id = self.strategy.raw_input(id);
         self.raw.iter().inspect(inspect_entry).find(|r| {
             r.descriptor.input_id == id
                 && scope_market(&r.descriptor.scope).is_none_or(|m| Some(m) == market)
@@ -4352,7 +4561,13 @@ impl Evaluator {
                         s.current
                     }
                 } else {
-                    self.raw_value(reference, market, side, cell, batch)
+                    let raw = self.raw_value(reference, market, side, cell, batch)?;
+                    if self.strategy.is_gain(reference) {
+                        let position = self.last_objective.as_ref()?.position.as_ref()?;
+                        raw.checked_sub(position.entry_price.0)
+                    } else {
+                        Some(raw)
+                    }
                 }
             }
         }
@@ -4583,7 +4798,8 @@ impl Evaluator {
                         })
                         .is_some_and(|s| s.continuous)
                 } else {
-                    self.raw.iter().inspect(inspect_entry).find(|r|r.descriptor.input_id==*reference && scope_market(&r.descriptor.scope).is_none_or(|m|Some(m)==market) && (!selected || matches!(r.descriptor.scope,BindingScope::Contract{side:s,..} if s==side))).is_some_and(|r|r.covered_previous)
+                    let input = self.strategy.raw_input(reference);
+                    self.raw.iter().inspect(inspect_entry).find(|r|r.descriptor.input_id==input && scope_market(&r.descriptor.scope).is_none_or(|m|Some(m)==market) && (!selected || matches!(r.descriptor.scope,BindingScope::Contract{side:s,..} if s==side))).is_some_and(|r|r.covered_previous)
                 }
             }
         }
@@ -4837,6 +5053,10 @@ impl Evaluator {
                 })
             }
             Selector::UniqueSide => None,
+            Selector::HeldSide => {
+                let objective = self.last_objective.as_ref()?;
+                objective.position.as_ref().and(objective.locked_side)
+            }
         }
     }
     fn in_window(&self, w: Interval) -> bool {
@@ -5061,6 +5281,9 @@ impl Evaluator {
             && o.requested_quantity > 0
             && o.confirmed_quantity <= o.requested_quantity
             && ((o.confirmed_quantity > 0) == o.locked_side.is_some())
+            && o.position
+                .as_ref()
+                .is_none_or(|p| p.quantity > 0 && p.quantity <= o.confirmed_quantity)
             && self.last_objective.as_ref().is_none_or(|old| {
                 old.requested_quantity == o.requested_quantity
                     && !(matches!(
@@ -5113,6 +5336,16 @@ impl Evaluator {
                     out.publication
                         .leaves
                         .push(out.result.leaves.last().unwrap().clone());
+                    out.index += 1;
+                    return false;
+                }
+                let exits = &self.strategy.document.exits;
+                if let Some(exit) = exits.get(out.index - self.leaf_plans.len()) {
+                    if !out.result.candidate.as_ref().is_some_and(|c| c.exit)
+                        && let Some(sale) = self.choose_exit(exit, objective, admission)
+                    {
+                        out.result.candidate = Some(sale);
+                    }
                     out.index += 1;
                     return false;
                 }
@@ -5391,6 +5624,7 @@ impl Evaluator {
                                 observation_number: raw.number,
                                 valid_until_ms: raw.valid_until,
                             },
+                            exit: false,
                         }));
                     }
                 }
@@ -5405,6 +5639,54 @@ impl Evaluator {
             eligible,
             reason,
         });
+    }
+    /// The sale `exit` asks for now: the whole position, at the held side's current bid.
+    fn choose_exit(
+        &self,
+        exit: &ExitSpec,
+        objective: Option<&ObjectiveView>,
+        admission: &Admission,
+    ) -> Option<Box<Candidate>> {
+        fixed_work(1);
+        let objective = objective.filter(|o| {
+            self.objective_valid(o)
+                && !matches!(
+                    o.attempt_state,
+                    AttemptState::InFlight | AttemptState::Unknown
+                )
+        })?;
+        let (position, side) = objective.position.as_ref().zip(objective.locked_side)?;
+        tree_work(self.truths.len(), false);
+        let truth = self.truths.get(&(
+            format!("exit.{}", exit.id),
+            if side == Side::Yes { 0 } else { 1 },
+        ));
+        if truth != Some(&Truth::True)
+            || !self.in_window(exit.during)
+            || !matches!(admission, Admission::Allowed)
+        {
+            return None;
+        }
+        let bid = self.strategy.exit_bid.as_deref()?;
+        let raw = self
+            .raw_state(bid, self.market.as_deref(), side)
+            .filter(|raw| raw.valid_until > self.frontier)?;
+        // Selling for nothing is never better than holding to settlement.
+        let price = raw.value.filter(|bid| *bid > 0)?;
+        Some(Box::new(Candidate {
+            market_id: objective.market_id.clone(),
+            option_id: exit.id.clone(),
+            side,
+            remaining_quantity: position.quantity,
+            ask: AskWitness {
+                binding_id: raw.descriptor.binding_id,
+                price: Decimal(price),
+                value_transaction: raw.value_transaction,
+                observation_number: raw.number,
+                valid_until_ms: raw.valid_until,
+            },
+            exit: true,
+        }))
     }
 }
 fn scope_market(scope: &BindingScope) -> Option<&str> {
@@ -5461,6 +5743,16 @@ impl ValidatedStrategy {
                 <= MEMORY_LIMIT - RESERVE
     }
 
+    fn is_gain(&self, id: &str) -> bool {
+        self.exit_bid.is_some() && id == POSITION_GAIN
+    }
+    /// The input whose quotes a raw reference reads: a gain moves with its bid.
+    fn raw_input<'a>(&'a self, id: &'a str) -> &'a str {
+        match &self.exit_bid {
+            Some(bid) if id == POSITION_GAIN => bid,
+            _ => id,
+        }
+    }
     fn numeric_selected(&self, id: &str) -> bool {
         fixed_work(1);
         tree_work(self.numeric_info.len(), false);
@@ -5857,13 +6149,14 @@ fn validate_shape(v: &serde_json::Value, kind: &str, p: &str) -> Result<(), Rule
     let (required, optional): (&[&str], &[&str]) = match kind {
         "document" => (
             &["format", "name", "inputs", "purchase_options"],
-            &["series", "measurements", "checkpoints"],
+            &["series", "measurements", "checkpoints", "exits"],
         ),
         "input" => (&["id", "source", "instrument", "field", "unit"], &["side"]),
         "value" if object.contains_key("reference") => (&["reference"], &[]),
         "value" => (&["value", "unit"], &[]),
         "interval" => (&["start_seconds", "end_seconds"], &[]),
         "checkpoint" => (&["id", "when"], &["during", "remember_side"]),
+        "exit" => (&["id", "when"], &["during"]),
         "option" => (&["id", "when"], &["during", "options", "side"]),
         "selector" => match tag("type")? {
             "fixed" => (&["type", "side"], &[]),
@@ -5914,6 +6207,7 @@ fn validate_shape(v: &serde_json::Value, kind: &str, p: &str) -> Result<(), Rule
             "measurements" => Some(("measurement", true)),
             "checkpoints" => Some(("checkpoint", true)),
             "purchase_options" | "options" => Some(("option", true)),
+            "exits" => Some(("exit", true)),
             "conditions" => Some(("condition", true)),
             "when" | "condition" => Some(("condition", false)),
             "left" | "right" | "of" => Some(("value", false)),
@@ -6279,6 +6573,7 @@ mod controlled_failure_tests {
                                     maximum: Decimal(50 * SCALE),
                                 },
                             },
+                            position: None,
                         };
                         let mut actions = 0;
                         MAX_SLICE_WORK.with(|n| n.set(0));
@@ -6575,6 +6870,7 @@ mod controlled_failure_tests {
                     maximum: Decimal(100 * SCALE),
                 },
             },
+            position: None,
         };
         // Warm panic reporting's process/thread cache outside evaluator ownership.
         drop(std::panic::catch_unwind(|| {
@@ -7482,6 +7778,7 @@ mod controlled_failure_tests {
                     maximum: Decimal::parse("100").unwrap(),
                 },
             },
+            position: None,
         };
         let drain = |e: &mut Evaluator, o: &ObjectiveView| {
             for _ in 0..100_000 {
@@ -7786,6 +8083,7 @@ mod controlled_failure_tests {
                     maximum: Decimal::parse("100").unwrap(),
                 },
             },
+            position: None,
         };
         let drain = |e: &mut Evaluator| loop {
             match e.process_slice(SliceControl::Continue, Some(objective.clone())) {
@@ -8674,13 +8972,14 @@ mod controlled_failure_tests {
                 markets,
                 bindings,
             };
+            let has_exits = strategy.exit_bid().is_some();
             let mut eval = Evaluator::new(strategy, context).unwrap();
             eval.disable_quiet_skip = disable_skip;
             let range = PriceRange {
                 minimum: Decimal::parse("1").unwrap(),
                 maximum: Decimal::parse("99").unwrap(),
             };
-            let obj = ObjectiveView {
+            let mut obj = ObjectiveView {
                 market_id: "M1".into(),
                 requested_quantity: 1,
                 confirmed_quantity: 0,
@@ -8691,6 +8990,7 @@ mod controlled_failure_tests {
                     yes: range.clone(),
                     no: range,
                 },
+                position: None,
             };
             let cov = |end: u64| -> Vec<CoverageFact> {
                 (1..=if has_bid { 4 } else { 2 })
@@ -8785,15 +9085,35 @@ mod controlled_failure_tests {
             let mut slices = 0usize;
             loop {
                 slices += 1;
-                match eval.process_slice_until_actionable(SliceControl::Continue, Some(obj.clone()))
+                let complete = match eval
+                    .process_slice_until_actionable(SliceControl::Continue, Some(obj.clone()))
                 {
-                    SliceResult::Pending { .. } => {}
-                    SliceResult::Actionable(d) => decisions.push(d),
+                    SliceResult::Pending { .. } => continue,
+                    SliceResult::Actionable(d) => {
+                        decisions.push(d);
+                        false
+                    }
                     SliceResult::Complete(d) => {
                         decisions.push(d);
-                        break;
+                        true
                     }
                     other => panic!("unexpected slice result: {other:?}"),
+                };
+                // Fill each order at once, as the engine's records would show it.
+                if let Some(order) = decisions.last().unwrap().candidate.as_ref()
+                    && has_exits
+                {
+                    obj.confirmed_quantity = 1;
+                    obj.locked_side = Some(order.side);
+                    obj.attempt_state = AttemptState::Finished;
+                    obj.safeguards.allowed = false;
+                    obj.position = (!order.exit).then_some(Position {
+                        quantity: 1,
+                        entry_price: order.ask.price,
+                    });
+                }
+                if complete {
+                    break;
                 }
             }
             let state = format!("{:?} {:?}", eval.raw, eval.continuities);
@@ -8819,6 +9139,65 @@ mod controlled_failure_tests {
                 "expected >{min_ratio}x fewer slices (fast={fast_slices}, oracle={oracle_slices})"
             );
         }
+
+        // An open position with an exit is never skipped over: bought at 30 at 11 s, its bid is
+        // 28, then 50 at 45 s and 52 at 62 s, and 125 s is past the end.
+        let gain = |least: &str| {
+            format!(
+                r#"{{"type":"compare","left":{{"reference":"position_gain"}},"comparison":"at_least","right":{{"value":"{least}","unit":"contract_cents"}}}}"#
+            )
+        };
+        let any_bid = r#"{"type":"compare","left":{"reference":"selected_side_bid"},"comparison":"at_least","right":{"value":"1","unit":"contract_cents"}}"#;
+        let cases: [(String, [u32; 2], Option<u64>); 5] = [
+            (gain("20"), [0, 900], Some(45_000)),
+            // Time alone fires it, at its window's first millisecond.
+            (any_bid.into(), [50, 60], Some(51_000)),
+            (
+                format!(
+                    r#"{{"type":"held_for","duration_seconds":3,"condition":{}}}"#,
+                    gain("20")
+                ),
+                [0, 900],
+                Some(48_000),
+            ),
+            (gain("22"), [0, 900], Some(62_000)),
+            (gain("23"), [0, 900], None),
+        ];
+        let check = |(when, during, sold_at): (String, [u32; 2], Option<u64>)| {
+            let input = |id: &str, field: &str| {
+                format!(
+                    r#"{{"id":"{id}","source":"kalshi","instrument":"current_contract","field":"{field}","unit":"contract_cents","side":"selected_side"}}"#
+                )
+            };
+            let json = format!(
+                r#"{{"format":2,"name":"Exit","inputs":[{},{}],"purchase_options":[{{"id":"buy","during":{{"start_seconds":10,"end_seconds":60}},"side":{{"type":"fixed","side":"yes"}},"when":{{"type":"compare","left":{{"reference":"ask"}},"comparison":"at_most","right":{{"value":"35","unit":"contract_cents"}}}}}}],"exits":[{{"id":"out","during":{{"start_seconds":{},"end_seconds":{}}},"when":{when}}}]}}"#,
+                input("ask", "buyable_ask"),
+                input("selected_side_bid", "bid"),
+                during[0],
+                during[1]
+            );
+            let (oracle, oracle_slices) = make_run(&json, true);
+            let (fast, fast_slices) = make_run(&json, false);
+            assert_eq!(fast, oracle, "{when} {during:?}");
+            let orders = |exit: bool| {
+                fast.0
+                    .iter()
+                    .filter(|d| d.candidate.as_ref().is_some_and(|c| c.exit == exit))
+                    .map(|d| d.evaluated_through_ms)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(orders(false).len(), 1);
+            assert_eq!(orders(true), Vec::from_iter(sold_at), "{when} {during:?}");
+            assert!(
+                fast_slices * 2 < oracle_slices,
+                "{fast_slices} {oracle_slices}"
+            );
+        };
+        std::thread::scope(|scope| {
+            for case in cases {
+                scope.spawn(move || check(case));
+            }
+        });
     }
 }
 
@@ -8937,7 +9316,10 @@ impl Evaluator {
         let Some(plan) = self.condition_plans.get(out.witness_plan) else {
             return true;
         };
-        let Some(node) = plan.nodes.get(out.witness_node) else {
+        // An exit explains nothing until a position is held.
+        let idle = matches!(plan.selector, Some(Selector::HeldSide))
+            && self.selected(&Selector::HeldSide).is_none();
+        let Some(node) = plan.nodes.get(out.witness_node).filter(|_| !idle) else {
             out.witness_plan += 1;
             out.witness_node = 0;
             out.witness_step = 0;
@@ -9115,16 +9497,11 @@ impl Evaluator {
             root_path: node.path.clone(),
             root_kind: kind(root),
             root_status: status(root_truth),
-            option_id: if plan.checkpoint.is_none() {
-                Some(
-                    self.leaf_plans[plan_index - self.strategy.document.checkpoints.len()]
-                        .leaf
-                        .id
-                        .clone(),
-                )
-            } else {
-                None
-            },
+            // None for an exit too: its path names it.
+            option_id: plan_index
+                .checked_sub(self.strategy.document.checkpoints.len())
+                .and_then(|leaf| self.leaf_plans.get(leaf))
+                .map(|plan| plan.leaf.id.clone()),
             checkpoint_id,
             side,
             kind: kind(predicate),

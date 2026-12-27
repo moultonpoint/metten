@@ -19,8 +19,9 @@ Top-level fields are exactly:
 | `measurements` | Optional array, default empty, at most 64 named calculations. |
 | `checkpoints` | Optional array, default empty, at most 32 checkpoint definitions. |
 | `purchase_options` | Required nonempty ordered array of option nodes; at least one purchase leaf overall. |
+| `exits` | Optional ordered array, default empty, at most 32 rules that sell a position before settlement; see [Exits](#exits). |
 
-Identifiers use `[a-z][a-z0-9_]{0,63}`. Input, measurement and checkpoint ids share one namespace; option ids are unique in their own namespace. Names are case-sensitive. Forward references are allowed; unknown references and dependency cycles are rejected with the reference path. Checkpoint dependency order follows references, not author array order. No checkpoint may depend on a purchase result. Nodes, references and collection arrays must obey the support profile below.
+Identifiers use `[a-z][a-z0-9_]{0,63}`. Input, measurement and checkpoint ids share one namespace; option and exit ids share a second one. `position_gain` is reserved in a strategy that has exits. Names are case-sensitive. Forward references are allowed; unknown references and dependency cycles are rejected with the reference path. Checkpoint dependency order follows references, not author array order. No checkpoint may depend on a purchase result. Nodes, references and collection arrays must obey the support profile below.
 
 **Input objects.** Common fields are required `id`, `source`, `instrument`, `field`, `unit`. Only contract fields additionally require `side`, one of `yes`, `no`, `selected_side`. A `selected_side` input is evaluated for the side being considered by that condition/option; it is not a global mutable binding. The engine accounts for required data for both sides when selection can use either. No other fields are accepted.
 
@@ -87,6 +88,30 @@ Each checkpoint requires `id`, `when`, and may have `during`, `remember_side`. W
 Each option node requires `id`, `when`, and optionally `during`. It then has exactly one of `options` (nonempty ordered child nodes) or `side` (a selector, making it a purchase leaf). Evaluate groups and their leaf together for the leaf's candidate side; `unique_side` tests the full ancestor-and-leaf condition. The first eligible leaf in depth-first array order wins after common objective restrictions. Unavailable preferred branches do not globally block independent alternatives. No “used option” flag exists. Prior attempts and fills are engine-owned constraints, not strategy fields.
 
 A `during` object has exactly required `start_seconds` and `end_seconds`, integers with `0 <= start < end <= 900` (3600 for an hourly series); omitted means the whole market, `[0,900)` for a 15-minute series. Seconds are elapsed from the identified market open. End is an exclusive deadline. Nested intervals intersect; reject empty intersections. A checkpoint can be used after its own observation interval ends. Temporal tracking for a node begins no earlier than its effective interval; a pre-window duration/confirmation cannot prequalify it. Historical measurements still use their declared trailing data. Evaluate the expiry/boundary before same-time eligibility, so no event at close or exactly at an end can authorize a purchase. These boundaries come from the declared series.
+
+### Exits
+
+Without `exits`, every position is held to settlement. Each exit has exactly `id`, `when` and optionally `during`, with the same conditions, inputs, measurements and windows as a purchase option and no side: it always reads the side the position holds. Take-profit and stop-loss compare the reserved reference `position_gain`, the held side's `bid` minus the average price paid, in `contract_cents` before fees:
+
+```json
+"exits": [
+  { "id": "take_profit",
+    "when": { "type": "compare", "left": { "reference": "position_gain" }, "comparison": "at_least",
+              "right": { "value": "10", "unit": "contract_cents" } } },
+  { "id": "stop_loss", "during": { "start_seconds": 0, "end_seconds": 840 },
+    "when": { "type": "compare", "left": { "reference": "position_gain" }, "comparison": "at_most",
+              "right": { "value": "-15", "unit": "contract_cents" } } }
+]
+```
+
+[The exits example](../../examples/reversal-2tick-exits.json) is the BTC reversal strategy with a take-profit, a stop-loss and a rule-based exit added.
+
+- **Price.** An exit needs a `kalshi` `current_contract` `bid` input with side `selected_side`, because that bid is what a sale gets. Without one the file is rejected with `exit_needs_bid`. An exit that no contract price or gain can meet, or whose window closes before anything can be bought, is rejected with `exit_never_fires`. A bid of 0 never sells.
+- **When.** Exits watch only while a position is held, so holds, counts and crossings start at the confirmed purchase. The first true exit in array order wins, ahead of any purchase.
+- **How much.** An exit sells the whole position as one immediate-or-cancel order against the bid size shown. What does not sell is held to settlement and is not offered again. A sale that sells nothing is tried again only on a newer bid observation, at most 4096 times a market. Once any sale is tried, that market buys nothing more.
+- **Pause.** A pause, including a daily limit's, stops purchases but not exits, so it never traps a losing position. A lost feed or an unverified market does hold exits, until fresh evidence arrives.
+- **Restart.** If a run stops while its market is still open, `paper-run` and the arena reopen that run to watch its exits until it sells or the market closes; it never buys. Checkpoints and measurement history from before the restart are gone, so an exit that reads them may not fire again, while one that compares only current prices works at once. A restart with a strategy of another series leaves the position to settlement.
+- **Paper only.** The engine refuses a live start for a strategy with exits (`unsupported_input`).
 
 **Reachability of market-local durations.**
 
@@ -168,7 +193,7 @@ Under ordinary evaluator startup, all required histories across all alternatives
 
 Observed-data paper uses the owner-approved [within-market waiting policy](paper.md#run-on-observed-market-data): monitor a verified exact full opening while required inputs or history are pending, then evaluate within that same market once ready. It never infers missed checkpoints, extends deadlines or enters a missed opening. Pointwise arithmetic unavailability remains local to its dependent rule; it does not block an independent eligible alternative.
 
-Every candidate additionally needs a current buyable ask, permitted user price, funds/limits/recording and common admission safeguards. Unknown or in-flight attempts block all purchasing. Confirmed zero fill allows reselection; any confirmed fill locks the side and leaves only the original remaining quantity. The JSON cannot override these controls. Controlled candidates are not submitted orders, paper qualification or live fills.
+Every candidate additionally needs a current buyable ask, permitted user price, funds/limits/recording and common admission safeguards. Unknown or in-flight attempts block all purchasing. Confirmed zero fill allows reselection; any confirmed fill locks the side and leaves only the original remaining quantity, until an exit is tried. The JSON cannot override these controls. Controlled candidates are not submitted orders, paper qualification or live fills.
 
 ## Local versions and finite errors
 
@@ -178,7 +203,7 @@ Versions are newest first. More versions pages at most 50 complete summaries and
 
 Supported means the rules are understood, not live-qualified. `legacy_read_only` preserves original legacy JSON and only an explanation actually stored at the time. `unsupported` preserves inspection without promising execution of future meanings. `invalid_record` reports inconsistent stored data without repair. Missing historical names remain unknown. New format-2 versions require fixed meaning `metten_rules_2` and matching validated metadata. Conversion requires a newly valid file and explicit save. The in-progress controlled-paper implementation uses storage revision 4, migrating prior rows without rewriting them; older apps refuse the newer workspace. There is no silent converter or permanent promise to execute every historical evaluator.
 
-Rule errors contain `path`, `code`, `message`, `accepted_form`. Fix the reported field and preview again. Parsing may stop at the first error; the interface caps rule-error responses at 20 with a truncation flag. Codes include `malformed`, `duplicate`, `unknown`, `unsupported_format`, `unsupported_binding`, `unsupported_operation`, `reference`, `cycle`, `incompatible_units`, `range`, `interval`, `unreachable_duration`, `unbound_side`, `resource_limit`. Runtime values may report `zero_denominator`, `numeric_range_exceeded` or `unavailable`. Messages are finite and do not echo submitted values.
+Rule errors contain `path`, `code`, `message`, `accepted_form`. Fix the reported field and preview again. Parsing may stop at the first error; the interface caps rule-error responses at 20 with a truncation flag. Codes include `malformed`, `duplicate`, `unknown`, `unsupported_format`, `unsupported_binding`, `unsupported_operation`, `reference`, `cycle`, `incompatible_units`, `range`, `interval`, `unreachable_duration`, `exit_needs_bid`, `exit_never_fires`, `unbound_side`, `resource_limit`. Runtime values may report `zero_denominator`, `numeric_range_exceeded` or `unavailable`. Messages are finite and do not echo submitted values.
 
 Local action errors include `invalid_request`, `busy`, `quitting`, `not_reviewed`, `not_found`, `resource_limit`, `storage`. Refresh after a missing version; preview after editing; wait for Busy/quitting; inspect versions before repeating an uncertain storage/save action. A too-large response does not delete history. No raw database/framework diagnostics or submitted content should appear in errors.
 

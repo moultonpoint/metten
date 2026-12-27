@@ -1419,10 +1419,25 @@ mod tests {
             })
             .into()
     }
+    /// `asks` with the bids the same book shows: each side's bid is 100 less the other's ask.
+    fn quotes(ticker: &str, yes: &str, no: &str, quantity: &str) -> Vec<FrameValue> {
+        let mut values = asks(ticker, yes, no, quantity);
+        for (side, price) in [(Side::Yes, no), (Side::No, yes)] {
+            let bid = (100 - price.parse::<i64>().unwrap()).to_string();
+            values.extend(
+                asks(ticker, &bid, &bid, quantity)
+                    .into_iter()
+                    .filter_map(|v| {
+                        (v.side == Some(side)).then_some(FrameValue { field: "bid", ..v })
+                    }),
+            );
+        }
+        values
+    }
 
     /// One series' feed holding one market: asks of 55/45 before `open_utc`, `opened` (YES, NO)
-    /// half a second after it, then `winner` once the market has closed. It stays before the
-    /// opening until `run_script` starts it by moving `phase` off zero.
+    /// half a second after it, 60/42 a second later, then `winner` once the market has closed. It
+    /// stays before the opening until `run_script` starts it by moving `phase` off zero.
     fn scripted_market(
         series: &'static MarketSeries,
         ticker: &'static str,
@@ -1446,6 +1461,7 @@ mod tests {
                 0 => base_utc,
                 1..=4 => base_utc + 1_000,
                 5 => open_utc + 500,
+                6 => open_utc + 1_500,
                 _ => close_utc + 2_000,
             };
             let mut frame = Frame {
@@ -1467,14 +1483,19 @@ mod tests {
             frame.heard_utc[Stream::Book as usize] = Some(t);
             match step {
                 0..=4 => {
-                    frame.seeds = vec![(t, Stream::Book as usize, asks(ticker, "55", "45", "20"))];
+                    frame.seeds =
+                        vec![(t, Stream::Book as usize, quotes(ticker, "55", "45", "20"))];
                 }
                 5 => {
                     frame.changes = vec![(
                         t,
                         Stream::Book as usize,
-                        asks(ticker, opened.0, opened.1, "10"),
+                        quotes(ticker, opened.0, opened.1, "10"),
                     )];
+                }
+                6 => {
+                    frame.changes =
+                        vec![(t, Stream::Book as usize, quotes(ticker, "60", "42", "10"))];
                 }
                 _ => {
                     frame.results = vec![(ticker.into(), winner, close_utc, close_utc + 1_000)];
@@ -1576,6 +1597,23 @@ mod tests {
                 }
             }]
         });
+        // The first strategy again, selling at a profit before the market settles.
+        let mut strat_c = strat_a.clone();
+        strat_c["name"] = "Replay Parity Seller".into();
+        let mut bid = strat_a["inputs"][0].clone();
+        bid["id"] = "bid".into();
+        bid["field"] = "bid".into();
+        strat_c["inputs"].as_array_mut().unwrap().push(bid);
+        strat_c["exits"] = json!([{
+            "id": "take_profit",
+            "when": {
+                "type": "compare",
+                "left": { "reference": "position_gain" },
+                "comparison": "at_least",
+                "right": { "value": "20", "unit": "contract_cents" }
+            }
+        }]);
+        fs::write(strats_dir.join("03-seller.json"), strat_c.to_string()).unwrap();
         fs::write(
             strats_dir.join("01-buyer.json"),
             serde_json::to_string(&strat_a).unwrap(),
@@ -1618,7 +1656,7 @@ mod tests {
             Some(recorder.frame_sink()),
             Arc::new(|_| None),
             None,
-            Some(run_script(vec![phase], 1)),
+            Some(run_script(vec![phase], 2)),
         )
         .unwrap();
 
@@ -1628,7 +1666,79 @@ mod tests {
         // Now deterministically replay the recorded stream against the SAME strategies directory.
         let replay = replay_path(&strats_dir, &settings_path, &rec_dir).unwrap();
         assert_eq!(replay.origin, "deterministic_replay");
-        assert_eq!(replay.strategy_count, 2);
+        assert_eq!(replay.strategy_count, 3);
+
+        // The seller's one contract, bought at 35, is sold at the 58 bid: 23 cents less a 1.6
+        // cent fee to buy and a 1.71 cent fee to sell. Live, scorecard, journal and replay agree.
+        let score = |scores: &Value| {
+            let all = scores["strategies"].as_array().unwrap();
+            let mut seller = all
+                .iter()
+                .find(|s| s["slug"] == "03-seller")
+                .unwrap()
+                .clone();
+            let cash = ["cash_usd", "ending_cash_usd"].map(|key| seller[key].take());
+            let keys = [
+                "settled_net_usd",
+                "pending_holdings_usd",
+                "total_fees_usd",
+                "max_drawdown_usd",
+                "markets_seen",
+                "markets_traded",
+                "attempts",
+                "full_fills",
+                "unsettled_markets",
+                "filled_contracts",
+                "wins",
+                "losses",
+                "error",
+            ];
+            let cash = cash.into_iter().find(|c| !c.is_null()).unwrap();
+            (cash, keys.map(|key| seller[key].take()))
+        };
+        let live_score = score(&serde_json::to_value(&live_scorecard).unwrap());
+        assert_eq!(live_score, score(&serde_json::to_value(&replay).unwrap()));
+        assert_eq!(live_score.0, "100.1969");
+        assert_eq!(live_score.1[0], "0.1969");
+        assert_eq!(live_score.1[2], "0.0331");
+        assert_eq!(
+            live_score.1[8..12],
+            [json!(0), json!(1), json!(1), json!(0)]
+        );
+        let engine = Engine::open(root.join("live-ws/arena/03-seller/session.sqlite")).unwrap();
+        let live_rows = engine.paper_history(Some(1), None).unwrap().markets;
+        let (frames, _) = load_recording(&rec_dir).unwrap();
+        let settings: Value = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+        let (_, replayed) =
+            replay_strategy_json("s", "s", "s", &strat_c.to_string(), &settings, &frames);
+        for rows in [&live_rows, &replayed.markets] {
+            assert_eq!(rows[0].reason, "exited");
+            assert!(rows[0].settled_net.is_none() && rows[0].winning_side.is_none());
+            let exit = rows[0].exit.as_ref().unwrap();
+            assert_eq!(
+                (
+                    exit.rule_id.as_str(),
+                    exit.price.as_str(),
+                    exit.net.as_str()
+                ),
+                ("take_profit", "58000000", "19690000")
+            );
+        }
+
+        // Export, a backup and its restore keep the sale.
+        let live_ws = root.join("live-ws");
+        drop(engine);
+        let exported = || {
+            crate::backup::export(&live_ws, Some("03-seller"), &[]).unwrap()["databases"][0]["runs"]
+                .take()
+        };
+        let runs = exported();
+        assert_eq!(runs[0]["markets"], json!(live_rows));
+        assert_eq!(runs[0]["accounting"]["settled_net_sum"], 19_690_000);
+        let backup = crate::backup::backup(&live_ws, 1).unwrap();
+        crate::backup::restore(&live_ws, &live_ws.join(backup["backup"].as_str().unwrap()))
+            .unwrap();
+        assert_eq!(exported(), runs);
 
         let live_buyer = live_scorecard
             .strategies
@@ -1671,7 +1781,8 @@ mod tests {
 
         // Leaderboard ranks the winning buyer ahead of the non-trading strict variant.
         assert_eq!(replay.strategies[0].slug, "01-buyer");
-        assert_eq!(replay.strategies[1].slug, "02-strict");
+        assert_eq!(replay.strategies[1].slug, "03-seller");
+        assert_eq!(replay.strategies[2].slug, "02-strict");
 
         let _ = fs::remove_dir_all(&root);
     }

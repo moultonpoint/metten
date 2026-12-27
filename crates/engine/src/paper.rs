@@ -105,12 +105,24 @@ pub struct Charge {
 
 /// Combined cost and unrounded taker fee rounded upward to $0.0001.
 pub fn charge(quantity: u64, ask: Decimal) -> Result<Charge, PaperError> {
-    let p = ask.millionths();
+    trade(quantity, ask, 1)
+}
+
+/// A sale at `bid`: the same taker fee and rounding, so its credit is proceeds less the fee
+/// rounded down to $0.0001. Money received is negative: `cost` is minus the proceeds and `debit`
+/// minus the credit.
+pub fn sale(quantity: u64, bid: Decimal) -> Result<Charge, PaperError> {
+    trade(quantity, bid, -1)
+}
+
+/// `sign` is 1 to buy and -1 to sell.
+fn trade(quantity: u64, price: Decimal, sign: i128) -> Result<Charge, PaperError> {
+    let p = price.millionths();
     if !(1..=1_000_000).contains(&quantity) || !(0..=i128::from(DOLLAR)).contains(&p) {
         return Err(PaperError::Range);
     }
     let q = i128::from(quantity);
-    let cost = q.checked_mul(p).ok_or(PaperError::Range)?;
+    let cost = q.checked_mul(sign * p).ok_or(PaperError::Range)?;
     // fee units = 7*q*p*(DOLLAR-p)/(100*DOLLAR); round the combined rational once.
     let denominator = 100 * i128::from(DOLLAR);
     let fee_numerator = 7_i128
@@ -126,7 +138,7 @@ pub fn charge(quantity: u64, ask: Decimal) -> Result<Charge, PaperError> {
     let rounding_divisor = denominator * quantum;
     let debit = numerator
         .checked_add(rounding_divisor - 1)
-        .and_then(|n| (n / rounding_divisor).checked_mul(quantum))
+        .and_then(|n| n.div_euclid(rounding_divisor).checked_mul(quantum))
         .ok_or(PaperError::Range)?;
     Ok(Charge {
         cost: i64::try_from(cost).map_err(|_| PaperError::Range)?,
@@ -150,7 +162,25 @@ pub fn simulate(
     ask: Decimal,
     available_millionths: u64,
 ) -> Result<Fill, PaperError> {
-    let whole = charge(quantity, ask)?;
+    execute(quantity, ask, available_millionths, charge)
+}
+
+/// `simulate` for a sale into the visible bid.
+pub fn simulate_sale(
+    quantity: u64,
+    bid: Decimal,
+    available_millionths: u64,
+) -> Result<Fill, PaperError> {
+    execute(quantity, bid, available_millionths, sale)
+}
+
+fn execute(
+    quantity: u64,
+    price: Decimal,
+    available_millionths: u64,
+    charge: fn(u64, Decimal) -> Result<Charge, PaperError>,
+) -> Result<Fill, PaperError> {
+    let whole = charge(quantity, price)?;
     let filled = quantity.min(available_millionths / 1_000_000);
     Ok(if filled == 0 {
         Fill::Zero {
@@ -164,7 +194,7 @@ pub fn simulate(
     } else {
         Fill::Partial {
             quantity: filled,
-            charge: charge(filled, ask)?,
+            charge: charge(filled, price)?,
         }
     })
 }
@@ -193,9 +223,31 @@ pub trait Venue: Send {
     }
     /// Executes one IOC. `None` means no reply: the order may or may not have been accepted.
     fn submit(&mut self, order: &Order) -> Option<Fill>;
+    /// Sells as `submit` buys. Only the paper exchange does: live exits need separate owner
+    /// authorization (issue #117), and the engine refuses a live start for a strategy with exits.
+    fn sell(&mut self, _order: &Order) -> Option<Fill> {
+        None
+    }
     /// The venue's durable record of one order. `None` covers not found, incomplete or
     /// unreadable records, none of which establishes a zero fill.
     fn lookup(&mut self, client_order_id: &str) -> Option<(Order, Fill)>;
+}
+
+/// Which kind of order an attempt id names. Each kind has its own record and ids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Leg {
+    /// A purchase.
+    Entry,
+    /// A sale of the confirmed holding before settlement.
+    Exit,
+}
+impl Leg {
+    pub(crate) fn table(self) -> &'static str {
+        match self {
+            Self::Entry => "paper_attempts",
+            Self::Exit => "paper_exits",
+        }
+    }
 }
 
 /// A run's or market's latest interrupted or unconfirmed attempt, for explaining the check.
@@ -212,6 +264,9 @@ pub struct Recovery {
     pub confirmed_quantity: String,
     /// `no_outcome`, `restart` or `legacy`.
     pub interrupted: Option<String>,
+    /// Set for a sale; its fills are the contracts sold.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub exit: bool,
 }
 
 pub fn payout(quantity: u64, won: bool) -> Result<i64, PaperError> {
@@ -240,6 +295,7 @@ pub struct Book {
     pub source_generation: u64,
     pub value_transaction: u64,
     pub observation_number: u64,
+    /// The price shown: the best ask, or for a `bid` binding the best bid.
     pub ask: Decimal,
     pub available_millionths: u64,
     pub accepted_ms: u64,
@@ -447,15 +503,15 @@ pub(crate) fn reconcile(
     cause: &str,
 ) -> Result<(), Failure> {
     let pending = lock(store)?.paper_unconfirmed(run)?;
-    for (run, attempt, state) in pending {
+    for (run, leg, attempt, state) in pending {
         let order = {
             let mut recorder = lock(store)?;
-            recorder.paper_interrupt(run, attempt, cause)?;
+            recorder.paper_interrupt(run, leg, attempt, cause)?;
             if state == "intent" {
-                recorder.paper_finish_attempt(run, attempt, None)?;
+                recorder.paper_finish(run, leg, attempt, None, false)?;
                 continue;
             }
-            recorder.paper_order(attempt)?
+            recorder.paper_order(leg, attempt)?
         };
         let Some((reported, fill)) = venue.lookup(&order.client_order_id) else {
             continue;
@@ -472,11 +528,11 @@ pub(crate) fn reconcile(
             reported == order
         };
         let result = if identity_matches {
-            recorder.paper_finish_attempt_mode(run, attempt, Some(fill), exchange)
+            recorder.paper_finish(run, leg, attempt, Some(fill), exchange)
         } else {
             Err(Failure::new("input_conflict"))
         };
-        conflict(&mut recorder, run, attempt, result)?;
+        conflict(&mut recorder, run, leg, attempt, result)?;
     }
     Ok(())
 }
@@ -485,6 +541,7 @@ pub(crate) fn reconcile(
 fn conflict(
     recorder: &mut Recorder,
     run: i64,
+    leg: Leg,
     attempt: i64,
     result: Result<(), Failure>,
 ) -> Result<(), Failure> {
@@ -492,7 +549,7 @@ fn conflict(
         Err(error) if error.code == "input_conflict" => {
             // The durable block first: an exit before the cause is saved still leaves it blocked.
             recorder.paper_control(run, "unresolved", true, Some("report_conflict"))?;
-            recorder.paper_interrupt(run, attempt, "no_outcome")?;
+            recorder.paper_interrupt(run, leg, attempt, "no_outcome")?;
             Err(Failure::new("report_conflict"))
         }
         other => other,
@@ -576,9 +633,19 @@ impl Fence {
     pub fn purchases_blocked(&self) -> bool {
         self.paused || self.source_losses > 0
     }
+    /// A Pause holds purchases only: an open position keeps its take-profit and stop-loss. A
+    /// lost feed blocks both kinds of order.
+    fn blocked(&self, leg: Leg) -> bool {
+        match leg {
+            Leg::Entry => self.purchases_blocked(),
+            Leg::Exit => self.source_losses > 0,
+        }
+    }
 }
 pub(crate) enum Job {
     Start(Start, bool),
+    /// Watches the exits of the holding a stopped run left open, from this many ms after its Go.
+    Reopen(i64, u64),
     /// The flag records whether admission counted this input as a source loss.
     Input(Box<Input>, bool),
     Control(i64, Control),
@@ -622,6 +689,10 @@ struct Run {
     recorded: Option<(u64, u64)>,
     /// The purchase refusal recorded with that decision, if any.
     refused: Option<&'static str>,
+    /// The input its exits sell at, for a strategy with exits.
+    exit_bid: Option<String>,
+    /// A reopened run's one market and its close: it only watches that holding's exits.
+    resumed: Option<(String, u64)>,
 }
 /// A live decision whose statuses match the last one recorded refreshes its evidence this
 /// often; a paper run's evidence is written only when its decision changes (issue #99).
@@ -654,8 +725,9 @@ impl Owner {
         venue: &mut dyn Venue,
         fence: &Arc<Mutex<Fence>>,
     ) -> Result<Reply, Failure> {
-        let include_bindings = matches!(&job, Job::Start(..) | Job::Context(_));
-        let settlement_check = matches!(&job, Job::CheckSettlement(..));
+        let include_bindings = matches!(&job, Job::Start(..) | Job::Reopen(..) | Job::Context(_));
+        // These address a stopped run, so their failure has no run to close.
+        let on_stopped_run = matches!(&job, Job::CheckSettlement(..) | Job::Reopen(..));
         let mut created_context = false;
         // Only the run this job addresses may be closed by its failure. Before a Go's run id is
         // known it addresses only an open run with the same Go id; once the id is known, it
@@ -667,7 +739,10 @@ impl Owner {
                 .filter(|run| run.open && run.start.start_uuid == start.start_uuid)
                 .map(|run| run.id),
             Job::Input(input, _) => Some(input.context.run_id),
-            Job::Control(id, _) | Job::Context(id) | Job::CheckSettlement(id, _) => Some(*id),
+            Job::Control(id, _)
+            | Job::Context(id)
+            | Job::Reopen(id, _)
+            | Job::CheckSettlement(id, _) => Some(*id),
             #[cfg(test)]
             Job::FixtureFunds(id, _) => Some(*id),
         };
@@ -742,6 +817,16 @@ impl Owner {
                         (summary, Some(context))
                     }
                 }
+                Job::Reopen(id, at) => {
+                    if self.run.as_ref().is_some_and(|run| run.open) {
+                        return Err(Failure::new("run_active"));
+                    }
+                    let run = Run::reopen(&mut *lock(store)?, id, at)?;
+                    let context = run.context();
+                    self.run = Some(run);
+                    created_context = true;
+                    (lock(store)?.paper_summary(id)?, Some(context))
+                }
                 Job::Context(id) => {
                     let run = self
                         .run
@@ -780,7 +865,7 @@ impl Owner {
                             }
                         }
                         Control::StopAfterMarket => {
-                            if run.participating {
+                            if run.participating || run.resumed.is_some() {
                                 "active"
                             } else {
                                 run.open = false;
@@ -798,7 +883,9 @@ impl Owner {
                         None,
                     )?;
                     if matches!(control, Control::Resume) {
-                        run.books.clear();
+                        // A pause never held exits, so a quiet bid still backs one.
+                        let bids = run.exit_bindings();
+                        run.books.retain(|book| bids.contains(&book.binding_id));
                         run.minimum_book_ms = run
                             .evaluator()?
                             .snapshot()
@@ -863,7 +950,7 @@ impl Owner {
             })
         })();
         if let Err(error) = &result
-            && !settlement_check
+            && !on_stopped_run
             && ![
                 "stale_input",
                 "busy",
@@ -995,9 +1082,11 @@ impl Run {
         live: bool,
     ) -> Result<Self, Failure> {
         let series = rules.series();
-        // Issue #118: live orders on any other series need separate owner authorization.
+        // Issues #118 and #117: live orders on any other series, and live exits, need separate
+        // owner authorization.
         if series.run_refusal().is_some()
-            || (live && series != <&strategy::MarketSeries>::default())
+            || (live
+                && (series != <&strategy::MarketSeries>::default() || rules.exit_bid().is_some()))
             || start
                 .markets
                 .iter()
@@ -1006,6 +1095,7 @@ impl Run {
             return Err(Failure::new("unsupported_input"));
         }
         let discovering = start.markets.is_empty();
+        let exit_bid = rules.exit_bid().map(str::to_owned);
         let requirements = rules.source_requirements();
         let mut bindings = scoped_bindings(&requirements, None, 1);
         for market in &start.markets {
@@ -1050,7 +1140,45 @@ impl Run {
             epoch_ms: 0,
             recorded: None,
             refused: None,
+            exit_bid,
+            resumed: None,
         })
+    }
+    /// A fresh context for a stopped run's holding: its ordinals, clock and records continue,
+    /// but measurements, holds and checkpoints start again. `input` enters the market once the
+    /// source owner registers it.
+    fn reopen(recorder: &mut Recorder, id: i64, at: u64) -> Result<Self, Failure> {
+        let frontier = i64::try_from(at).map_err(|_| Failure::new("range"))?;
+        let version = recorder
+            .paper_summary(id)?
+            .strategy_version_id
+            .parse()
+            .map_err(|_| Failure::new("storage"))?;
+        let rules = saved_rules(recorder, version)?;
+        if rules.exit_bid().is_none() {
+            return Err(Failure::new("stopped_context"));
+        }
+        let (start, market, close_ms) = recorder.paper_reopen(id, frontier)?;
+        let run = Self::new(id, start, rules, false).and_then(|mut run| {
+            run.evaluator()?
+                .start_at(at)
+                .map_err(|_| Failure::new("unavailable_evidence"))?;
+            run.epoch_ms = at;
+            run.resumed = Some((market, close_ms));
+            Ok(run)
+        });
+        if run.is_err() {
+            recorder.paper_control(id, "stopped", true, None)?;
+        }
+        run
+    }
+    /// The bindings its exits sell at.
+    fn exit_bindings(&self) -> Vec<u32> {
+        self.bindings
+            .iter()
+            .filter(|b| Some(&b.input_id) == self.exit_bid.as_ref())
+            .map(|b| b.binding_id)
+            .collect()
     }
     fn evaluator(&mut self) -> Result<&mut strategy::Evaluator, Failure> {
         self.evaluator
@@ -1479,6 +1607,23 @@ impl Run {
                             Some(market) => {
                                 let (confirmed, locked_side, attempted, unresolved) =
                                     recorder.paper_objective(self.id, market)?;
+                                let mut buying = confirmed < self.start.settings.quantity;
+                                let mut position = None;
+                                if self.exit_bid.is_some() && confirmed > 0 {
+                                    let (cost, exiting, sold) =
+                                        recorder.paper_position(self.id, market)?;
+                                    // Once an exit is tried the market is only sold.
+                                    buying &= !exiting && self.resumed.is_none();
+                                    if !sold {
+                                        position = Some(strategy::Position {
+                                            quantity: confirmed,
+                                            entry_price: average_price(cost, confirmed)?,
+                                        });
+                                    } else if self.resumed.is_some() {
+                                        // Nothing is left to watch, so a new run may start.
+                                        self.open = false;
+                                    }
+                                }
                                 Some(strategy::ObjectiveView {
                                     market_id: market.clone(),
                                     requested_quantity: self.start.settings.quantity,
@@ -1492,8 +1637,7 @@ impl Run {
                                         strategy::AttemptState::None
                                     },
                                     safeguards: strategy::Safeguards {
-                                        allowed: !unresolved
-                                            && confirmed < self.start.settings.quantity,
+                                        allowed: !unresolved && buying,
                                         yes: strategy::PriceRange {
                                             minimum: self.start.settings.minimum_price,
                                             maximum: self.start.settings.maximum_price,
@@ -1503,6 +1647,7 @@ impl Run {
                                             maximum: self.start.settings.maximum_price,
                                         },
                                     },
+                                    position,
                                 })
                             }
                         };
@@ -1548,11 +1693,15 @@ impl Run {
                     .map_err(|_| Failure::new("range"))?;
                 if !self.participating {
                     let fence = fence.lock().unwrap();
-                    if fence.stop_after_market || fence.quit || fence.input_stopped {
+                    if (fence.stop_after_market && self.resumed.is_none())
+                        || fence.quit
+                        || fence.input_stopped
+                    {
                         self.open = false;
                     }
                     if let Some(market) = self.current_market.as_ref()
                         && self.open
+                        && self.resumed.is_none()
                         && entered.as_ref() == Some(market)
                         && decision.phase == "Active"
                     {
@@ -1605,7 +1754,7 @@ impl Run {
                         });
                     if !self.live
                         && purchasable
-                        && decision.candidate.is_some()
+                        && decision.candidate.as_ref().is_some_and(|c| !c.exit)
                         && self.refused.is_some()
                         && self.recorded.is_some_and(|(old, _)| old == shape)
                         && !fence.lock().unwrap().purchases_blocked()
@@ -1629,9 +1778,14 @@ impl Run {
                 }
                 if self.open
                     && self.participating
-                    && purchasable
                     && let Some(candidate) = &decision.candidate
+                    && (purchasable || candidate.exit)
                 {
+                    let leg = if candidate.exit {
+                        Leg::Exit
+                    } else {
+                        Leg::Entry
+                    };
                     let descriptor = self
                         .start
                         .markets
@@ -1639,7 +1793,7 @@ impl Run {
                         .find(|m| m.market_id == candidate.market_id)
                         .ok_or_else(|| Failure::new("unavailable_evidence"))?;
                     let book = self.books.iter().find(|book| {
-                        book.accepted_ms >= self.minimum_book_ms
+                        (candidate.exit || book.accepted_ms >= self.minimum_book_ms)
                             && book.matches(
                                 &candidate.market_id,
                                 &descriptor.contract_id,
@@ -1659,18 +1813,24 @@ impl Run {
                             .sources
                             .stamp(&dependencies)
                             .map_err(|_| Failure::new("unavailable_evidence"))?;
-                        if self.sources.is_current(&stamp)
-                            && !fence.lock().unwrap().purchases_blocked()
-                        {
+                        if self.sources.is_current(&stamp) && !fence.lock().unwrap().blocked(leg) {
                             let have_funds = !self.live
                                 || self
                                     .live_funds
                                     .as_ref()
                                     .is_some_and(|funds| funds.contains(&at));
-                            let intent = if have_funds {
-                                recorder.paper_intent(self.id, candidate, book, at)
-                            } else {
-                                Err(Failure::new("funds_unavailable"))
+                            let intent = match leg {
+                                Leg::Exit => recorder.paper_exit_intent(
+                                    self.id,
+                                    candidate,
+                                    book,
+                                    at,
+                                    self.epoch_ms as i64,
+                                ),
+                                Leg::Entry if have_funds => {
+                                    recorder.paper_intent(self.id, candidate, book, at)
+                                }
+                                Leg::Entry => Err(Failure::new("funds_unavailable")),
                             };
                             if let Some(shape) = deferred.take()
                                 && intent.as_ref().err().map(|e| e.code) != self.refused
@@ -1721,43 +1881,55 @@ impl Run {
                                     #[cfg(test)]
                                     stop();
                                     let f = fence.lock().unwrap();
-                                    if !f.purchases_blocked() && !f.quit && self.open {
+                                    if !f.blocked(leg) && !f.quit && self.open {
                                         #[cfg(test)]
                                         stop();
                                         // Pause and Quit wait for the marker: either they win, or the order is dispatched.
                                         let order =
-                                            recorder.paper_dispatch(self.id, attempt, at)?;
+                                            recorder.paper_dispatch(self.id, leg, attempt, at)?;
                                         self.live_funds = None;
                                         drop(f);
                                         drop(recorder);
                                         let exchange = venue.is_exchange();
-                                        let reply = venue.submit(&order);
+                                        let reply = match leg {
+                                            Leg::Entry => venue.submit(&order),
+                                            Leg::Exit => venue.sell(&order),
+                                        };
                                         recorder = lock(store)?;
                                         match reply {
                                             Some(fill) => {
-                                                let result = recorder.paper_finish_attempt_mode(
+                                                let result = recorder.paper_finish(
                                                     self.id,
+                                                    leg,
                                                     attempt,
                                                     Some(fill),
                                                     exchange,
                                                 );
-                                                conflict(&mut recorder, self.id, attempt, result)?
+                                                conflict(
+                                                    &mut recorder,
+                                                    self.id,
+                                                    leg,
+                                                    attempt,
+                                                    result,
+                                                )?
                                             }
                                             // Unknown, not zero: the reservation and block remain.
                                             None => recorder.paper_interrupt(
                                                 self.id,
+                                                leg,
                                                 attempt,
                                                 "no_outcome",
                                             )?,
                                         }
                                     } else {
                                         drop(f);
-                                        recorder.paper_finish_attempt(self.id, attempt, None)?;
+                                        recorder
+                                            .paper_finish(self.id, leg, attempt, None, false)?;
                                     }
                                 }
                             }
                         }
-                    } else {
+                    } else if !candidate.exit {
                         if let Some(shape) = deferred.take() {
                             self.record(&mut recorder, &decision, shape, input.virtual_ms)?;
                         }
@@ -1782,6 +1954,19 @@ impl Run {
             self.books.reverse();
             self.books.retain(|book| retained.insert(book.binding_id));
             self.books.reverse();
+            if let Some((market, close_ms)) = self.resumed.clone() {
+                if self.current_market.is_none()
+                    && input.virtual_ms < close_ms
+                    && self.start.markets.iter().any(|m| m.market_id == market)
+                {
+                    self.evaluator()?
+                        .adopt(&market)
+                        .map_err(|_| Failure::new("unavailable_evidence"))?;
+                    self.current_market = Some(market);
+                    self.participating = true;
+                }
+                self.open &= input.virtual_ms < close_ms;
+            }
         }
         if !self.discovering
             && input.virtual_ms
@@ -1848,6 +2033,13 @@ impl Run {
         )?;
         Ok(())
     }
+}
+
+/// What each of `quantity` contracts cost on average, before fees.
+fn average_price(cost: i64, quantity: u64) -> Result<Decimal, Failure> {
+    strategy::divide_even(cost.into(), quantity.into())
+        .and_then(|n| Decimal::parse(&contract_cents(i64::try_from(n).ok()?)).ok())
+        .ok_or_else(|| Failure::new("range"))
 }
 
 fn saved_rules(recorder: &Recorder, version: i64) -> Result<crate::ValidatedStrategy, Failure> {
@@ -2282,6 +2474,26 @@ pub struct MarketReceipt {
     pub settlement_virtual_ms: Option<String>,
     pub settlement_recorded_at: Option<String>,
     pub recovery: Option<Recovery>,
+    /// The market's latest exit attempt. Absent when none was made, as for every strategy
+    /// without exits; `settled_net` then covers only the contracts held to settlement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit: Option<ExitReceipt>,
+}
+/// A sale before settlement: contracts sold, their proceeds, the sale's fee, and the realized
+/// `net` after the sold contracts' share of the purchase cost and fees.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ExitReceipt {
+    pub rule_id: String,
+    pub state: String,
+    pub price: String,
+    pub requested_quantity: String,
+    pub filled_quantity: String,
+    pub proceeds: String,
+    pub fee: String,
+    pub net: String,
+    pub virtual_ms: String,
+    pub recorded_at: String,
+    pub attempt_count: String,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct HistoryPage {

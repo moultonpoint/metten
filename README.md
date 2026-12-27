@@ -32,7 +32,7 @@ KALSHI_KEY_ID="your-kalshi-key-id" docker compose up --build
 
 Stop cleanly after the current 15-minute market with `docker compose stop` (`SIGTERM`), from the web dashboard (`http://127.0.0.1:8080`), or by touching `/data/stop-after-market`.
 
-**Pause All** in the dashboard stops purchases in every arena strategy until **Resume**, even if the container is stopped, killed or restarted: an arena that starts paused says so in its log and on the dashboard. The pause is the file `/data/arena-paused`. To resume without the dashboard, run `docker compose stop`, `docker compose run --rm --entrypoint rm metten /data/arena-paused`, then `docker compose start`. Stopping does not lift a pause. If the dashboard says a pause could not be saved, a restart may lift it. `paper-run` has no Pause All and ignores the file.
+**Pause All** in the dashboard stops purchases in every arena strategy until **Resume**, even if the container is stopped, killed or restarted: an arena that starts paused says so in its log and on the dashboard. A paused strategy with `exits` can still sell what it holds. The pause is the file `/data/arena-paused`. To resume without the dashboard, run `docker compose stop`, `docker compose run --rm --entrypoint rm metten /data/arena-paused`, then `docker compose start`. Stopping does not lift a pause. If the dashboard says a pause could not be saved, a restart may lift it. `paper-run` has no Pause All and ignores the file.
 
 Run the standalone Strategy Arena web dashboard & JSON validator with zero credentials:
 

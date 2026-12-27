@@ -34,6 +34,8 @@ metten paper-run strategy.json settings.json
 
 (The legacy `--paper-run` flag is also accepted.) Supply Kalshi credentials via `KALSHI_KEY_ID` and a read-only mounted PEM file at `KALSHI_PRIVATE_KEY_PATH` (default `/run/secrets/kalshi.pem`). `METTEN_WORKSPACE` sets the SQLite directory (default `/data` inside the container, else `./data`). See [docker-compose.yml](../../docker-compose.yml) and [examples/paper-settings.example.json](../../examples/paper-settings.example.json) for a ready-to-run setup with `restart: unless-stopped`.
 
+A strategy's exits keep watching a holding across a restart while its market is still open: the stopped run reopens to sell it, and never buys.
+
 Send `SIGTERM`/`SIGINT` (`docker compose stop`) or `touch <workspace>/stop-after-market` to finish the current 15-minute market, settle its holding (waiting up to five minutes), print the final JSON summary and history, and exit cleanly. A stop file left from an earlier run is removed at start. Pending holdings from a previous run settle first (up to 20 minutes). Each feed drop logs one `paper feed lost at <UTC time>:` line with its reason; transient Kalshi subscription drops (`subscription ended` or code 10) automatically reconnect after five seconds, and unknown informational message types on `market_lifecycle_v2` are logged once and ignored as heartbeats while preserving sequence checks.
 
 If the engine stops a run unexpectedly (an engine error, or a feed loss while recording an earlier input), `paper-run` logs the reason, settles any holding, and starts a successor run continuing the same balance and UTC daily account (up to three restarts per rolling hour). Standard output stays one JSON document with `summary`, `history`, and any `earlier_runs`.
@@ -49,9 +51,11 @@ The pinned `controlled_best_ask_finite_ioc_v2` simulator treats each attempt as 
 
 `controlled_general_taker_2026_07_07_m1` assumes 0.07×q×P×(1−P), where q is contracts and P is dollars per contract. Cost plus fee is rounded upward together to $0.0001; the recorded fee is that debit minus exact cost. Internal money uses 10^-8 USD checked integers, while receipts show the significant precision required to reconcile. Four decimals can therefore be meaningful; rounding each line to whole cents would hide part of this simulated charge. This assumption is pinned for repeatable paper tests, not validation of an actual series/account's current fees. Settlement has no extra fee in this model.
 
+A strategy with [exits](reference.md#exits) sells the same way: one immediate-or-cancel order against the held side's best bid and the size shown there. The fee is the same formula at the sale price, taken from the proceeds, with the credit rounded down to $0.0001. The realized result counts at once in cash, the scorecard and drawdown, and in the daily limits of the UTC day its market closes. The journal shows it as `exited`, with the rule, quantity and price, and never as a settlement; contracts that did not sell settle as usual.
+
 ## Controls and failures
 
-- Pause purchases now fences dispatch immediately; observations, checks and settlement continue. It is not a sale.
+- Pause purchases now fences dispatch immediately; observations, checks and settlement continue. It is not a sale, and it does not stop a strategy's own exits.
 - Resume purchases requires newly accepted current execution evidence; a stale pre-pause book cannot purchase.
 - Stop after this market completes the current monitored market, including while it waits for data or warm-up, and refuses the next. Before a full opening has been observed, it stops without counting a market.
 - A lost Kalshi connection or unverified current market blocks purchases at once, without counting as your Pause. A feed loss on its own shows Paused only while its report has not yet been applied, for example when that report was refused. Applying a loss removes only that loss's contribution: your Pause, another unapplied loss or a purchase still being checked keeps Paused showing. After an applied loss, purchases stay blocked until fresh verified evidence arrives; the market's reason describes the latest check. After reconnect you do not need Resume: purchases in the same market continue only once its details are reverified, newer evidence from the new connection still qualifies, funds suffice and no purchase is being checked. Checkpoints and remembered sides seen earlier in the market are kept; nothing is assumed during the gap. A market whose opening was missed is not entered. Your own Pause, Stop and Quit always stay in force. A loss that arrives while another request is still being recorded stops the run. No new order is sent, but an order whose send was already committed is still sent once. The embedded playback never loses its synthetic feed; observed runs follow the same fences on real feed loss.
@@ -63,7 +67,7 @@ The main explanation prioritizes unresolved facts, confirmed full, partial and z
 
 ## Workspace and verification limits
 
-The schema 9 migration preserves session, strategy and earlier paper records. Older binaries refuse the migrated workspace. Never point verification at real financial records. The headless check uses a new owned disposable workspace and no credentials, provider, or network setup:
+The schema 10 migration preserves session, strategy and earlier paper records. Older binaries refuse the migrated workspace. Never point verification at real financial records. The headless check uses a new owned disposable workspace and no credentials, provider, or network setup:
 
 ```sh
 cargo build --release --locked -p metten

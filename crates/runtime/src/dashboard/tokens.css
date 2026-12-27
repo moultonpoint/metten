@@ -117,7 +117,7 @@
     --text-muted: oklch(69% 0.012 256);
     --text-placeholder: oklch(61% 0.012 256);
 
-    --accent: oklch(63% 0.215 264);
+    --accent: oklch(64% 0.215 264);
     --accent-hover: oklch(69% 0.205 264);
     --accent-soft: oklch(24% 0.065 264);
     --accent-border: oklch(44% 0.13 264);
@@ -161,7 +161,7 @@
   --text-muted: oklch(69% 0.012 256);
   --text-placeholder: oklch(61% 0.012 256);
 
-  --accent: oklch(63% 0.215 264);
+  --accent: oklch(64% 0.215 264);
   --accent-hover: oklch(69% 0.205 264);
   --accent-soft: oklch(24% 0.065 264);
   --accent-border: oklch(44% 0.13 264);
@@ -188,4 +188,17 @@
 
 :root[data-theme="light"] {
   color-scheme: light;
+}
+
+/* Phones, upright or sideways, are read at arm's length without zooming */
+@media (max-width: 640px), (pointer: coarse) {
+  :root {
+    --text-2xs: 0.75rem;
+    --text-xs: 0.8125rem;
+    --text-sm: 0.9375rem;
+    --text-base: 1rem;
+    --text-md: 1.125rem;
+    --text-lg: 1.25rem;
+    --text-xl: 1.625rem;
+  }
 }

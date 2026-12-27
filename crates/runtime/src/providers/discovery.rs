@@ -366,6 +366,10 @@ fn descriptor(row: &Market<'_>, epoch: i64, now: i64) -> Result<MarketDescriptor
     identity(row.ticker)?;
     identity(row.event_ticker)?;
     let series = super::series_of(row.ticker).ok_or(Failure::Protocol)?;
+    // Read as it closes, or while Kalshi holds it: nothing is wrong with the reply, try again.
+    if matches!(row.status, "closed" | "determined" | "inactive") {
+        return Err(Failure::Unavailable);
+    }
     if super::series_of(row.event_ticker) != Some(series)
         || !matches!(row.status, "initialized" | "active")
     {

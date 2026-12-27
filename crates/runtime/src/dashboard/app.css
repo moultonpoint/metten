@@ -105,6 +105,10 @@ body {
   color: var(--text-secondary);
 }
 
+.ticker-title {
+  display: none;
+}
+
 .ticker-market {
   font-family: var(--font-mono);
   font-weight: 500;
@@ -141,11 +145,28 @@ body {
   border-radius: 2px;
 }
 
+.ticker-time {
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
 .ticker-clock {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums lining-nums;
-  color: var(--text-muted);
-  white-space: nowrap;
+}
+
+/* Main answer on the page: is it running, and with what money */
+.run-state {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  column-gap: var(--space-2);
+  font-size: var(--text-sm);
+}
+
+.run-state-title {
+  font-weight: 600;
+  color: var(--text-primary);
 }
 
 .topbar-actions {
@@ -267,6 +288,11 @@ body {
   color: var(--accent);
 }
 
+/* Shown only where the controls are further down the page */
+.nav-jump {
+  display: none;
+}
+
 /* Sidebar Feeds & Runtime Panels */
 .sidebar-section {
   display: flex;
@@ -349,6 +375,16 @@ body {
   flex-direction: column;
   gap: var(--space-2);
   margin-top: var(--space-1);
+}
+
+.control-note {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.runtime-controls .control-note + .btn {
+  margin-top: var(--space-2);
 }
 
 .sidebar-foot {
@@ -606,8 +642,12 @@ body {
   color: var(--loss);
 }
 
-/* Status Banner & Standby Callout */
+/* Status Banner & Standby Callout. The banner stays on screen, under the top bar: Pause and Stop
+   are pressed far down a phone's page, and their failure must be seen there. */
 .status-banner {
+  position: sticky;
+  top: calc(65px + var(--space-2));
+  z-index: 30;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -618,6 +658,18 @@ body {
   background-color: var(--bg-surface);
   font-size: var(--text-sm);
   color: var(--text-secondary);
+}
+
+/* Keeps whatever has keyboard focus clear of it */
+html:has(.status-banner:not([hidden])) {
+  scroll-padding-top: calc(100px + 40vh);
+}
+
+#status-banner-text {
+  max-height: 40vh;
+  overflow-y: auto;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
 }
 
 .status-banner[data-tone="gain"] {
@@ -672,24 +724,21 @@ body {
    ========================================================================== */
 .kpi-strip {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 1px;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
-  background-color: var(--bg-surface);
+  background-color: var(--border-subtle);
   overflow: hidden;
 }
 
 .kpi-cell {
   padding: var(--space-4) var(--space-5);
-  border-right: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface);
   display: flex;
   flex-direction: column;
   gap: 4px;
   min-width: 0;
-}
-
-.kpi-cell:last-child {
-  border-right: none;
 }
 
 .kpi-label {
@@ -705,6 +754,7 @@ body {
   line-height: 1.15;
   font-variant-numeric: tabular-nums lining-nums;
   color: var(--text-primary);
+  overflow-wrap: anywhere;
 }
 
 .kpi-value[data-sign="pos"] {
@@ -834,6 +884,10 @@ body {
   font-size: 10px;
 }
 
+.chart-label--time {
+  text-anchor: middle;
+}
+
 .chart-empty {
   padding: var(--space-6) var(--space-4);
   text-align: center;
@@ -871,6 +925,19 @@ body {
   color: var(--text-primary);
 }
 
+.data-table th.num {
+  text-align: right;
+  font-family: inherit;
+}
+
+.data-table td.num--pos {
+  color: var(--gain);
+}
+
+.data-table td.num--neg {
+  color: var(--loss);
+}
+
 .data-table th:first-child,
 .data-table td:first-child {
   padding-left: var(--space-4);
@@ -905,14 +972,37 @@ body {
   white-space: nowrap;
 }
 
-.num--pos {
-  color: var(--gain);
+.num--pos,
+.num--neg {
   font-weight: 600;
 }
 
-.num--neg {
-  color: var(--loss);
-  font-weight: 600;
+/* Plain words, then the engine's exact code */
+.reason {
+  display: inline-flex;
+  flex-direction: column;
+}
+
+.code-note {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  font-weight: 400;
+  color: var(--text-muted);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.runtime-row .code-note {
+  display: block;
+}
+
+.reason-chip {
+  padding: var(--space-1) 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-surface);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
 }
 
 .strat-cell {
@@ -931,7 +1021,8 @@ body {
 .strat-meta {
   display: flex;
   align-items: center;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 2px 6px;
   font-family: var(--font-mono);
   font-size: var(--text-2xs);
   color: var(--text-muted);
@@ -1529,83 +1620,150 @@ textarea:focus-visible,
 /* ==========================================================================
    Responsive Breakpoints
    ========================================================================== */
+@media (max-width: 1360px) {
+  .kpi-strip {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+  .kpi-cell {
+    grid-column: span 2;
+  }
+  .kpi-cell--main {
+    grid-column: span 3;
+  }
+}
+
 @media (max-width: 1120px) {
   .lab-grid {
     grid-template-columns: minmax(0, 1fr);
   }
-  .kpi-strip {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+/* Fingers, whatever the screen size */
+@media (max-width: 640px), (pointer: coarse) {
+  .btn,
+  .nav-tab,
+  .subtab-btn,
+  .filter-btn,
+  .control-input,
+  .control-select,
+  .cmd-item,
+  .cmd-search {
+    min-height: 44px;
   }
-  .kpi-cell:nth-child(2) {
-    border-right: none;
+  .btn--icon,
+  .filter-btn {
+    min-width: 44px;
   }
-  .kpi-cell:nth-child(1),
-  .kpi-cell:nth-child(2) {
-    border-bottom: 1px solid var(--border-subtle);
+  /* iOS zooms the page into any field with smaller text */
+  .control-input,
+  .control-select,
+  .cmd-search,
+  .code-editor {
+    font-size: 16px;
+  }
+  .editor-gutter {
+    font-size: 16px;
+  }
+  .brand-link,
+  .sidebar-links a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    min-width: 44px;
   }
 }
 
+/* The sidebar becomes a row of views; app.js moves its panels into the page (placePanels) */
 @media (max-width: 980px) {
   .app-shell {
-    grid-template-columns: minmax(0, 1fr);
+    display: block;
   }
   .sidebar {
     border-right: none;
     border-bottom: 1px solid var(--border-subtle);
-    padding: var(--space-3) var(--space-4);
-    gap: var(--space-2);
+    padding: var(--space-2) var(--space-4);
   }
-  .sidebar-top {
-    gap: var(--space-2);
-  }
+  .sidebar-top,
   .nav-group {
     flex-direction: row;
-    flex-wrap: wrap;
     gap: var(--space-2);
   }
   .nav-tab {
     width: auto;
   }
-  .sidebar-section {
-    padding-top: var(--space-2);
-  }
-  .sidebar-foot {
-    flex-direction: row;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-2);
-    padding-top: var(--space-2);
-    border-top: 1px solid var(--border-subtle);
-  }
-  .feed-list {
-    flex-direction: row;
-    flex-wrap: wrap;
-    gap: var(--space-2);
-  }
-  .feed-row {
-    border: 1px solid var(--border-subtle);
-    background-color: var(--bg-surface);
-    padding: 4px 10px;
-  }
-  .runtime-controls {
-    flex-direction: row;
-    flex-wrap: wrap;
-  }
-  .runtime-controls .btn--full {
-    width: auto;
-  }
-  .topbar-inner {
-    flex-wrap: wrap;
-    padding: var(--space-3) var(--space-4);
-  }
-  .live-ticker-strip {
-    order: 3;
-    width: 100%;
-    justify-content: space-between;
+  .nav-jump {
+    display: flex;
+    margin-left: auto;
   }
   .workspace {
     padding: var(--space-4);
+  }
+  .live-ticker-strip,
+  .sidebar-section {
+    padding: var(--space-4);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background-color: var(--bg-surface);
+  }
+  .live-ticker-strip {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: var(--space-2);
+    font-size: var(--text-sm);
+  }
+  .ticker-title {
+    display: block;
+    margin: 0;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+  .ticker-time {
+    grid-area: 1 / 3;
+    font-size: var(--text-md);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+  .window-progress {
+    grid-column: 1 / -1;
+    width: 100%;
+    height: 6px;
+  }
+  .ticker-market {
+    grid-area: 3 / 1 / auto / -1;
+    font-size: var(--text-xs);
+    font-weight: 400;
+    color: var(--text-muted);
+  }
+  .sidebar-section {
+    gap: var(--space-3);
+  }
+  .sidebar-heading {
+    padding: 0;
+    font-size: var(--text-sm);
+    color: var(--text-primary);
+  }
+  .runtime-card {
+    padding: 0;
+    border: none;
+  }
+  .runtime-row,
+  .feed-row {
+    padding: 0;
+    font-size: var(--text-sm);
+  }
+  .runtime-controls {
+    margin-top: var(--space-2);
+  }
+  .runtime-controls .btn {
+    min-height: 48px;
+  }
+  /* Far enough apart that reaching for one never lands on the other */
+  .runtime-controls #btn-stop {
+    margin-top: var(--space-5);
+  }
+  .sidebar-foot {
+    padding: 0 var(--space-4) var(--space-4);
   }
 }
 
@@ -1613,21 +1771,284 @@ textarea:focus-visible,
   .topbar {
     position: static;
   }
+  .status-banner {
+    top: var(--space-2);
+  }
+  /* Keeps whatever has keyboard focus clear of the bottom bar */
+  html {
+    scroll-padding-bottom: calc(80px + env(safe-area-inset-bottom));
+  }
+  .topbar-inner {
+    gap: var(--space-2);
+    min-height: 56px;
+    padding: var(--space-1) var(--space-4);
+  }
+  .brand-link {
+    flex: 0 1 132px;
+  }
   .brand-lockup {
-    width: min(200px, 54vw);
+    width: 100%;
   }
-  .kpi-strip {
-    grid-template-columns: minmax(0, 1fr);
+  .btn-label,
+  .wide-only,
+  .nav-count {
+    display: none;
   }
-  .kpi-cell {
-    border-right: none;
-    border-bottom: 1px solid var(--border-subtle);
+  #btn-cmd {
+    min-width: 44px;
+    padding: 0;
   }
-  .kpi-cell:last-child {
+
+  /* Views and the way to Pause and Stop, in reach of a thumb */
+  .sidebar {
+    position: fixed;
+    inset: auto 0 0;
+    z-index: 40;
+    padding: var(--space-1) var(--space-2);
+    padding-bottom: max(var(--space-1), env(safe-area-inset-bottom));
+    border-top: 1px solid var(--border-subtle);
     border-bottom: none;
   }
+  .nav-group {
+    flex: 3;
+  }
+  .nav-tab {
+    flex: 1 1 0;
+    justify-content: center;
+    min-height: 52px;
+    padding: 0;
+  }
+  .nav-tab-lead {
+    flex-direction: column;
+    gap: 3px;
+    font-size: var(--text-xs);
+  }
+  .nav-tab .ico {
+    width: 20px;
+    height: 20px;
+  }
+  .sidebar-foot {
+    padding-bottom: calc(80px + env(safe-area-inset-bottom));
+  }
+
+  /* The state is the headline; the view name stays for screen readers */
+  #overview-title {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .view-panel,
+  .workspace {
+    gap: var(--space-4);
+  }
+  .view-title-group,
+  .action-row,
+  .status-banner {
+    width: 100%;
+  }
+  .run-state .dot {
+    width: 12px;
+    height: 12px;
+  }
+  .run-state-title {
+    font-size: var(--text-xl);
+    letter-spacing: -0.025em;
+    line-height: 1.2;
+  }
+  .run-state .view-sub {
+    flex-basis: 100%;
+  }
+  #overview-tools .btn,
+  .journal-tools .field-group,
+  .journal-tools > .btn,
+  .lab-toolbar .field-group,
+  .lab-toolbar .control-select {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+  .journal-tools .control-select {
+    width: 100%;
+  }
+  .filter-group {
+    display: flex;
+  }
+  .filter-btn {
+    flex: 1;
+  }
+  .lab-toolbar-left,
+  .lab-toolbar-right {
+    width: 100%;
+  }
+  .lab-toolbar .btn {
+    flex: 1 1 40%;
+  }
+  .subtabs {
+    width: 100%;
+  }
+  .subtab-btn {
+    flex: 1;
+    padding: 0 var(--space-1);
+  }
+  .editor-save-row .field-group {
+    flex: 1 1 100%;
+  }
+  .editor-save-row .control-input {
+    width: 100%;
+  }
+
+  /* Money: one line each, today and overall first and largest */
+  .kpi-strip,
   .replay-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .kpi-cell {
+    grid-column: auto;
+    gap: 2px;
+    padding: var(--space-3) var(--space-4);
+  }
+  .kpi-value {
+    font-size: var(--text-md);
+    letter-spacing: -0.01em;
+  }
+  .kpi-cell:nth-child(-n + 3) {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: baseline;
+  }
+  .kpi-cell:nth-child(-n + 3) .kpi-value {
+    max-width: 58vw;
+    text-align: right;
+  }
+  .kpi-cell:nth-child(-n + 3) .kpi-note {
+    grid-column: 1 / -1;
+  }
+  .kpi-cell--main .kpi-label {
+    font-size: var(--text-md);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+  .kpi-cell--main .kpi-value {
+    font-size: var(--text-xl);
+  }
+  .chart-body {
+    padding: var(--space-3) var(--space-2);
+  }
+  .chart-label {
+    font-size: 12px;
+  }
+
+  /* Tables become one card per row; each value carries its column's name */
+  .data-table,
+  .data-table tbody {
+    display: block;
+  }
+  .data-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .data-table tr {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: var(--space-3) var(--space-2);
+    padding: var(--space-4);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .data-table tbody tr:last-child {
+    border-bottom: none;
+  }
+  .data-table td,
+  .data-table td:first-child,
+  .data-table td:last-child {
+    display: block;
+    grid-column: span 2;
+    padding: 0;
+    border: none;
+    text-align: left;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .data-table td.num {
+    font-size: var(--text-xs);
+    letter-spacing: -0.02em;
+  }
+  .data-table td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    font-family: var(--font-sans);
+    font-size: var(--text-xs);
+    font-weight: 400;
+    color: var(--text-muted);
+  }
+  .data-table td.empty-cell {
+    grid-column: 1 / -1;
+    padding: var(--space-5) 0;
+    text-align: center;
+  }
+  .data-table td[data-label="Strategy"],
+  .data-table td[data-label="Opened"] {
+    grid-area: 1 / 1 / auto / span 3;
+  }
+  .data-table td[data-label="Profit / loss"] {
+    grid-area: 1 / 4 / auto / -1;
+    font-size: var(--text-md);
+    font-weight: 600;
+    text-align: right;
+  }
+  .data-table td[data-label="Strategy"]::before,
+  .data-table td[data-label="Profit / loss"]::before,
+  .data-table td[data-label="Opened"]::before,
+  .data-table td[data-label="What happened"]::before,
+  .data-table td[data-label="Market"]::before,
+  .data-table td[data-label="Trades"]::before {
+    display: none;
+  }
+  .data-table td[data-label="Usual reason not bought"],
+  .data-table td[data-label="What happened"],
+  .data-table td[data-label="Market"] {
+    grid-column: 1 / -1;
+  }
+  .data-table td[data-label="Usual reason not bought"] {
+    order: 1;
+  }
+  .data-table td[data-label="Trades"] {
+    align-self: end;
+  }
+  .data-table td[data-label="Trades"] .btn {
+    width: 100%;
+  }
+  .data-table td[data-label="Opened"] {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+  }
+  .data-table td[data-label="What happened"] {
+    grid-row: 2;
+    font-weight: 600;
+  }
+  .data-table td[data-label="Market"] {
+    grid-row: 3;
+    color: var(--text-muted);
+  }
+  /* No order was sent, so there is no side, price or fee to show */
+  .data-table tr[data-ordered="false"] td:is([data-label="Side"], [data-label="Price"], [data-label="Order (tries)"], [data-label="Contracts"], [data-label="Fees"]) {
+    display: none;
+  }
+  .strat-cell {
+    min-width: 0;
+    max-width: none;
+  }
+  .win-bar {
+    display: none;
+  }
+
+  .modal-actions {
+    flex-direction: column-reverse;
+    gap: var(--space-4);
   }
 }
 

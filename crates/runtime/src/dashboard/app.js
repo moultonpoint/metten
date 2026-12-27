@@ -574,14 +574,11 @@
     $("status-banner").hidden = !messages.length;
   }
 
-  // Takes down what was said about an earlier pause state. A failure stays when the change may be the
+  // Takes down what was said about an earlier pause state. An answer stays when the change may be the
   // work of a Pause or Resume pressed here: one control's success must not hide another's failure.
   function pauseStateChanged(controls) {
     state.pauseSummary = pauseSummary(controls);
-    for (const key of PAUSE_CONTROLS) {
-      const message = state.messages.get(key);
-      if (message && !(message.lasting && state.unsettled.size)) state.messages.delete(key);
-    }
+    if (!state.unsettled.size) for (const key of PAUSE_CONTROLS) state.messages.delete(key);
     state.messages.delete("notice");
     const notice = pauseNotice(controls);
     if (notice && !PAUSE_CONTROLS.some((key) => state.messages.has(key))) showMessage("notice", notice.message, notice.tone);
@@ -960,9 +957,6 @@
     if (controlKey !== state.controlKey) {
       state.controlKey = controlKey;
       pauseStateChanged(data.controls);
-    } else if (state.pauseSummary === PAUSE_STATE_UNREAD) {
-      state.pauseSummary = pauseSummary(data.controls);
-      renderBanner();
     }
     const { title, tone } = showRunState(runState(data));
     runtimeBadge.textContent = liveStrategies.length ? `${title} · ${liveStrategies.length}` : title;
@@ -1368,10 +1362,15 @@
       const res = await fetch("/api/status", { headers: { Accept: "application/json" } });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
+      if (!data.controls) throw new Error(data.error || "status not available");
       try {
         renderStatus(data);
       } catch (renderErr) {
         showBanner(`Display update error: ${renderErr.message}`, "warn");
+      }
+      if (state.pauseSummary === PAUSE_STATE_UNREAD) {
+        state.pauseSummary = pauseSummary(data.controls);
+        renderBanner();
       }
       for (const press of answered) state.unsettled.delete(press);
       return true;
@@ -1778,8 +1777,6 @@
     await state.polling;
     const fresh = await pollStatus();
     state.pauseSummary = fresh ? pauseSummary(state.status.controls) : PAUSE_STATE_UNREAD;
-    // Shown again only if the refresh took it down, so that it never passes a newer message.
-    if (PAUSE_CONTROLS.includes(label) && !state.messages.has(label)) show(answer, tone);
     renderBanner();
   }
 

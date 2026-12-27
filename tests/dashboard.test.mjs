@@ -367,7 +367,8 @@ test("dashboard pause banners never outlive the state they describe", async () =
   let slow = null;
   const { $, tick, settle } = openPage(async (url) => {
     if (url.startsWith("/api/control/")) return control();
-    if (offline) throw new Error("offline");
+    if (offline === true) throw new Error("offline");
+    if (offline && url === "/api/status") return reply(200, { error: offline });
     if (url !== "/api/status") return reply(200, { strategies: [], recordings: [] });
     const body = {
       mode: "paper", runtime_state: "live_arena", scorecard: { strategies: [] },
@@ -444,6 +445,20 @@ test("dashboard pause banners never outlive the state they describe", async () =
   offline = false;
   await arena(false, false);
   assert.equal(banner(), "Pause All was not completed: disk full. No strategy is paused.");
+
+  // Neither drawing the last status again nor an error in place of a status counts as reading it.
+  await arena(true, true);
+  offline = true;
+  await press("btn-resume", 200, {}, { paused: false, pause_saved: false, can_resume: false });
+  $("btn-clear-overview-replay").on.click();
+  assert.match(banner(), /Resume was accepted.*could not be read/);
+  offline = "error in reply";
+  poll();
+  await settle();
+  assert.match(banner(), /Resume was accepted.*could not be read/);
+  offline = false;
+  await arena(false, false);
+  assert.equal(banner(), "Resume was accepted. No strategy is paused.");
 
   // A status read before the press but answered after it does not count as fresh.
   let answerSlowPoll;
@@ -617,7 +632,7 @@ test("dashboard shows the newest message first, scrolled into view", async () =>
   let hold = null;
   const { $, settle } = openPage(async (url) => {
     const control = url.startsWith("/api/control/") && url.split("/").pop();
-    if (control) return reply(409, { error: errors[control] });
+    if (control) return errors[control] ? reply(409, { error: errors[control] }) : reply(200, {});
     if (url !== "/api/status") return reply(200, { strategies: [], recordings: [] });
     await hold;
     return reply(200, {
@@ -635,15 +650,24 @@ test("dashboard shows the newest message first, scrolled into view", async () =>
   assert.deepEqual([...order()], ["three", "two", "one"]);
   assert.equal($("status-banner-text").scrollTop, 0);
 
-  // The refresh after an older answer does not lift it above a newer one.
+  // The refresh after an older answer does not lift it above a newer one, failed or accepted.
   let release;
-  hold = new Promise((resolve) => { release = resolve; });
-  await press("btn-pause");
-  await press("btn-stop-confirm");
+  const held = async (steps) => {
+    hold = new Promise((resolve) => { release = resolve; });
+    await steps();
+    release();
+    await settle();
+  };
+  await held(async () => { await press("btn-pause"); await press("btn-stop-confirm"); });
   assert.deepEqual([...order()], ["two", "one", "three"]);
-  release();
-  await settle();
-  assert.deepEqual([...order()], ["two", "one", "three"]);
+  $("btn-dismiss-banner").on.click();
+  errors.pause = null;
+  await held(async () => { await press("btn-pause"); await press("btn-stop-confirm"); });
+  assert.equal($("status-banner-text").textContent, "Stop After Market was not completed: two.");
+
+  // Nor does it bring back a message dismissed meanwhile.
+  await held(async () => { await press("btn-pause"); $("btn-dismiss-banner").on.click(); });
+  assert.equal($("status-banner").hidden, true);
 });
 
 test("dashboard chart names points by local closing time and thins them so they never touch", () => {

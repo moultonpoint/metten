@@ -465,6 +465,33 @@ test("dashboard never shows zeros for money it could not read", async () => {
   assert.equal($("kpi-pending").textContent, "$0.00");
 });
 
+test("dashboard stops saying Running on every strategy once Metten stops answering", async () => {
+  let gone = false;
+  const strategies = [["a", "active", null], ["b", "paused", null], ["c", "stopped", "ended: storage"]].map(([slug, control_state, error]) =>
+    ({ slug, name: slug, control_state, error, settled_net_usd: "1.00", starting_balance_usd: "100.00" }));
+  const { $, made, tick, settle } = openPage(async (url) => {
+    if (url !== "/api/status") return reply(200, { strategies: [], recordings: [] });
+    if (gone) throw new Error("offline");
+    return reply(200, { mode: "paper", runtime_state: "live_arena", scorecard: { strategies }, sources: { sources: [{ source: "kalshi", connection: "open" }], markets: [] }, controls: {}, recorder: { frames_written: 5 } });
+  });
+  const poll = async () => { made.splice(0); tick(2000); await settle(); return made.map((node) => node.textContent); };
+  const badges = (texts) => texts.filter((text) => /^(Running|Paused|Error|Not known)$/.test(text));
+  await settle();
+  assert.deepEqual(badges(made.map((node) => node.textContent)).slice(-3), ["Running", "Paused", "Error"]);
+  gone = true;
+  const lost = await poll();
+  assert.deepEqual(badges(lost), ["Not known", "Not known", "Error"], "a failure already seen is not taken back");
+  assert.ok(lost.some((text) => /^a · last seen active at \d/.test(text)));
+  assert.doesNotMatch($("kpi-winrate-note").textContent, /connected/);
+  assert.equal($("badge-recorder").textContent, "Not known");
+  assert.equal($("kpi-settled").textContent, "+$3.00", "the last figures stay, and the headline gives their time");
+  assert.deepEqual(badges(await poll()), [], "drawn once, not on every failed try");
+  gone = false;
+  assert.deepEqual(badges(await poll()), ["Running", "Paused", "Error"]);
+  assert.match($("kpi-winrate-note").textContent, /1 of 1 feeds connected/);
+  assert.equal($("badge-recorder").textContent, "On");
+});
+
 test("dashboard never shows another strategy's trades, or none, for trades it could not read", async () => {
   let broken = ["b"];
   const row = { source_market_id: "KXBTC15M-A", paper_market_id: "1", open_utc_ms: "1000", settled_net: "100000000", filled_quantity: "1", side: "yes", reason: "settled" };

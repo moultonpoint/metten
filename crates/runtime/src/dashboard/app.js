@@ -543,6 +543,7 @@
     lastArenaRenderKey: "",
     lastSelectedSignature: "",
     lastUpdatedMs: 0,
+    unreachable: false, // the last try got no answer
     serverAheadMs: 0, // server clock minus this device's
     daily: new Map(), // slug -> the engine's result for one UTC day
     dailyLoading: false,
@@ -944,7 +945,7 @@
     const decided = totals.wins + totals.losses;
     $("kpi-winrate").textContent =
       decided > 0 ? `${((totals.wins * 100) / decided).toFixed(1)}% (${totals.wins}–${totals.losses})` : "—";
-    $("kpi-winrate-note").textContent = `${unknown ? "" : `${formatUsd1e8(totals.fees, false)} fees · `}${openCount} of ${totalFeeds} feeds connected${some}`;
+    $("kpi-winrate-note").textContent = `${unknown ? "" : `${formatUsd1e8(totals.fees, false)} fees · `}${state.unreachable ? "Feeds not known" : `${openCount} of ${totalFeeds} feeds connected`}${some}`;
 
     $("nav-count-arena").textContent = String(strategies.length);
     renderArenaTableIfChanged(strategies, isReplayPreview);
@@ -1026,6 +1027,7 @@
 
   function renderStatus(data) {
     state.status = data;
+    state.unreachable = false;
     // After a gap the last price seen says nothing about the time between.
     if (Date.now() - state.lastUpdatedMs > ANSWER_MS + 5000) state.seen.clear();
     state.lastUpdatedMs = Date.now();
@@ -1179,6 +1181,7 @@
       selected: isReplayPreview ? state.overviewChartSlug : state.selectedSlug,
       isReplayPreview,
       strategies,
+      unreachable: state.unreachable,
       noPrices: isReplayPreview ? [] : strategies.map(noPrices),
     });
     if (key === state.lastArenaRenderKey) return;
@@ -1211,8 +1214,10 @@
             ? "badge--warn"
             : "";
       const silent = !isReplayPreview && noPrices(s);
-      meta.appendChild(el("span", { class: `badge ${isReplayPreview && !s.error ? "" : silent ? "badge--loss" : stateCls}` }, s.error ? "Error" : isReplayPreview ? "Replay" : silent || plainWords(s.control_state)));
-      meta.appendChild(el("span", { translate: "no" }, isReplayPreview ? s.slug : `${s.slug} · ${s.control_state}`));
+      // Without an answer only trouble already seen still stands.
+      const lost = !isReplayPreview && state.unreachable && !halted(s) && !s.error && !silent;
+      meta.appendChild(el("span", { class: `badge ${isReplayPreview && !s.error ? "" : lost ? "" : silent ? "badge--loss" : stateCls}` }, s.error ? "Error" : isReplayPreview ? "Replay" : lost ? "Not known" : silent || plainWords(s.control_state)));
+      meta.appendChild(el("span", { translate: "no" }, isReplayPreview ? s.slug : `${s.slug} · ${state.unreachable ? `last seen ${s.control_state} at ${timeFormatter.format(new Date(state.lastUpdatedMs))}` : s.control_state}`));
       box.appendChild(meta);
       if (s.error) box.appendChild(el("span", { class: "kpi-note text-loss" }, s.error));
       tdName.appendChild(box);
@@ -1499,8 +1504,11 @@
       for (const press of answered) state.unsettled.delete(press);
       return true;
     } catch (err) {
+      state.unreachable = true;
       $("badge-runtime").textContent = "Offline";
       $("badge-runtime").className = "badge badge--loss";
+      $("badge-recorder").textContent = "Not known";
+      $("badge-recorder").className = "badge";
       $("ticker-dot").className = "dot dot--loss";
       showRunState({
         title: "Not connected",
@@ -1512,7 +1520,9 @@
       for (const node of $("feed-sources").querySelectorAll(".feed-state")) node.textContent = "Not known";
       for (const node of $("feed-sources").querySelectorAll(".dot")) node.className = "dot";
       for (const node of $("feed-sources").querySelectorAll(".feed-row")) node.dataset.state = "idle";
-      if (!state.status) {
+      if (state.status) {
+        if (!state.overviewReplayOutcomes) renderOverviewFromList((state.status.scorecard || {}).strategies || [], {});
+      } else {
         for (const id of ["kpi-today-note", "kpi-settled-note", "kpi-pending-note", "kpi-fills-note", "kpi-winrate-note", "arena-empty"]) {
           $(id).textContent = "Not known: no answer from Metten";
         }

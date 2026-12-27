@@ -243,7 +243,7 @@
     // Why a market ended as it did (`reason`, `risk_block`)
     prepared: "Not reached yet",
     condition_false: "Entry conditions not met",
-    unavailable: "Data the rules need was missing",
+    unavailable: "A price or price history the rules use was not there",
     unavailable_evidence: "Price data was missing",
     ambiguous_side: "Rules matched both YES and NO",
     price: "Price outside the allowed range",

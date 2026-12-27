@@ -292,6 +292,8 @@ test("dashboard says in plain words what happened and whether the bot is running
   const { plainWords, runState, summarizeToday, marketClock, classifySourceConnection } = loadDashboardHelpers();
 
   assert.equal(plainWords("condition_false"), "Entry conditions not met");
+  // The reason alone cannot tell a lost feed from a side nobody sells, or too short a history.
+  assert.equal(plainWords("unavailable"), "A price or price history the rules use was not there");
   assert.equal(plainWords("some_new_code"), "Some new code");
   assert.equal(plainWords("constructor"), "Constructor");
   assert.equal(classifySourceConnection("missing_credentials").label, "Needs a key");

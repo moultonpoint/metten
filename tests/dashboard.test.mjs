@@ -337,11 +337,14 @@ test("dashboard never says Running while a coin has no prices, and tells when th
   const opened = Date.parse("2026-12-26T20:30:00Z");
   const hour = (at) => new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(at);
   let now = opened + 8 * MIN;
-  // One series as the server sends it. `usable` is false even when all is well.
+  // One series as the server sends it. `usable` is false even when all is well, and the next market has no prices yet.
   const feed = (series, age_ms, { connection = "open", market = `${series}-A` } = {}) => ({
     sources: [{ source: "kalshi", enabled: true, connection }], current_market: market,
     markets: market ? [{ market_id: market, open_ms: "0", close_ms: "900000" }] : [],
-    bindings: market ? ["bid", "buyable_ask"].map((field) => ({ source: "kalshi", field, market_id: market, age_ms, usable: false })) : [],
+    bindings: market ? [
+      { source: "brti", field: "index_value", market_id: null, age_ms: "700", usable: false },
+      ...[[market, age_ms], [`${market}-NEXT`, null]].flatMap(([market_id, age]) => ["bid", "buyable_ask"].map((field) => ({ source: "kalshi", field, market_id, age_ms: age, usable: false }))),
+    ] : [],
   });
   const strategies = ["a", "b"].map((slug) => ({ slug, name: slug, control_state: "active", settled_net_usd: "0.00", starting_balance_usd: "100.00" }));
   let series;

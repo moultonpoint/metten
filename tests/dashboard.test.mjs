@@ -505,6 +505,105 @@ test("dashboard touch Pause asks first, sends one request, and shows a failure",
   assert.match(banner()[2], /disk full/);
 });
 
+test("dashboard keeps a control's failure on screen whatever another control answers", async () => {
+  const controls = { paused: false, pause_saved: false, can_pause: true, can_resume: false, can_stop: true };
+  const open = [];
+  const page = () => openPage(async (url) => {
+    if (url.startsWith("/api/control/")) return new Promise((resolve) => open.push([url.split("/").pop(), resolve]));
+    if (url !== "/api/status") return reply(200, { strategies: [], recordings: [] });
+    return reply(200, {
+      mode: "paper", runtime_state: "live_arena", scorecard: { strategies: [] },
+      sources: { sources: [], markets: [] }, controls: { ...controls },
+    });
+  });
+  const set = (paused, pause_saved, can_resume = paused) => Object.assign(controls, { paused, pause_saved, can_resume });
+  // Answers the oldest unanswered press of `name`, leaving the arena in the state `after` sets.
+  const answer = async (p, name, status, after = () => {}) => {
+    const [[, resolve]] = open.splice(open.findIndex(([sent]) => sent === name), 1);
+    after();
+    resolve(reply(status, status < 400 ? {} : { error: `${name} broke` }));
+    await p.settle();
+  };
+  const start = async () => {
+    open.length = 0;
+    set(false, false);
+    const p = page();
+    await p.settle();
+    return Object.assign(p, {
+      press: (id) => p.$(id).on.click(),
+      text: () => (p.$("status-banner").hidden ? null : p.$("status-banner-text").textContent),
+      tone: () => p.$("status-banner").dataset.tone,
+      poll: async () => { p.tick(2000); await p.settle(); },
+    });
+  };
+
+  // Pause goes out at once, though Stop and Resume are unanswered; its failure outlasts their success.
+  let p = await start();
+  p.press("btn-stop-confirm");
+  p.press("btn-resume");
+  p.press("btn-pause");
+  assert.deepEqual(open.map(([name]) => name), ["stop", "resume", "pause"]);
+  await answer(p, "pause", 409);
+  assert.match(p.text(), /Pause All was not completed: pause broke/);
+  await answer(p, "stop", 200);
+  assert.match(p.text(), /pause broke/);
+  assert.match(p.text(), /Stop After Market was accepted/);
+  assert.equal(p.tone(), "loss");
+  await answer(p, "resume", 200);
+  await p.poll();
+  assert.match(p.text(), /pause broke/);
+  p.$("btn-dismiss-banner").on.click();
+  assert.equal(p.text(), null);
+
+  // The other order: a failed Stop, then a Pause that works, and then a Resume elsewhere.
+  p = await start();
+  p.press("btn-pause");
+  p.press("btn-stop-confirm");
+  await answer(p, "stop", 409);
+  await answer(p, "pause", 200, () => set(true, true));
+  assert.match(p.text(), /Stop After Market was not completed: stop broke/);
+  assert.match(p.text(), /Pause All was accepted.*even after a restart/);
+  assert.equal(p.tone(), "loss");
+  set(false, false);
+  await p.poll();
+  assert.equal(p.text(), "Stop After Market was not completed: stop broke.");
+
+  // A slow Resume that lands after a partly failed Pause changes the pause state, but was pressed here:
+  // the failure stays, with the state as it now is. A later change from elsewhere takes it down.
+  p = await start();
+  set(true, true);
+  await p.poll();
+  p.press("btn-resume");
+  p.press("btn-pause");
+  await answer(p, "pause", 409, () => set(true, false));
+  assert.match(p.text(), /pause broke.*NOT saved/);
+  await answer(p, "resume", 200, () => set(false, false));
+  assert.match(p.text(), /pause broke/);
+  assert.match(p.text(), /No strategy is paused/);
+  assert.doesNotMatch(p.text(), /NOT saved/);
+  set(true, true);
+  await p.poll();
+  assert.match(p.text(), /^Arena is paused/);
+
+  // Pressed again, the same control's answer takes the place of its failure, and only the latest
+  // press counts when they are answered out of order.
+  p = await start();
+  p.press("btn-pause");
+  await answer(p, "pause", 409);
+  p.press("btn-pause");
+  await answer(p, "pause", 200, () => set(true, true));
+  assert.match(p.text(), /^Pause All was accepted\. Arena is paused[^\n]*$/);
+  assert.equal(p.tone(), "warn");
+  p = await start();
+  p.press("btn-pause");
+  p.press("btn-pause");
+  const [first] = open.splice(0, 1);
+  await answer(p, "pause", 409);
+  open.push(first);
+  await answer(p, "pause", 200);
+  assert.match(p.text(), /pause broke/);
+});
+
 test("dashboard chart names points by local closing time and thins them so they never touch", () => {
   const { chartTimeLabels, computeEquitySeries } = loadDashboardHelpers();
   const noon = new Date(2026, 11, 26, 12, 0).getTime();

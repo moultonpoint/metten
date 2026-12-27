@@ -662,12 +662,13 @@ body {
 
 /* Keeps whatever has keyboard focus clear of it */
 html:has(.status-banner:not([hidden])) {
-  scroll-padding-top: calc(65px + 8rem);
+  scroll-padding-top: calc(100px + 40vh);
 }
 
 #status-banner-text {
-  max-height: 30vh;
+  max-height: 40vh;
   overflow-y: auto;
+  white-space: pre-line;
   overflow-wrap: anywhere;
 }
 

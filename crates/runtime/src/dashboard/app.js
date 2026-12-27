@@ -440,6 +440,8 @@
     return;
   }
 
+  const PAUSE_CONTROLS = ["Pause All", "Resume"];
+
   const state = {
     activeView: "arena", // "arena" | "lab" | "journal"
     activeSubtab: "replay", // "replay" | "benchmark" | "rules"
@@ -469,8 +471,11 @@
     historyController: null,
     loadingMore: false,
     pendingOverwrite: null,
-    controlMessage: null,
     controlKey: "",
+    messages: new Map(), // what the banner shows, oldest first (showMessage)
+    pauseSummary: "", // the arena's pause state in words, when last read
+    presses: new Map(), // control label -> its latest press
+    unsettled: new Set(), // Pause and Resume presses whose effect no status answer has shown yet
   };
 
   const timeFormatter = new Intl.DateTimeFormat(undefined, {
@@ -539,26 +544,49 @@
     return node;
   }
 
+  // Messages share the banner, each under its own key: a control's label, "notice" or "other". A
+  // lasting one (a control's failure, or a press not yet answered) stays beside whatever comes later,
+  // until its own control is pressed again or it is dismissed. The rest give way to the next message.
+  function showMessage(key, text, tone, lasting = tone === "loss") {
+    for (const [other, message] of state.messages) if (!message.lasting) state.messages.delete(other);
+    state.messages.delete(key);
+    // A Pause or Resume message ends with the arena's state, which is all the notice says.
+    if (PAUSE_CONTROLS.includes(key)) state.messages.delete("notice");
+    state.messages.set(key, { text, tone, lasting });
+    renderBanner();
+  }
+
   function showBanner(message, tone) {
-    const banner = $("status-banner");
-    banner.dataset.tone = tone || "info";
-    $("status-banner-text").textContent = message;
-    banner.hidden = false;
+    showMessage("other", message, tone, false);
   }
 
-  // For errors nobody asked about: they never replace one already shown, such as a failed Pause.
-  function showBackgroundError(message, tone) {
-    if ($("status-banner").hidden || $("status-banner").dataset.tone !== "loss") showBanner(message, tone);
+  function renderBanner() {
+    const messages = [...state.messages];
+    const last = messages.findLast(([key]) => PAUSE_CONTROLS.includes(key));
+    $("status-banner-text").textContent = messages
+      .map((entry) => (entry === last ? `${entry[1].text} ${state.pauseSummary}`.trim() : entry[1].text))
+      .join("\n");
+    $("status-banner").dataset.tone = messages.some(([, m]) => m.tone === "loss") ? "loss" : messages.length ? messages.at(-1)[1].tone : "info";
+    $("status-banner").hidden = !messages.length;
   }
 
-  // A banner about Pause or Resume, taken down once the arena leaves the state it describes.
-  function showControlBanner(message, tone) {
-    showBanner(message, tone);
-    state.controlMessage = message;
+  // Takes down what was said about an earlier pause state. A failure stays when the change may be the
+  // work of a Pause or Resume pressed here: one control's success must not hide another's failure.
+  function pauseStateChanged(controls) {
+    state.pauseSummary = pauseSummary(controls);
+    for (const key of PAUSE_CONTROLS) {
+      const message = state.messages.get(key);
+      if (message && !(message.lasting && state.unsettled.size)) state.messages.delete(key);
+    }
+    state.messages.delete("notice");
+    const notice = pauseNotice(controls);
+    if (notice && !PAUSE_CONTROLS.some((key) => state.messages.has(key))) showMessage("notice", notice.message, notice.tone);
+    else renderBanner();
   }
 
   function hideBanner() {
-    $("status-banner").hidden = true;
+    state.messages.clear();
+    renderBanner();
   }
 
   function switchView(view) {
@@ -699,7 +727,7 @@
     }
 
     const phone = phoneScreen.matches;
-    const W = phone ? 340 : (dimensions && dimensions.width) || 920;
+    const W = phone ? Math.min(340, window.innerWidth - 50) : (dimensions && dimensions.width) || 920;
     const H = phone ? 220 : (dimensions && dimensions.height) || 196;
     const padL = phone ? 6 : 16;
     const padR = phone ? 76 : 64;
@@ -923,13 +951,11 @@
 
     const runtimeBadge = $("badge-runtime");
     const tickerDot = $("ticker-dot");
-    const notice = pauseNotice(data.controls);
     const { paused, pause_saved: saved, can_resume: canResume } = data.controls || {};
     const controlKey = [paused, saved, canResume].join();
     if (controlKey !== state.controlKey) {
       state.controlKey = controlKey;
-      if (notice) showControlBanner(notice.message, notice.tone);
-      else if ($("status-banner-text").textContent === state.controlMessage) hideBanner();
+      pauseStateChanged(data.controls);
     }
     const { title, tone } = showRunState(runState(data));
     runtimeBadge.textContent = liveStrategies.length ? `${title} · ${liveStrategies.length}` : title;
@@ -1265,7 +1291,7 @@
       }
     } catch (err) {
       if (err && err.name === "AbortError") return;
-      showBackgroundError(`Unable to load journal for ${slug}: ${err.message}`, "loss");
+      showBanner(`Unable to load journal for ${slug}: ${err.message}`, "loss");
     } finally {
       if (beforeCursor) state.loadingMore = false;
     }
@@ -1330,6 +1356,7 @@
   }
 
   async function fetchStatus() {
+    const answered = [...state.unsettled].filter((press) => press.answered);
     try {
       const res = await fetch("/api/status", { headers: { Accept: "application/json" } });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -1337,8 +1364,9 @@
       try {
         renderStatus(data);
       } catch (renderErr) {
-        showBackgroundError(`Display update error: ${renderErr.message}`, "warn");
+        showBanner(`Display update error: ${renderErr.message}`, "warn");
       }
+      for (const press of answered) state.unsettled.delete(press);
       return true;
     } catch (err) {
       $("badge-runtime").textContent = "Offline";
@@ -1711,12 +1739,16 @@
     }
   }
 
+  // Nothing here waits for another control: a Pause goes out even while a Stop or Resume is unanswered.
   async function sendControl(endpoint, label) {
-    const isStop = endpoint === "/api/control/stop";
-    const show = isStop ? showBanner : showControlBanner;
+    const press = { answered: false };
+    state.presses.set(label, press);
+    if (PAUSE_CONTROLS.includes(label)) state.unsettled.add(press);
+    // Only the latest press of a control speaks for it.
+    const show = (...message) => { if (state.presses.get(label) === press) showMessage(label, ...message); };
     let answer;
     let tone = "loss";
-    show(`${label} was sent. Waiting for Metten to answer…`, "warn");
+    show(`${label} was sent. Waiting for Metten to answer…`, "warn", true);
     try {
       const res = await fetch(endpoint, {
         method: "POST",
@@ -1731,14 +1763,16 @@
     } catch (err) {
       answer = `${label} may not have worked: no answer from Metten (${err.message}).`;
     }
+    press.answered = true;
+    state.pauseSummary = "";
     show(answer, tone);
     // A poll already running may have read the old state. The answer is shown again after the
     // refresh, with what is true by then: another Pause or Resume may have landed since.
     await state.polling;
     const fresh = await pollStatus();
-    if (isStop) return;
-    const now = fresh ? pauseSummary(state.status.controls) : "The arena's current state could not be read.";
-    show(`${answer} ${now}`, tone);
+    state.pauseSummary = fresh ? pauseSummary(state.status.controls) : "The arena's current state could not be read.";
+    if (PAUSE_CONTROLS.includes(label)) show(answer, tone);
+    renderBanner();
   }
 
   // On a touch screen a stray tap must not pause the bot, so it asks first, as Stop always does.

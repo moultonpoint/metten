@@ -200,7 +200,7 @@ function openPage(fetch, deviceNow = Date.now, touch = false) {
       setInterval(handler, ms) { timers.push([ms, handler]); },
       matchMedia: (query) => ({ matches: touch && query.includes("coarse"), addEventListener() {} }),
     },
-    localStorage, Intl, AbortController, setTimeout, clearTimeout, fetch,
+    localStorage, Intl, AbortController, AbortSignal, setTimeout, clearTimeout, fetch,
     Date: class extends Date { static now() { return deviceNow(); } },
   };
   vm.runInNewContext(fs.readFileSync(path.join(dashboardDir, "app.js"), "utf8"), sandbox);
@@ -302,8 +302,11 @@ test("dashboard says in plain words what happened and whether the bot is running
   assert.equal(live([active]).title, "Running");
   assert.equal(live([active]).detail, "Paper money, no real trades.");
   assert.match(live([active, { control_state: "stopped" }]).detail, /1 of 2 strategies stopped or failed/);
+  assert.deepEqual([live([active, { ...active, error: "storage" }]).title, live([active, { ...active, error: "storage" }]).tone], ["1 of 2 strategies not trading", "loss"]);
   assert.equal(live([{ ...active, error: "storage" }, { control_state: "stopped" }]).title, "Not trading");
-  assert.match(live([active], {}, "disconnected").detail, /Kalshi is not connected/);
+  const lost = live([active], { paused: true, pause_saved: false }, "disconnected");
+  assert.deepEqual([lost.title, lost.tone], ["Not trading: no prices", "loss"]);
+  assert.match(lost.detail, /Kalshi is not connected.*pause is not saved/);
   assert.equal(live([active], { paused: true, pause_saved: true, can_resume: true }).title, "Paused");
   assert.equal(live([active], { paused: true, pause_saved: false, can_resume: true }).title, "Paused, Not Saved");
   assert.equal(live([active], { can_resume: true }).title, "Partly paused");
@@ -323,6 +326,101 @@ test("dashboard says in plain words what happened and whether the bot is running
   assert.equal(marketClock(twice, Date.parse("2026-11-01T05:40:00Z")).text, "05:00");
   assert.equal(marketClock(twice, Date.parse("2026-11-01T06:40:00Z")).text, "05:00");
   assert.equal(marketClock([], 0), null);
+});
+
+test("dashboard never says Running while a coin has no prices, and tells when they stopped", async () => {
+  const MIN = 60000;
+  const opened = Date.parse("2026-12-26T20:30:00Z");
+  const hour = (at) => new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(at);
+  let now = opened + 8 * MIN;
+  // One series as the server sends it. `usable` is false even when all is well.
+  const feed = (series, age_ms, { connection = "open", market = `${series}-A` } = {}) => ({
+    sources: [{ source: "kalshi", enabled: true, connection }], current_market: market,
+    markets: market ? [{ market_id: market, open_ms: "0", close_ms: "900000" }] : [],
+    bindings: market ? ["bid", "buyable_ask"].map((field) => ({ source: "kalshi", field, market_id: market, age_ms, usable: false })) : [],
+  });
+  const strategies = ["a", "b"].map((slug) => ({ slug, name: slug, control_state: "active", settled_net_usd: "0.00", starting_balance_usd: "100.00" }));
+  let series;
+  const load = async (btc, eth) => {
+    series = { ...(btc && { KXBTC15M: btc }), ...(eth && { KXETH15M: eth }) };
+    const page = openPage(async (url) => {
+      if (url === "/api/strategies") return reply(200, { strategies: [{ slug: "a", name: "a", json: "{}" }, { slug: "b", name: "b", json: '{"series":"KXETH15M"}' }] });
+      if (url !== "/api/status") return reply(200, { strategies: [], recordings: [] });
+      const [first] = Object.values(series);
+      return reply(200, { mode: "paper", runtime_state: "live_arena", server_utc_ms: now, scorecard: { strategies }, controls: {}, sources: { ...first, series } });
+    }, () => now);
+    await page.settle();
+    const title = () => page.$("run-state-title").textContent;
+    return { ...page, title, poll: async (btc, eth, at = now) => {
+      now = at;
+      series = { ...(btc && { KXBTC15M: btc }), ...(eth && { KXETH15M: eth }) };
+      page.tick(2000);
+      await page.settle();
+      return title();
+    } };
+  };
+  const eth = feed("KXETH15M", "500");
+  const lost = { connection: "disconnected" };
+  let page = await load(feed("KXBTC15M", "500"), eth);
+  assert.equal(await page.poll(feed("KXBTC15M", "500"), eth), "Running");
+  assert.equal(await page.poll(feed("KXBTC15M", "120000"), eth), "Running", "two quiet minutes are not a fault");
+
+  // Bitcoin frozen, though connected, and Ethereum fine; then the next market, which has no age at all.
+  const stopped = now - 5 * MIN;
+  assert.equal(await page.poll(feed("KXBTC15M", "300000"), eth), `No Bitcoin prices since ${hour(stopped)}`);
+  assert.equal(page.$("run-state-dot").className, "dot dot--loss");
+  assert.match(page.$("workspace-subtitle").textContent, /1 of 2 strategies cannot buy, or sell early.*Ethereum prices still arrive/);
+  for (const gone of [feed("KXBTC15M", null, { market: "KXBTC15M-B" }), feed("KXBTC15M", null, { market: null }), feed("KXBTC15M", null, { ...lost, market: null })]) {
+    // Every two seconds an answer, so the page has seen the last price and keeps its time.
+    assert.equal(await page.poll(gone, eth, now + 2000), `No Bitcoin prices since ${hour(stopped)}`);
+  }
+
+  // From the first load on, whichever of the two answers comes first.
+  page = await load(feed("KXBTC15M", "300000"), eth);
+  assert.match(page.$("workspace-subtitle").textContent, /1 of 2 strategies cannot buy/);
+
+  // Loaded only now, the page has no time to give and does not guess one.
+  now = opened + 20 * MIN;
+  for (const gone of [feed("KXBTC15M", null), feed("KXBTC15M", null, { market: null }), feed("KXBTC15M", null, lost), null]) {
+    page = await load(gone, eth);
+    assert.equal(await page.poll(gone, eth), "No Bitcoin prices");
+  }
+  page = await load(feed("KXBTC15M", null, lost), feed("KXETH15M", null, lost));
+  assert.equal(await page.poll(feed("KXBTC15M", null, lost), feed("KXETH15M", null, lost)), "Not trading: no prices");
+  assert.equal(await page.poll(feed("KXBTC15M", "180000", lost), feed("KXETH15M", "240000", lost)), `Not trading since ${hour(now - 3 * MIN)}`);
+
+  // A fresh market has no price for a moment. Without having seen the last one, all is not known to be well.
+  now = opened + 30 * MIN + 5000;
+  page = await load(feed("KXBTC15M", null), eth);
+  assert.equal(await page.poll(feed("KXBTC15M", null), eth), "Waiting for Bitcoin prices");
+  assert.equal(await page.poll(feed("KXBTC15M", "500"), eth, now + 2000), "Running");
+  await page.poll(feed("KXBTC15M", "500"), eth, opened + 45 * MIN - 1000);
+  await page.poll(feed("KXBTC15M", "500"), eth, now);
+  assert.equal(await page.poll(feed("KXBTC15M", null, { market: "KXBTC15M-B" }), eth, now + 2000), "Running", "the usual change of market");
+  // Quiet since before the change of market, by less than two minutes.
+  assert.equal(await page.poll(feed("KXBTC15M", "130000", { market: "KXBTC15M-A" }), eth, opened + 45 * MIN + 30000), "Running");
+});
+
+test("dashboard never shows zeros for money it could not read", async () => {
+  const html = fs.readFileSync(path.join(dashboardDir, "index.html"), "utf8");
+  for (const id of ["kpi-today", "kpi-settled", "kpi-pending", "kpi-fills", "kpi-winrate"]) {
+    assert.match(html, new RegExp(`id="${id}">—<`), `${id} before the first answer`);
+  }
+  const good = { slug: "a", name: "A", control_state: "active", settled_net_usd: "-3.00", starting_balance_usd: "100.00" };
+  const unread = { slug: "b", name: "B", control_state: "starting", settled_net_usd: "0.00", starting_balance_usd: "0.00", error: "failed to read run state: storage" };
+  let strategies = [unread];
+  const { $, tick, settle } = openPage(async (url) => reply(200, url === "/api/status"
+    ? { mode: "paper", runtime_state: "live_arena", scorecard: { strategies }, sources: { sources: [], markets: [] }, controls: {} }
+    : { strategies: [], recordings: [] }));
+  await settle();
+  assert.equal($("run-state-title").textContent, "1 of 1 strategies could not be read", "it may well be trading");
+  assert.equal($("kpi-settled").textContent, "—");
+  assert.equal($("kpi-pending").textContent, "—");
+  strategies = [good, unread];
+  tick(2000);
+  await settle();
+  assert.equal($("kpi-settled").textContent, "-$3.00");
+  assert.match($("kpi-settled-note").textContent, /1 of 2 strategies/);
 });
 
 test("dashboard shows today's result from the engine's figure for the current UTC day", async () => {

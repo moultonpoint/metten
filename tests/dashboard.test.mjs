@@ -184,7 +184,7 @@ function openPage(fetch, deviceNow = Date.now, touch = false) {
     dataset: {}, style: { setProperty() {} }, classList: { add() {}, remove() {}, toggle() {} }, on: {},
     addEventListener(type, handler) { this.on[type] = handler; },
     setAttribute() {}, removeAttribute() {}, getAttribute: () => null, appendChild: (child) => child,
-    replaceChildren() {}, querySelectorAll: () => [], querySelector: node, open: false, close() { this.open = false; }, showModal() { this.open = true; }, focus() {},
+    replaceChildren() {}, querySelectorAll: () => [], querySelector: node, closest: () => null, open: false, close() { this.open = false; }, showModal() { this.open = true; }, focus() {},
   });
   const $ = (id) => elements.get(id) ?? elements.set(id, node()).get(id);
   $("status-banner").hidden = true;
@@ -463,6 +463,36 @@ test("dashboard never shows zeros for money it could not read", async () => {
   tick(2000);
   await settle();
   assert.equal($("kpi-pending").textContent, "$0.00");
+});
+
+test("dashboard never shows another strategy's trades, or none, for trades it could not read", async () => {
+  let broken = ["b"];
+  const row = { source_market_id: "KXBTC15M-A", paper_market_id: "1", open_utc_ms: "1000", settled_net: "100000000", filled_quantity: "1", side: "yes", reason: "settled" };
+  const strategies = ["a", "b"].map((slug) => ({ slug, name: slug, control_state: "active", settled_net_usd: "1.00", starting_balance_usd: "100.00" }));
+  const page = openPage(async (url) => {
+    const slug = (/^\/api\/strategies\/(.)\/history/.exec(url) || [])[1];
+    if (slug) return broken.includes(slug) ? reply(500, {}) : reply(200, { name: slug, mode: "paper", markets: [row], next_cursor: null });
+    if (url !== "/api/status") return reply(200, { strategies: [], recordings: [] });
+    return reply(200, { mode: "paper", runtime_state: "live_arena", scorecard: { strategies }, sources: { sources: [], markets: [] }, controls: {} });
+  });
+  const { $, made, settle } = page;
+  const drawn = () => made.splice(0).map((node) => node.textContent);
+  const choose = async (slug) => { drawn(); $("journal-strategy-select").value = slug; $("journal-strategy-select").on.change({ target: $("journal-strategy-select") }); await settle(); };
+  await settle();
+  assert.equal($("nav-count-journal").textContent, "1");
+  await choose("b");
+  assert.equal($("nav-count-journal").textContent, "—", "the trades of a are not b's");
+  const told = drawn();
+  assert.ok(told.includes("Not known: the trades could not be read."));
+  assert.ok(!told.some((text) => /^No (finished trades|markets recorded)/.test(text)));
+  // One failed refresh of trades already here leaves them, with the banner above.
+  await choose("a");
+  broken = ["a", "b"];
+  await choose("a");
+  assert.equal($("nav-count-journal").textContent, "1");
+  assert.match($("status-banner-text").textContent, /Unable to load journal for a/);
+  // Before any answer nothing is said to be empty.
+  assert.doesNotMatch(fs.readFileSync(path.join(dashboardDir, "index.html"), "utf8"), /No finished trades yet|No markets recorded yet|nav-count-journal">0/);
 });
 
 test("dashboard shows today's result from the engine's figure for the current UTC day", async () => {

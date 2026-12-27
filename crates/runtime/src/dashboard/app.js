@@ -333,6 +333,7 @@
 
   const OLD_PRICE_MS = 120000; // the same limit as the watcher on the bot's computer
   const ANSWER_MS = 10000; // a status that takes longer has failed
+  const TRADES_UNREAD = "Not known: the trades could not be read.";
 
   function assetName(series) {
     return { KXBTC15M: "Bitcoin", KXETH15M: "Ethereum", KXSOL15M: "Solana" }[series] || series;
@@ -534,6 +535,7 @@
     filter: "all",
     journalMode: "arena", // "arena" | "replay"
     journalRows: [],
+    journalOf: null, // the strategy those rows belong to, once read
     journalNextCursor: null,
     overviewReplayOutcomes: null, // populated when user clicks Run Replay Benchmark in Standby
     overviewReplayMeta: null,
@@ -1240,7 +1242,7 @@
       }
       tr.appendChild(tdWin);
 
-      tr.appendChild(tableCell("Fees", formatUsdString(s.total_fees_usd, false), "num"));
+      tr.appendChild(tableCell("Fees", unknown ? "—" : formatUsdString(s.total_fees_usd, false), "num"));
 
       const top = topSkipReason(s.skip_reasons);
       const tdSkip = tableCell("Usual reason not bought", top ? null : "None");
@@ -1338,6 +1340,7 @@
 
   function showReplayInJournal(outcome, recordingPath, openJournalView) {
     state.journalMode = "replay";
+    state.journalOf = null;
     state.journalRows = Array.isArray(outcome.markets) ? outcome.markets : [];
     state.journalNextCursor = null;
 
@@ -1385,6 +1388,7 @@
         }
       } else {
         state.journalRows = incoming;
+        state.journalOf = slug;
       }
       state.journalNextCursor = data.next_cursor || null;
       $("journal-subtitle").textContent = `${data.name}, ${data.mode === "live" ? "real money" : "paper money"}`;
@@ -1400,6 +1404,18 @@
     } catch (err) {
       if (err && err.name === "AbortError") return;
       showBanner(`Unable to load journal for ${slug}: ${err.message}`, "loss");
+      if (seq !== state.historySeq || state.journalMode !== "arena" || state.journalOf === slug) return;
+      // What is on screen belongs to another strategy.
+      state.journalOf = null;
+      state.journalRows = [];
+      state.journalNextCursor = null;
+      $("journal-subtitle").textContent = "";
+      renderJournalTable();
+      if (!state.overviewReplayOutcomes) {
+        $("overview-chart-title").textContent = "Profit Over Time";
+        $("overview-chart-meta").textContent = slug;
+        renderEquityChart($("overview-chart-wrap"), [], TRADES_UNREAD);
+      }
     } finally {
       if (beforeCursor) state.loadingMore = false;
     }
@@ -1409,13 +1425,14 @@
     const tbody = $("journal-tbody");
     tbody.replaceChildren();
     const filtered = filterJournalMarkets(state.journalRows, state.filter);
-    $("nav-count-journal").textContent = String(state.journalRows.length);
-    $("journal-count").textContent = `${filtered.length} ${filtered.length === 1 ? "market" : "markets"} shown`;
+    const unread = state.journalMode === "arena" && !state.journalOf;
+    $("nav-count-journal").textContent = unread ? "—" : String(state.journalRows.length);
+    $("journal-count").textContent = unread ? "" : `${filtered.length} ${filtered.length === 1 ? "market" : "markets"} shown`;
     $("btn-load-more").hidden = state.journalMode !== "arena" || !state.journalNextCursor;
 
     if (!filtered.length) {
       const tr = tableRow();
-      const empty = state.journalRows.length ? "No markets match this filter." : "No markets recorded yet.";
+      const empty = state.journalRows.length ? "No markets match this filter." : unread ? TRADES_UNREAD : "No markets recorded yet.";
       tr.appendChild(el("td", { role: "cell", colspan: "9", class: "empty-cell" }, empty));
       tbody.appendChild(tr);
       return;
@@ -1998,7 +2015,7 @@
       state.overviewReplayMeta = null;
       state.lastArenaRenderKey = "";
       $("overview-chart-title").textContent = "Profit Over Time";
-      renderEquityChart($("overview-chart-wrap"), [], "No finished trades yet.");
+      renderEquityChart($("overview-chart-wrap"), [], "Not loaded yet.");
       if (state.status) renderStatus(state.status);
     });
 

@@ -2198,16 +2198,17 @@ pub fn check_entry() -> Option<i32> {
 /// Touching this file in the workspace stops a `--paper-run` after the current market.
 pub const STOP_FILE: &str = "stop-after-market";
 const RUN_POLL: Duration = Duration::from_millis(250);
-/// How long Go may keep naming the same disconnected source before `--paper-run` gives up.
+/// How long Go may keep finding the engine busy before a first start gives up. A source that is
+/// down has no limit: Go waits for it until it is back or the operator stops the command.
 const LATE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 /// How long a stopped `--paper-run` asks for its last holdings' final results before printing.
 const SETTLE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 300 });
 /// How long a holding left by the run before may take to settle before Go: its market may still
 /// have a whole window to run when that run ended, then its result is published. A restart's Go
-/// also waits this long for a feed that is down.
+/// also waits this long for a busy engine.
 const GO_SETTLE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 4 } else { 1200 });
-/// How often that wait connects Kalshi again while it is down: at most 40 times in 20 minutes.
-const RECONNECT_EVERY: Duration = Duration::from_secs(30);
+/// How often a wait connects a source again while it is down.
+const RECONNECT_EVERY: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
 /// Decision 4 (issue #99): a run the engine stopped on an error starts again, at most this many
 /// times within `RESTART_WINDOW`; the next error ends the command.
 const RESTARTS: usize = 3;
@@ -2236,7 +2237,7 @@ pub fn run_args() -> Option<Result<[std::path::PathBuf; 2], &'static str>> {
 }
 
 /// A headless observed paper run: saves the strategy, connects each required source, then starts
-/// an observed paper run and retries only while a feed is late. Touching `stop-after-market` in
+/// an observed paper run, waiting as long as a feed is down. Touching `stop-after-market` in
 /// the workspace (or sending SIGTERM/SIGINT via `paper_run_with_stop`) stops cleanly after the
 /// current market and returns the engine's summary and history.
 pub fn paper_run(
@@ -2339,7 +2340,7 @@ pub fn paper_run_with_stop(
     let mut restarts: Vec<Instant> = Vec::new();
     loop {
         // The run's report, why it is not a clean finish, and whether the engine stopped it; none
-        // when the stop file or termination signal ends a restart before its run starts.
+        // when the stop file or termination signal ends the wait before its run starts.
         let mut run = || -> Result<Option<(Value, Option<String>, bool)>, String> {
             // A holding the last run's wait left pending blocks every new start: settle it first.
             let mut latest = json!(engine.paper_latest().map_err(not_started)?);
@@ -2350,8 +2351,8 @@ pub fn paper_run_with_stop(
                     id,
                     &mut latest,
                     GO_SETTLE_LIMIT,
-                    Some(&stop),
-                    Some(stop_signal),
+                    Some(&|| stop_requested() || refused().is_some()),
+                    refused,
                     connect,
                     paper,
                 )
@@ -2366,6 +2367,9 @@ pub fn paper_run_with_stop(
                         });
                     }
                     return Ok(None);
+                }
+                if let Some(reason) = refused().filter(|_| waited.is_some()) {
+                    return Err(reason);
                 }
                 if let Some(why) = waited {
                     return Err(format!(
@@ -2393,20 +2397,19 @@ pub fn paper_run_with_stop(
                 Value::Null
             };
             let go = go(&settings, &continues, version)?;
-            // The feed loss that stopped a run may outlast a first Go's wait: a restart waits as
-            // long as a settle and connects the source again, as the window's Connect does.
             let late = if restarted {
                 GO_SETTLE_LIMIT
             } else {
                 LATE_LIMIT
             };
-            let mut reconnected: Option<Instant> = None;
+            // A first start has only just connected; a restart's source may be long gone.
+            let mut reconnected = (!restarted).then(Instant::now);
             let mut waiting = ("", Instant::now());
             let run_id = loop {
                 if let Some(reason) = refused() {
                     return Err(reason);
                 }
-                if restarted && stop_requested() {
+                if stop_requested() {
                     return Ok(None);
                 }
                 match paper(go.clone()) {
@@ -2416,28 +2419,23 @@ pub fn paper_run_with_stop(
                     }
                     // `busy`: the run before is still finishing its last input.
                     Err(e) if e.code.ends_with("_disconnected") || e.code == "busy" => {
-                        let (name, source) = match e.code {
-                            "kalshi_disconnected" => ("Kalshi", Some(strategy::Source::Kalshi)),
-                            "brti_disconnected" => {
-                                (series.asset.index_id, Some(strategy::Source::Brti))
-                            }
-                            "coinbase_disconnected" => {
-                                ("Coinbase", Some(strategy::Source::Coinbase))
-                            }
-                            "kraken_disconnected" => ("Kraken", Some(strategy::Source::Kraken)),
-                            code => (code, None),
+                        let source = match e.code {
+                            "kalshi_disconnected" => Some(strategy::Source::Kalshi),
+                            "brti_disconnected" => Some(strategy::Source::Brti),
+                            "coinbase_disconnected" => Some(strategy::Source::Coinbase),
+                            "kraken_disconnected" => Some(strategy::Source::Kraken),
+                            _ => None,
                         };
                         if waiting.0 != e.code {
                             eprintln!("paper run waiting: {}", e.code);
                             waiting = (e.code, Instant::now());
-                        } else if waiting.1.elapsed() >= late {
-                            // Connected but quiet looks the same to Go: no usable data either way.
+                        } else if source.is_none() && waiting.1.elapsed() >= late {
                             return Err(format!(
-                                "paper run not started: no usable data from {name} for {} s",
+                                "paper run not started: the run before was still busy after {} s",
                                 late.as_secs()
                             ));
                         }
-                        if let Some(source) = source.filter(|_| restarted)
+                        if let Some(source) = source
                             && reconnected.is_none_or(|at| at.elapsed() >= RECONNECT_EVERY)
                         {
                             reconnected = Some(Instant::now());
@@ -2503,14 +2501,12 @@ pub fn paper_run_with_stop(
             let waited = if wait.is_zero() {
                 None
             } else {
-                let interrupt = unasked.then_some(stop.as_path());
-                let signal = unasked.then_some(stop_signal);
                 settle(
                     run_id,
                     &mut summary["run"],
                     wait,
-                    interrupt,
-                    signal,
+                    unasked.then_some(&stop_requested as &dyn Fn() -> bool),
+                    refused,
                     connect,
                     paper,
                 )
@@ -2580,7 +2576,7 @@ pub fn paper_run_with_stop(
         let why = match outcome {
             // Only a run the engine stopped restarts: never an unresolved one or one asked to stop.
             Ok(None) => {
-                eprintln!("paper run not restarted: {} was touched", stop.display());
+                eprintln!("no paper run started: stop requested ({})", stop.display());
                 return Ok(document(reports));
             }
             Ok(Some((report, why, error))) => {
@@ -2612,8 +2608,9 @@ pub fn paper_run_with_stop(
 }
 
 /// Asks for stopped run `run_id`'s pending results as the window's Check remaining outcomes does,
-/// until `run` (its summary) holds none, `limit` passes or the `interrupt` file appears; then,
-/// what it was waiting on.
+/// until `run` (its summary) holds none, `limit` passes or `interrupt` asks it to end; then, what
+/// it was waiting on. A wait that can be interrupted does not count time Kalshi is down against
+/// `limit`, unless Kalshi `refused` access.
 /// Results are read by Kalshi's source task, which ends for good on a failure other than a
 /// dropped connection; while Kalshi is down the wait connects it again, as the window's Connect
 /// does (that restarts only a task that has ended).
@@ -2621,22 +2618,21 @@ fn settle(
     run_id: i64,
     run: &mut Value,
     limit: Duration,
-    interrupt: Option<&std::path::Path>,
-    signal: Option<&AtomicBool>,
+    interrupt: Option<&dyn Fn() -> bool>,
+    refused: &dyn Fn() -> Option<String>,
     connect: &mut dyn FnMut(strategy::Source) -> Result<(), String>,
     paper: &mut dyn FnMut(Request) -> Result<Value, Failure>,
 ) -> Result<Option<&'static str>, Failure> {
-    let settle_by = Instant::now() + limit;
-    let mut refused = None;
+    let mut settle_by = Instant::now() + limit;
+    let mut blocker = None;
     let mut reconnected: Option<Instant> = None;
     while run["pending_holdings"] == true {
-        if interrupt.is_some_and(std::path::Path::exists)
-            || signal.is_some_and(|s| s.load(Ordering::SeqCst))
-        {
+        let pass = Instant::now();
+        if interrupt.is_some_and(|asked| asked()) {
             return Ok(Some("stop was requested"));
         }
-        if Instant::now() >= settle_by {
-            return Ok(Some(match refused {
+        if pass >= settle_by {
+            return Ok(Some(match blocker {
                 Some("kalshi_disconnected") => "Kalshi not connected",
                 Some(_) => "the run had not ended",
                 None => "Kalshi had not published it",
@@ -2645,7 +2641,7 @@ fn settle(
         match paper(Request::CheckSettlement { run_id }) {
             Ok(reply) => {
                 *run = reply["run"].clone();
-                refused = None;
+                blocker = None;
             }
             Err(e) if matches!(e.code, "run_active" | "kalshi_disconnected") => {
                 if e.code == "kalshi_disconnected"
@@ -2659,11 +2655,14 @@ fn settle(
                         eprintln!("paper run {run_id}: {why}");
                     }
                 }
-                refused = Some(e.code)
+                blocker = Some(e.code)
             }
             Err(e) => return Err(e),
         }
         thread::sleep(RUN_POLL);
+        if blocker == Some("kalshi_disconnected") && interrupt.is_some() && refused().is_none() {
+            settle_by += pass.elapsed();
+        }
     }
     Ok(None)
 }
@@ -6312,6 +6311,25 @@ mod tests {
             assert_eq!(result.unwrap_err(), error);
             assert_eq!(polls.get(), OUTAGE_POLLS);
         }
+    }
+    /// A stopped run's holding is not waited on forever when Kalshi refuses the key.
+    #[test]
+    fn a_holdings_wait_still_ends_at_its_limit_when_kalshi_refuses_access() {
+        let mut polls = 0;
+        let waited = settle(
+            1,
+            &mut json!({"pending_holdings": true}),
+            RUN_POLL * 2,
+            Some(&|| false),
+            &|| Some("kalshi access refused".into()),
+            &mut |_| Ok(()),
+            &mut |_| {
+                polls += 1;
+                assert!(polls < 20, "no limit");
+                Err(Failure::new("kalshi_disconnected"))
+            },
+        );
+        assert_eq!(waited.unwrap(), Some("Kalshi not connected"));
     }
     /// Kalshi is down for longer than the limit on the last run's holding when a command starts.
     /// The limit counts only while Kalshi is reachable: the holding settles and the new run starts

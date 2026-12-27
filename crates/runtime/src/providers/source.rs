@@ -467,6 +467,11 @@ impl SourceWorker {
                     self.progress = None;
                     self.index_requested = false;
                     self.kalshi.reconnect();
+                    // A block lasts as long as its connection; only a source switched off stays so.
+                    for stream in MARKET_STREAMS {
+                        self.blocked[stream as usize] = !self.enabled[0];
+                    }
+                    self.blocked[metten_engine::sources::Stream::Brti as usize] = !self.enabled[1];
                 }
                 Provider::Coinbase => self.coinbase.reconnect(),
                 Provider::Kraken => self.kraken.reconnect(),
@@ -3445,6 +3450,9 @@ impl SourceWorker {
     }
 }
 
+/// How long a connection whose market streams are blocked is kept before a new one replaces it.
+const BLOCKED_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 60 });
+
 async fn run_metadata(
     transport: &transport::Transport,
     mut latest: watch::Receiver<Option<Arc<SourceView>>>,
@@ -3467,6 +3475,7 @@ async fn run_metadata(
     let mut failure_logged = false;
     // A verified market still without `floor_strike` is read again, at most every 15 s.
     let mut reread_at: Option<Instant> = None;
+    let mut blocked_since: Option<Instant> = None;
     loop {
         if *stop.borrow() || !fence.current(fence.token()) {
             return Err(Failure::Stopped);
@@ -3623,20 +3632,9 @@ async fn run_metadata(
                                 },
                                 terminal: true,
                             });
-                            // Market data has stopped for good; closed holdings still need
-                            // their results, read over HTTP.
-                            loop {
-                                let view = latest.borrow().clone();
-                                if let Some(view) = view {
-                                    read_one_result(transport, &mut stop, &fence, &view).await?;
-                                }
-                                wait(
-                                    &mut stop,
-                                    Instant::now() + Duration::from_secs(2),
-                                    Duration::from_secs(1),
-                                )
-                                .await?;
-                            }
+                            // Market data stops until a new connection; closed holdings' results
+                            // are still read below.
+                            Some(error)
                         }
                     };
                     // A stop is a newer revocation or shutdown, not a failed read: no line, no wait.
@@ -3667,6 +3665,12 @@ async fn run_metadata(
         // wall-clock jump during it is still checked below.
         let view = latest.borrow().clone();
         if let Some(view) = view {
+            // Every strategy needs the book, and nothing unblocks it on a live connection.
+            if !view.blocked[Stream::Book as usize] {
+                blocked_since = None;
+            } else if blocked_since.get_or_insert(instant).elapsed() >= BLOCKED_LIMIT {
+                return Err(Failure::Transport);
+            }
             read_one_result(transport, &mut stop, &fence, &view).await?;
         }
         let end = (Instant::now(), utc_now_ms()?);

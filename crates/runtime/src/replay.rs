@@ -41,8 +41,12 @@ const SERIES_RECORDING_VERSION: u8 = 2;
 pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 /// Default target size per rolling compressed segment (4 MiB).
 pub const DEFAULT_MAX_SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
+/// Reads kept per segment, so that replay can load any one of them.
+const MAX_SEGMENT_FRAMES: usize = 100_000;
 /// Longest stretch of a tape a crash can lose, by its own clock.
 const FLUSH_MS: u64 = 1000;
+/// How long the recorder waits, by the tape's clock, after a failed write.
+const RETRY_MS: u64 = 1000;
 /// Default maximum retention age for closed recording segments (14 days).
 pub const DEFAULT_MAX_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 /// Default bounded in-memory frame queue separating live feed ingestion from disk I/O.
@@ -568,6 +572,8 @@ struct SegmentWriter {
     effective_segment_cap: u64,
     seq: u64,
     active: Option<Segment>,
+    /// The time of the last failure. The next try waits, so a full disk does not keep it busy.
+    failed_utc: Option<i64>,
 }
 
 /// The segment being written. It starts from nothing, so it reads without any other.
@@ -578,6 +584,7 @@ struct Segment {
     encoder: Encoder,
     /// Compressed bytes on disk.
     bytes: u64,
+    frames: usize,
     flushed_utc: i64,
 }
 
@@ -593,6 +600,7 @@ impl SegmentWriter {
             effective_segment_cap,
             seq: 0,
             active: None,
+            failed_utc: None,
         };
         writer.prune(writer.config.max_total_bytes);
         writer
@@ -611,7 +619,7 @@ impl SegmentWriter {
     }
 
     fn open(&mut self, now_utc: i64) -> std::io::Result<Segment> {
-        // Leave room for the whole new segment, so the total never passes the cap.
+        // Leave room for the whole new segment, so the total passes the cap by one flush at most.
         let room = self.effective_segment_cap;
         self.prune(self.config.max_total_bytes.saturating_sub(room));
         let name = format!("frames-{:016}-{:06}.jsonl.gz", unix_now_ms(), self.seq);
@@ -627,6 +635,7 @@ impl SegmentWriter {
             thinner: Thinner::default(),
             encoder: Encoder::default(),
             bytes: 0,
+            frames: 0,
             flushed_utc: now_utc,
         })
     }
@@ -635,21 +644,29 @@ impl SegmentWriter {
         if frame.deferred {
             return;
         }
-        if (self.active.as_ref()).is_some_and(|s| s.bytes >= self.effective_segment_cap) {
+        if (self.active.as_ref()).is_some_and(|s| {
+            s.bytes >= self.effective_segment_cap || s.frames >= MAX_SEGMENT_FRAMES
+        }) {
             self.close();
+        }
+        let now_utc = frame.now_utc;
+        if (self.failed_utc).is_some_and(|at| now_utc.abs_diff(at) < RETRY_MS) {
+            self.counters.frames_dropped.fetch_add(1, Ordering::Relaxed);
+            return;
         }
         let mut segment = match self.active.take() {
             Some(segment) => segment,
-            None => match self.open(frame.now_utc) {
+            None => match self.open(now_utc) {
                 Ok(segment) => segment,
                 Err(_) => {
+                    self.failed_utc = Some(now_utc);
                     self.counters.frames_dropped.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
             },
         };
-        let now_utc = frame.now_utc;
         let frames = segment.thinner.push(frame);
+        segment.frames += frames.len();
         let mut written = segment.write(&frames);
         if written.is_ok() && now_utc.abs_diff(segment.flushed_utc) >= FLUSH_MS {
             segment.flushed_utc = now_utc;
@@ -657,6 +674,9 @@ impl SegmentWriter {
         }
         if self.count(&mut segment, frames.len(), written) {
             self.active = Some(segment);
+            self.failed_utc = None;
+        } else {
+            self.failed_utc = Some(now_utc);
         }
     }
 
@@ -1202,6 +1222,41 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_failed_write_is_tried_again_only_a_second_later() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("recordings");
+        let counters = Arc::new(RecorderCounters {
+            frames_written: AtomicU64::new(0),
+            frames_dropped: AtomicU64::new(0),
+            bytes_written: AtomicU64::new(0),
+            segments_pruned: AtomicU64::new(0),
+        });
+        let config = RecorderConfig {
+            dir: dir.clone(),
+            max_total_bytes: 1 << 20,
+            max_segment_bytes: 1 << 20,
+            max_age: DEFAULT_MAX_AGE,
+            queue_capacity: 1,
+        };
+        let mut writer = SegmentWriter::new(config, counters.clone());
+        let mut write = |now_utc| {
+            writer.write_frame(Frame {
+                now_utc,
+                ..Default::default()
+            });
+            let count = |c: &AtomicU64| c.load(Ordering::Relaxed);
+            (
+                count(&counters.frames_written),
+                count(&counters.frames_dropped),
+            )
+        };
+        assert_eq!(write(1_000), (0, 1));
+        fs::create_dir(&dir).unwrap();
+        assert_eq!(write(1_999), (0, 2));
+        assert_eq!(write(2_000), (1, 2));
     }
 
     #[test]

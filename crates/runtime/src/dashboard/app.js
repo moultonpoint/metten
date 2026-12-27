@@ -1157,9 +1157,13 @@
   }
 
   // A working strategy whose series has no prices cannot trade, whatever its state says.
+  // Until the catalog tells which series it trades, any silent one may be its own.
   function noPrices(s) {
-    const price = state.prices.find((p) => p.series === state.seriesOf.get(s.slug));
-    return Boolean(price && !halted(s) && !["ok", "waiting"].includes(price.state));
+    if (halted(s)) return "";
+    const series = state.seriesOf.get(s.slug);
+    const own = state.prices.filter((p) => !series || p.series === series);
+    const silent = own.filter((p) => !["ok", "waiting"].includes(p.state));
+    return !silent.length ? "" : silent.length === own.length ? "No prices" : "Prices not known";
   }
 
   function renderArenaTableIfChanged(strategies, isReplayPreview) {
@@ -1199,7 +1203,7 @@
             ? "badge--warn"
             : "";
       const silent = !isReplayPreview && noPrices(s);
-      meta.appendChild(el("span", { class: `badge ${isReplayPreview && !s.error ? "" : silent ? "badge--loss" : stateCls}` }, s.error ? "Error" : isReplayPreview ? "Replay" : silent ? "No prices" : plainWords(s.control_state)));
+      meta.appendChild(el("span", { class: `badge ${isReplayPreview && !s.error ? "" : silent ? "badge--loss" : stateCls}` }, s.error ? "Error" : isReplayPreview ? "Replay" : silent || plainWords(s.control_state)));
       meta.appendChild(el("span", { translate: "no" }, isReplayPreview ? s.slug : `${s.slug} · ${s.control_state}`));
       box.appendChild(meta);
       if (s.error) box.appendChild(el("span", { class: "kpi-note text-loss" }, s.error));

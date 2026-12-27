@@ -189,10 +189,11 @@ function openPage(fetch, deviceNow = Date.now, touch = false) {
   const $ = (id) => elements.get(id) ?? elements.set(id, node()).get(id);
   $("status-banner").hidden = true;
   const timers = [];
+  const made = [];
   const localStorage = { getItem: () => null, setItem() {} };
   const sandbox = {
     document: {
-      hidden: false, readyState: "complete", getElementById: $, createElement: node, createElementNS: node,
+      hidden: false, readyState: "complete", getElementById: $, createElement: () => (made.push(node()), made.at(-1)), createElementNS: node,
       createTextNode: node, querySelectorAll: () => [], addEventListener() {}, documentElement: node(), body: node(),
     },
     window: {
@@ -206,6 +207,7 @@ function openPage(fetch, deviceNow = Date.now, touch = false) {
   vm.runInNewContext(fs.readFileSync(path.join(dashboardDir, "app.js"), "utf8"), sandbox);
   return {
     $,
+    made,
     tick: (every) => timers.forEach(([ms, handler]) => { if (ms === every) handler(); }),
     settle: () => new Promise((resolve) => setTimeout(resolve, 5)),
   };
@@ -341,17 +343,19 @@ test("dashboard never says Running while a coin has no prices, and tells when th
   });
   const strategies = ["a", "b"].map((slug) => ({ slug, name: slug, control_state: "active", settled_net_usd: "0.00", starting_balance_usd: "100.00" }));
   let series;
+  let catalog = [{ slug: "a", name: "a", json: "{}" }, { slug: "b", name: "b", json: '{"series":"KXETH15M"}' }];
   const load = async (btc, eth) => {
     series = { ...(btc && { KXBTC15M: btc }), ...(eth && { KXETH15M: eth }) };
     const page = openPage(async (url) => {
-      if (url === "/api/strategies") return reply(200, { strategies: [{ slug: "a", name: "a", json: "{}" }, { slug: "b", name: "b", json: '{"series":"KXETH15M"}' }] });
+      if (url === "/api/strategies") return catalog ? reply(200, { strategies: catalog }) : reply(500, {});
       if (url !== "/api/status") return reply(200, { strategies: [], recordings: [] });
       const [first] = Object.values(series);
       return reply(200, { mode: "paper", runtime_state: "live_arena", server_utc_ms: now, scorecard: { strategies }, controls: {}, sources: { ...first, series } });
     }, () => now);
     await page.settle();
     const title = () => page.$("run-state-title").textContent;
-    return { ...page, title, poll: async (btc, eth, at = now) => {
+    const badges = () => page.made.map((node) => node.textContent).filter((text) => /^(Running|No prices|Prices not known)$/.test(text)).slice(-2);
+    return { ...page, title, badges, poll: async (btc, eth, at = now) => {
       now = at;
       series = { ...(btc && { KXBTC15M: btc }), ...(eth && { KXETH15M: eth }) };
       page.tick(2000);
@@ -382,6 +386,19 @@ test("dashboard never says Running while a coin has no prices, and tells when th
   // From the first load on, whichever of the two answers comes first.
   page = await load(feed("KXBTC15M", "300000"), eth);
   assert.match(page.$("workspace-subtitle").textContent, /1 of 2 strategies cannot buy/);
+
+  assert.deepEqual(page.badges(), ["No prices", "Running"]);
+
+  // Without the list of strategies the page cannot tell which coin each one trades, so no badge says Running.
+  const listed = catalog;
+  catalog = null;
+  page = await load(feed("KXBTC15M", "300000"), eth);
+  assert.deepEqual(page.badges(), ["Prices not known", "Prices not known"]);
+  await page.poll(feed("KXBTC15M", "300000"), feed("KXETH15M", "240000"));
+  assert.deepEqual(page.badges(), ["No prices", "No prices"]);
+  await page.poll(feed("KXBTC15M", "500"), eth);
+  assert.deepEqual(page.badges(), ["Running", "Running"]);
+  catalog = listed;
 
   // Loaded only now, the page has no time to give and does not guess one.
   now = opened + 20 * MIN;

@@ -1,4 +1,4 @@
-//! Compact observed tapes: which frames a recording needs, and how they are stored.
+//! Compact observed tapes: how a recording's frames are stored.
 //!
 //! A segment is gzip-compressed JSON lines. A *key line* is one complete frame
 //! (`RecordedFrame` version 1 or 2, as in the older uncompressed tapes). A version 3 *delta line*
@@ -6,13 +6,13 @@
 //! lines, so it reads without any other.
 
 use crate::{
-    paper::{Frame, FrameValue, HEARD_MS, WINDOW_MS},
+    paper::{Frame, FrameValue},
     replay::{RecordedFrame, WireMarket, WireMetadata, WireResult, is_false, parse_decimal_opt},
 };
 use flate2::read::MultiGzDecoder;
 use metten_engine::{
     sources::Stream,
-    strategy::{Decimal, MarketSeries, Side, Source},
+    strategy::{Decimal, MarketSeries},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -23,12 +23,6 @@ use std::{
 };
 
 const DELTA_PREFIX: &[u8] = b"{\"v\":3,";
-/// Quiet frames are kept at least this often, and no stream's freshness lags further behind.
-const QUIET_MS: i64 = 1000;
-/// Frames kept whole after a start or an interruption, while a strategy sets up again.
-const WHOLE_FRAMES: u32 = 16;
-/// Far below the freshness limit: no gap this long is ever summarized.
-const HEARD_GAP_MS: i64 = HEARD_MS / 2;
 /// The longest line read, so a corrupt or hostile compressed file cannot fill memory.
 const MAX_LINE_BYTES: u64 = 16 * 1024 * 1024;
 /// The most values one line gives, and the most its shapes list: a short line can repeat them.
@@ -56,200 +50,6 @@ fn latest(confirmations: &[(i64, usize)]) -> [Option<i64>; 6] {
 }
 fn listed(latest: [Option<i64>; 6]) -> Vec<(i64, usize)> {
     (0..6).filter_map(|s| Some((latest[s]?, s))).collect()
-}
-
-/// Everything Go checks in a frame besides `open`: streams heard and values shown.
-type Ready = ([bool; 6], Vec<(Source, &'static str, Option<Side>)>);
-fn ready(frame: &Frame) -> Ready {
-    (
-        std::array::from_fn(|s| frame.heard(s, i64::MIN)),
-        seeds(frame).map(|v| (v.source, v.field, v.side)).collect(),
-    )
-}
-fn covers(a: &Ready, b: &Ready) -> bool {
-    (0..6).all(|s| a.0[s] || !b.0[s]) && b.1.iter().all(|v| a.1.contains(v))
-}
-
-struct Lane {
-    /// The last frame kept, and the latest confirmation per stream up to it.
-    kept: Frame,
-    kept_heard: [Option<i64>; 6],
-    /// The last frame seen, if it was dropped: kept after all when the next one is critical.
-    held: Option<Frame>,
-    now_utc: i64,
-    heard: [Option<i64>; 6],
-    whole: u32,
-    ready: Vec<Ready>,
-}
-
-/// What a run may still be waiting for. A new segment does not change it.
-struct Clock {
-    /// The latest `now_utc` so far. A run ignores reads from before it, after the clock steps
-    /// back, then starts over at the first read to reach it again.
-    latest: i64,
-    /// When runs that could have started so far count from: `read_utc`, which may be ahead.
-    starting: Vec<i64>,
-}
-
-/// Drops the frames that cannot change a replay: nothing happened in them, and the frame kept
-/// before them already says the same. Every price, trade, market, result, gap and loss is kept.
-///
-/// shortcut: a run renews a value's freshness at whichever read comes first, so dropped reads can
-/// move its end by up to a second. That shows only if a series then has no reads at all for 5 to
-/// 10 s, upgrade by making `Observed::renew` independent of the reads.
-/// shortcut: with over 64 unsettled holdings a run asks for results a page per read, so a settlement
-/// can move to a later read, upgrade by keeping every `rotated` read.
-#[derive(Default)]
-pub(crate) struct Thinner {
-    lanes: BTreeMap<&'static str, Lane>,
-    clocks: BTreeMap<&'static str, Clock>,
-    /// A time earlier segments may have reached.
-    after: i64,
-}
-
-impl Thinner {
-    /// Goes on from segments whose feeds may have reached `after`.
-    pub(crate) fn after(after: i64) -> Self {
-        Self {
-            after,
-            ..Default::default()
-        }
-    }
-
-    /// Returns the frames to write now, in order.
-    pub(crate) fn push(&mut self, mut frame: Frame) -> Vec<Frame> {
-        // Book events are compared by price and size only, so their identities are never read.
-        for (_, _, values) in frame.changes.iter_mut().chain(&mut frame.seeds) {
-            for value in values.iter_mut().filter(|v| is_book(v.field)) {
-                value.identity.clear();
-            }
-        }
-        let own = latest(&frame.confirmations);
-        let now = frame.now_utc;
-        let able = ready(&frame);
-        let ahead: Vec<_> = (frame.read_utc > now)
-            .then_some(frame.read_utc)
-            .into_iter()
-            .collect();
-        let clock = (self.clocks.entry(frame.series.ticker)).or_insert(Clock {
-            latest: now.max(self.after),
-            starting: vec![],
-        });
-        let Some(lane) = self.lanes.get_mut(frame.series.ticker) else {
-            clock.starting.extend(ahead);
-            clock.latest = clock.latest.max(now);
-            self.lanes.insert(
-                frame.series.ticker,
-                Lane {
-                    kept: frame.clone(),
-                    kept_heard: own,
-                    held: None,
-                    now_utc: now,
-                    heard: own,
-                    whole: WHOLE_FRAMES,
-                    ready: vec![able],
-                },
-            );
-            return vec![frame];
-        };
-        let heard: [_; 6] = std::array::from_fn(|s| lane.heard[s].max(own[s]));
-        let before = lane.now_utc;
-        let fresh = |heard: [Option<i64>; 6], at: i64| {
-            heard.map(|h| h.is_some_and(|h| at.saturating_sub(h) < HEARD_MS))
-        };
-        let (was, is) = (fresh(lane.heard, before), fresh(heard, now));
-        let critical = frame.lost.contains(&true)
-            || !frame.metadata.is_empty()
-            || frame.open != lane.kept.open
-            || frame.epochs != lane.kept.epochs
-            || frame.markets != lane.kept.markets
-            || frame.results != lane.kept.results
-            || !(0..QUIET_MS).contains(&now.saturating_sub(before))
-            || now.div_euclid(WINDOW_MS as i64) != before.div_euclid(WINDOW_MS as i64)
-            || frame.changes.iter().any(|(utc, _, _)| *utc < before)
-            || (0..6).filter(|&s| s != Stream::Metadata as usize).any(|s| {
-                was[s] != is[s]
-                    || lane.heard[s]
-                        .zip(heard[s])
-                        .is_some_and(|(a, b)| b.saturating_sub(a) >= HEARD_GAP_MS)
-            });
-        // A run ignores reads from before its start, so it sets up from the first one after.
-        // While the clock is behind where it was, every read is kept, up to the one that catches up.
-        let waiting = clock.starting.len();
-        clock.starting.retain(|start| *start > now);
-        let begins = clock.starting.len() < waiting || before < clock.latest;
-        clock.latest = clock.latest.max(now);
-        let mut out = vec![];
-        if critical {
-            lane.ready.clear();
-        }
-        if critical || begins {
-            out.extend(lane.held.take());
-        } else if let Some(held) = lane.held.take() {
-            // What the dropped frames confirmed still counts.
-            for (utc, stream) in held.confirmations {
-                if own[stream].is_none() {
-                    frame.confirmations.push((utc, stream));
-                }
-            }
-        }
-        let starts = !lane.ready.iter().any(|old| covers(old, &able));
-        let quiet = frame.changes.is_empty() && frame.confirmations.is_empty();
-        let keep = critical
-            || begins
-            || starts
-            || !frame.changes.is_empty()
-            || (lane.whole > 0 && !quiet)
-            || frame.rotated != lane.kept.rotated
-            || now.saturating_sub(lane.kept.now_utc) >= QUIET_MS
-            || (0..6).any(|s| {
-                heard[s].is_some_and(|h| {
-                    lane.kept_heard[s].is_none_or(|k| h.saturating_sub(k) >= QUIET_MS)
-                })
-            })
-            || seeds(&frame)
-                .any(|v| !seeds(&lane.kept).any(|old| same_key(old, v) && same_value(old, v)));
-        if !critical && !begins && lane.whole == 0 {
-            frame.confirmations = listed(latest(&frame.confirmations));
-        }
-        lane.whole = if critical || begins || starts {
-            WHOLE_FRAMES
-        } else {
-            lane.whole.saturating_sub(1)
-        };
-        if starts {
-            lane.ready.push(able);
-            clock.starting.extend(ahead);
-        }
-        lane.now_utc = now;
-        // An interruption may have reset what a strategy has heard, so count afresh from here.
-        lane.heard = if critical { own } else { heard };
-        if keep {
-            // Folding leaves every confirmation since the last kept frame in this one.
-            let told = latest(&frame.confirmations);
-            lane.kept_heard = if critical || begins {
-                told
-            } else {
-                std::array::from_fn(|s| lane.kept_heard[s].max(told[s]))
-            };
-            lane.kept = frame.clone();
-            out.push(frame);
-        } else {
-            lane.held = Some(frame);
-        }
-        out
-    }
-
-    /// The last frame of each series, where it was dropped: a segment ends where its feed did, and
-    /// the next frame of each starts another.
-    pub(crate) fn finish(&mut self) -> Vec<Frame> {
-        let mut last: Vec<_> = std::mem::take(&mut self.lanes)
-            .into_values()
-            .filter_map(|lane| lane.held)
-            .collect();
-        last.sort_by_key(|f| f.now_utc);
-        last
-    }
 }
 
 /// Per value of the change, in order: price, quantity and identity. `None` is as predicted, and an
@@ -677,12 +477,19 @@ impl Decoder {
     }
 }
 
-/// Writes frames as the lines a [`Decoder`] turns back into exactly those frames.
+/// Writes frames as the lines a [`Decoder`] turns back into exactly those frames, but for the
+/// identities of book events: those are compared by price and size only, so nothing reads them.
 #[derive(Default)]
 pub(crate) struct Encoder(Decoder);
 
 impl Encoder {
-    pub(crate) fn line(&mut self, frame: &Frame) -> Result<Vec<u8>, String> {
+    pub(crate) fn line(&mut self, mut frame: Frame) -> Result<Vec<u8>, String> {
+        for (_, _, values) in frame.changes.iter_mut().chain(&mut frame.seeds) {
+            for value in values.iter_mut().filter(|v| is_book(v.field)) {
+                value.identity.clear();
+            }
+        }
+        let frame = &frame;
         let whole = |frame: &Frame| {
             serde_json::to_vec(&RecordedFrame::from_frame(frame)).map_err(|e| e.to_string())
         };
@@ -803,13 +610,10 @@ impl Iterator for Frames {
 mod tests {
     use super::*;
     use crate::{
-        paper::{EVIDENCE, FrameMarket},
-        replay::{
-            RecorderConfig, TickRecorder, load_recording, prune_recordings, replay_strategy_json,
-            unix_now_ms,
-        },
+        paper::FrameMarket,
+        replay::{RecorderConfig, TickRecorder, load_recording, prune_recordings, unix_now_ms},
     };
-    use serde_json::{Value, json};
+    use metten_engine::strategy::{Side, Source};
     use std::{fs, io::Write, path::Path, time::Duration};
 
     struct Random(u64);
@@ -843,7 +647,7 @@ mod tests {
     }
 
     const OPEN: i64 = 1_798_326_000_000;
-    const QUARTER: i64 = WINDOW_MS as i64;
+    const QUARTER: i64 = 900_000;
     const BOOK: usize = Stream::Book as usize;
     const TRADES: usize = Stream::Trades as usize;
     const BRTI: usize = Stream::Brti as usize;
@@ -1063,139 +867,6 @@ mod tests {
         }
     }
 
-    /// Strategies that between them read every feed, wait out durations, average history and count
-    /// updates. Each buys in ordinary conditions.
-    fn strategies() -> Vec<String> {
-        let input = |id: &str, source: &str, field: &str, side: bool| {
-            let mut input = json!({ "id": id, "source": source, "field": field,
-                "instrument": "btc_usd", "unit": "usd_per_btc" });
-            if side {
-                input["instrument"] = "current_contract".into();
-                input["unit"] = "contract_cents".into();
-                input["side"] = "selected_side".into();
-            }
-            input
-        };
-        let ask = || input("ask", "kalshi", "buyable_ask", true);
-        let below = |cents: &str| {
-            json!({ "type": "compare", "left": { "reference": "ask" }, "comparison": "at_most",
-                "right": { "value": cents, "unit": "contract_cents" } })
-        };
-        let strategy = |inputs: Value, measurements: Value, side: &str, when: Value| {
-            json!({ "format": 2, "name": "parity", "inputs": inputs, "measurements": measurements,
-                "purchase_options": [
-                    { "id": "buy", "side": { "type": "fixed", "side": side }, "when": when },
-                ] })
-            .to_string()
-        };
-        let mut opening = input("opening", "kalshi", "opening_reference", false);
-        opening["instrument"] = "current_market".into();
-        let gain = |comparison: &str, cents: &str| {
-            json!({ "type": "compare", "left": { "reference": "position_gain" },
-                "comparison": comparison, "right": { "value": cents, "unit": "contract_cents" } })
-        };
-        let selling = strategy(
-            json!([ask(), input("bid", "kalshi", "bid", true)]),
-            json!([]),
-            "yes",
-            json!({ "type": "held_for", "condition": below("70"), "duration_seconds": 2 }),
-        );
-        let mut selling: Value = serde_json::from_str(&selling).unwrap();
-        selling["exits"] = json!([
-            { "id": "take_profit", "when": { "type": "held_for", "duration_seconds": 3,
-                "condition": gain("at_least", "4") } },
-            { "id": "stop_loss", "when": gain("at_most", "-12") }]);
-        vec![
-            selling.to_string(),
-            include_str!("../../../examples/learning.json").into(),
-            include_str!("../../../examples/reversal-2tick.json").into(),
-            strategy(
-                json!([ask()]),
-                json!([]),
-                "yes",
-                json!({ "type": "held_for", "condition": below("55"), "duration_seconds": 7 }),
-            ),
-            strategy(
-                json!([
-                    ask(),
-                    input("coinbase", "coinbase", "last_trade", false),
-                    input("index", "brti", "index_value", false)
-                ]),
-                json!([{ "id": "average", "operation": "rolling_average",
-                    "of": { "reference": "coinbase" }, "lookback_seconds": 4 }]),
-                "no",
-                json!({ "type": "all", "conditions": [below("70"),
-                    { "type": "compare", "left": { "reference": "index" },
-                        "comparison": "less_than", "right": { "reference": "average" } }] }),
-            ),
-            strategy(
-                json!([
-                    ask(),
-                    input("trade", "kalshi", "last_trade", true),
-                    input("kraken", "kraken", "last_trade", false),
-                    opening
-                ]),
-                json!([]),
-                "yes",
-                json!({ "type": "all", "conditions": [
-                    { "type": "confirmed_updates", "condition": below("60"), "count": 3,
-                        "count_input": "trade" },
-                    { "type": "compare", "left": { "reference": "kraken" },
-                        "comparison": "at_least", "right": { "reference": "opening" } }] }),
-            ),
-        ]
-    }
-
-    /// What a replay told the engine, and all it reports but its own clock and number of reads.
-    fn outcome(strategy: &str, frames: &[Frame]) -> Value {
-        let settings: Value = serde_json::from_str(include_str!(
-            "../../../examples/paper-settings.example.json"
-        ))
-        .unwrap();
-        let (_, outcome) = replay_strategy_json("s", "s", "s", strategy, &settings, frames);
-        let mut outcome = serde_json::to_value(outcome).unwrap();
-        for speed in ["elapsed_ms", "frames_replayed"] {
-            outcome["report"].as_object_mut().unwrap().remove(speed);
-        }
-        for market in outcome["markets"].as_array_mut().unwrap() {
-            let market = market.as_object_mut().unwrap();
-            market.remove("settlement_recorded_at");
-            if let Some(exit) = market.get_mut("exit").and_then(Value::as_object_mut) {
-                exit.remove("recorded_at");
-            }
-        }
-        outcome["evidence"] = EVIDENCE.take().into();
-        outcome
-    }
-
-    /// Where two outcomes differ, as `path: left | right`.
-    fn differences(path: &str, a: &Value, b: &Value, out: &mut Vec<String>) {
-        match (a, b) {
-            (Value::Object(a), Value::Object(b)) if a.len() == b.len() => {
-                for (key, a) in a {
-                    differences(&format!("{path}.{key}"), a, &b[key], out);
-                }
-            }
-            (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
-                for (n, (a, b)) in a.iter().zip(b).enumerate() {
-                    differences(&format!("{path}[{n}]"), a, b, out);
-                }
-            }
-            // An internal counter that also counts freshness renewals, whose timing may move by up
-            // to a second. The observation numbers beside it are compared.
-            _ if path.ends_with("transaction") => {}
-            _ if a != b => {
-                // Where two lists part, rather than all of both.
-                let first = (a.as_array().zip(b.as_array())).map_or(0, |(a, b)| {
-                    a.iter().zip(b).take_while(|(a, b)| a == b).count()
-                });
-                let part = |v: &Value| v.get(first).unwrap_or(v).clone();
-                out.push(format!("{path} from {first}: {} | {}", part(a), part(b)));
-            }
-            _ => {}
-        }
-    }
-
     fn whole(frame: &Frame) -> String {
         serde_json::to_string(&RecordedFrame::from_frame(frame)).unwrap()
     }
@@ -1226,206 +897,6 @@ mod tests {
         files
     }
 
-    /// `METTEN_PARITY_SEEDS=40` with `--release` compares longer tapes, more seeds and every strategy.
-    #[test]
-    fn a_compact_tape_replays_exactly_like_every_frame_it_was_made_from() {
-        let compare = |seed: u64| {
-            let (mut traded, mut sold) = (0, 0);
-            let mut differ = vec![];
-            // A replay takes the engine seconds, so the ordinary run is a small sample.
-            let (markets, picks) = if seed > 3 { (2, 2) } else { (1, 1) };
-            let mut full = feed(Default::default(), seed * 7_919, markets);
-            if seed % 3 != 1 {
-                set_back(&mut full, seed);
-            }
-            let dir = record(&full, 20_000);
-            assert!(segments(dir.path()).len() > 1);
-            let (compact, info) = load_recording(dir.path()).unwrap();
-            assert_eq!(info.skipped_corrupt_lines, 0);
-            println!("seed {seed}: {} frames of {}", compact.len(), full.len());
-            assert!(compact.len() < full.len());
-            let all = strategies();
-            for n in (0..picks).map(|n| (seed as usize - 1 + n) % all.len()) {
-                let strategy = &all[n];
-                let expected = outcome(strategy, &full);
-                assert_eq!(expected["report"]["error"], Value::Null);
-                traded += expected["report"]["markets_traded"].as_u64().unwrap();
-                let markets = expected["markets"].as_array().unwrap();
-                sold += markets.iter().filter(|m| m["reason"] == "exited").count();
-                let path = format!("seed {seed} strategy {n}");
-                differences(&path, &expected, &outcome(strategy, &compact), &mut differ);
-            }
-            (traded, sold, differ)
-        };
-        let seeds = std::env::var("METTEN_PARITY_SEEDS").map_or(3, |n| n.parse().unwrap());
-        let (mut traded, mut sold) = (0, 0);
-        let mut differ = vec![];
-        for seeds in (1..=seeds).collect::<Vec<_>>().chunks(3) {
-            std::thread::scope(|scope| {
-                let runs: Vec<_> = (seeds.iter())
-                    .map(|&seed| scope.spawn(move || compare(seed)))
-                    .collect();
-                for run in runs {
-                    let (bought, exited, mut found) = run.join().unwrap();
-                    traded += bought;
-                    sold += exited;
-                    differ.append(&mut found);
-                }
-            });
-        }
-        assert!(
-            differ.is_empty(),
-            "{} differences:\n{}",
-            differ.len(),
-            differ.join("\n")
-        );
-        println!("{traded} purchases and {sold} sales compared");
-        assert!(traded >= 2 && sold >= 1, "{traded} purchases, {sold} sales");
-    }
-
-    /// Makes reads that only confirm a book and an index, and replays them for a run that buys once its 10 s average
-    /// is ready. The ask leaves soon after, so a run set up from a later read buys nothing. Each
-    /// read is its time after `OPEN`, how far the wall clock is ahead, and whether the feed was lost
-    /// before it. The index is first heard at read `index_from`.
-    fn average_run(
-        reads: &[(i64, i64, bool)],
-        index_from: usize,
-        leaves: i64,
-    ) -> (Vec<Frame>, impl Fn(&str, &Path) + use<>) {
-        let compare = |reference: &str, comparison: &str, right: Value| {
-            json!({ "type": "compare", "left": { "reference": reference },
-                "comparison": comparison, "right": right })
-        };
-        let strategy = json!({ "format": 2, "name": "average", "inputs": [
-                { "id": "ask", "source": "kalshi", "field": "buyable_ask",
-                    "instrument": "current_contract", "unit": "contract_cents",
-                    "side": "selected_side" },
-                { "id": "index", "source": "brti", "field": "index_value",
-                    "instrument": "btc_usd", "unit": "usd_per_btc" }],
-            "measurements": [{ "id": "average", "operation": "rolling_average",
-                "of": { "reference": "index" }, "lookback_seconds": 10 }],
-            "purchase_options": [{ "id": "buy", "side": { "type": "fixed", "side": "yes" },
-                "when": { "type": "all", "conditions": [
-                    compare("ask", "at_most", json!({ "value": "55", "unit": "contract_cents" })),
-                    compare("index", "at_least", json!({ "reference": "average" }))] } }] })
-        .to_string();
-        let market = FrameMarket {
-            ticker: "KXBTC15M-0".into(),
-            contract: "KXBTC15M-0".into(),
-            open_utc: OPEN,
-            verified: true,
-            opening: None,
-        };
-        let left = reads.iter().position(|r| r.0 >= leaves).unwrap();
-        let frames: Vec<_> = (reads.iter().enumerate())
-            .map(|(n, &(after, ahead, lost))| {
-                let now = OPEN + after;
-                let cents = if after < leaves { 40 } else { 80 };
-                let asks =
-                    [(Side::Yes, cents), (Side::No, 101 - cents)].map(|(side, cents)| FrameValue {
-                        side: Some(side),
-                        market: Some(market.ticker.clone()),
-                        quantity: decimal(9_000_000),
-                        ..value(
-                            Source::Kalshi,
-                            "buyable_ask",
-                            cents * 1_000_000,
-                            String::new(),
-                        )
-                    });
-                let book = (now, BOOK, asks.to_vec());
-                let mut frame = Frame {
-                    read_utc: now + ahead,
-                    now_utc: now,
-                    open: [true; 4],
-                    epochs: [1; 6],
-                    lost: [lost; 6],
-                    markets: vec![market.clone()],
-                    ..Default::default()
-                };
-                if n == 0 || lost {
-                    frame.metadata = vec![(now, market.clone())];
-                }
-                if n == left {
-                    frame.changes = vec![book.clone()];
-                }
-                frame.seeds = vec![book];
-                frame.confirmations = vec![(now, BOOK)];
-                if n >= index_from {
-                    let index = value(Source::Brti, "index_value", 49_000_000_000, "1".into());
-                    frame.seeds.push((now, BRTI, vec![index]));
-                    frame.confirmations.push((now, BRTI));
-                }
-                for &(utc, stream) in &frame.confirmations {
-                    frame.heard_utc[stream] = Some(utc);
-                }
-                frame
-            })
-            .collect();
-        let expected = outcome(&strategy, &frames);
-        assert_eq!(expected["report"]["full_fills"], 1);
-        let compare = move |name: &str, dir: &Path| {
-            let (compact, _) = load_recording(dir).unwrap();
-            let mut differ = vec![];
-            differences(name, &expected, &outcome(&strategy, &compact), &mut differ);
-            assert!(differ.is_empty(), "{}", differ.join("\n"));
-        };
-        (frames, compare)
-    }
-    fn buys_the_same(name: &str, reads: &[(i64, i64, bool)], index_from: usize, leaves: i64) {
-        let (frames, compare) = average_run(reads, index_from, leaves);
-        // As one segment, and as one for each second.
-        for segment_bytes in [1 << 20, 100] {
-            let dir = record(&frames, segment_bytes);
-            let (compact, _) = load_recording(dir.path()).unwrap();
-            assert!(compact.len() * 2 < frames.len(), "{} kept", compact.len());
-            compare(name, dir.path());
-        }
-    }
-
-    /// A run counts from the wall clock, which may be ahead of the reads: it sets up from the first
-    /// read to reach that time.
-    #[test]
-    fn a_run_that_starts_by_a_clock_ahead_buys_the_same() {
-        let reads: Vec<_> = (-3_000..8_000).map(|at| (at, 100, false)).collect();
-        buys_the_same("ahead", &reads, 0, 7_300);
-    }
-
-    /// A clock set back: a run ignores the reads until one reaches its latest time again, and
-    /// starts over from that one.
-    #[test]
-    fn a_run_whose_clock_was_set_back_buys_the_same() {
-        let reads = |spans: &[(i64, i64)], lost: bool| {
-            let mut reads = vec![];
-            for (n, &(from, to)) in spans.iter().enumerate() {
-                let times = (from..to).step_by(10);
-                reads.extend(times.map(|at| (at, 0, lost && n > 0 && at == from)));
-            }
-            reads
-        };
-        let once = [(-8_000, -4_000), (-6_500, 7_500)];
-        buys_the_same("lost", &reads(&once, true), 0, 6_300);
-        buys_the_same("not lost", &reads(&once, false), 0, 6_300);
-        // The run starts while the clock is behind, then the clock is set back again: the run is
-        // waiting for a time the feed had passed long before.
-        let twice = [(-8_000, -4_000), (-7_500, -5_000), (-5_800, 7_500)];
-        buys_the_same("twice", &reads(&twice, true), 430, 5_300);
-
-        // The recorder restarts while the clock is behind.
-        let (frames, compare) = average_run(&reads(&once, true), 0, 6_300);
-        let dir = record(&frames[..400], 1 << 20);
-        let written = Duration::from_millis(frames[399].now_utc as u64);
-        date(&segments(dir.path())[0], written);
-        record_in(dir.path(), &frames[400..], 1 << 20);
-        compare("restarted", dir.path());
-    }
-
-    /// Dates a file as last written `at` after 1970.
-    fn date(path: &Path, at: Duration) {
-        let file = File::options().append(true).open(path).unwrap();
-        file.set_modified(std::time::UNIX_EPOCH + at).unwrap();
-    }
-
     /// Replay and pruning go by the order of the names, whatever the clock does.
     #[test]
     fn segments_stay_in_the_order_they_were_written() {
@@ -1438,15 +909,14 @@ mod tests {
                 .path()
                 .join(format!("frames-{ahead:016}-000000.jsonl.gz"));
             fs::rename(&segments(dir.path())[0], &first).unwrap();
-            date(&first, Duration::from_millis(ahead));
             for part in frames[200..].chunks(100) {
                 record_in(dir.path(), part, 1 << 20);
             }
             let (read, _) = load_recording(dir.path()).unwrap();
-            let read: Vec<_> = read.iter().map(|f| f.now_utc).collect();
-            assert!(read.is_sorted() && read[0] == frames[0].now_utc, "{name}");
-            // The later segments keep every read until the first one's time, but not for a year.
-            assert_eq!(read.len() > 200, name == "a minute", "{}", read.len());
+            assert!(
+                read.iter().map(whole).eq(frames.iter().map(whole)),
+                "{name}"
+            );
             let files = segments(dir.path());
             let total: u64 = files.iter().map(|f| fs::metadata(f).unwrap().len()).sum();
             prune_recordings(dir.path(), total - 1, Duration::MAX, None);
@@ -1455,42 +925,54 @@ mod tests {
     }
 
     #[test]
-    fn every_line_reads_back_as_the_frame_written_and_a_segment_needs_no_other() {
-        let btc = feed(Default::default(), 11, 1);
-        let eth = feed(MarketSeries::find("KXETH15M").unwrap(), 12, 1);
+    fn a_tape_reads_back_as_exactly_the_frames_written_and_a_segment_needs_no_other() {
+        for seed in 1..=3 {
+            reads_back(seed);
+        }
+    }
+    fn reads_back(seed: u64) {
+        let btc = feed(Default::default(), seed, 1);
+        let eth = feed(MarketSeries::find("KXETH15M").unwrap(), seed + 10, 1);
         let mut frames: Vec<_> = btc.into_iter().chain(eth).collect();
         frames.sort_by_key(|f| f.now_utc);
-        let (mut encoder, mut decoder) = (Encoder::default(), Decoder::default());
-        let (mut deltas, mut bytes, mut whole_bytes) = (0, 0, 0);
+        if seed > 1 {
+            set_back(&mut frames, seed);
+        }
+        let mut expected = frames.clone();
+        for f in &mut expected {
+            for (_, stream, values) in f.changes.iter_mut().chain(&mut f.seeds) {
+                if *stream == BOOK {
+                    values.iter_mut().for_each(|v| v.identity.clear());
+                }
+            }
+        }
+        let expected: Vec<_> = expected.iter().map(whole).collect();
+        let (mut encoder, mut deltas, mut bytes) = (Encoder::default(), 0, 0);
         for frame in &frames {
-            let line = encoder.line(frame).unwrap();
-            let read = decoder.read(line.trim_ascii()).unwrap();
-            assert_eq!(whole(&read), whole(frame));
+            let line = encoder.line(frame.clone()).unwrap();
             deltas += usize::from(line.starts_with(DELTA_PREFIX));
             bytes += line.len();
-            whole_bytes += whole(frame).len();
         }
         assert!(
             deltas * 10 > frames.len() * 9,
             "{deltas} of {}",
             frames.len()
         );
+        let whole_bytes: usize = expected.iter().map(String::len).sum();
         assert!(bytes * 5 < whole_bytes, "{bytes} of {whole_bytes}");
 
         let dir = record(&frames, 20_000);
         let files = segments(dir.path());
         assert!(files.len() > 2);
         let (all, _) = load_recording(dir.path()).unwrap();
-        let mut alone = 0;
+        assert!(all.iter().map(whole).eq(expected.iter().cloned()));
+        let mut alone = vec![];
         for file in &files {
             let (frames, info) = load_recording(file).unwrap();
             assert_eq!(info.skipped_corrupt_lines, 0);
-            for (a, b) in frames.iter().zip(&all[alone..]) {
-                assert_eq!(whole(a), whole(b));
-            }
-            alone += frames.len();
+            alone.extend(frames.iter().map(whole));
         }
-        assert_eq!(alone, all.len());
+        assert!(alone == expected);
     }
 
     #[test]
@@ -1589,200 +1071,5 @@ mod tests {
                 }
             })
             .collect()
-    }
-
-    #[test]
-    fn quiet_reads_are_dropped_but_never_one_beside_an_interruption() {
-        let kept = |frames: &[Frame]| {
-            let mut thinner = Thinner::default();
-            let kept = frames.iter().flat_map(|f| thinner.push(f.clone()));
-            let kept: Vec<_> = kept.collect();
-            let last = thinner.finish();
-            let index = |f: &Frame| frames.iter().position(|x| x.now_utc == f.now_utc).unwrap();
-            assert!(last.iter().all(|f| index(f) == frames.len() - 1));
-            kept.iter().map(index).collect::<Vec<_>>()
-        };
-        let quiet = steady(400, 10);
-        let start: Vec<_> = (0..=16).collect();
-        let once_a_second = [start, vec![116, 216, 316]].concat();
-        assert_eq!(kept(&quiet), once_a_second);
-
-        // The first read a strategy could start on is kept, and the reads it sets up in.
-        let mut frames = quiet.clone();
-        for f in &mut frames[150..] {
-            f.heard_utc[BOOK] = Some(f.now_utc);
-        }
-        let from: Vec<_> = (150..=166).collect();
-        assert_eq!(
-            kept(&frames),
-            [&once_a_second[..18], &from, &[266, 366]].concat()
-        );
-
-        // A run counts from the wall clock, so with that ahead it sets up from a later read.
-        let mut frames = quiet.clone();
-        frames.iter_mut().for_each(|f| f.read_utc += 1_500);
-        let begin: Vec<_> = (149..=166).collect();
-        assert_eq!(
-            kept(&frames),
-            [&once_a_second[..18], &begin, &[266, 366]].concat()
-        );
-
-        // It may do that in the next segment.
-        let mut frames = quiet.clone();
-        frames[0].read_utc += 1_500;
-        let mut thinner = Thinner::default();
-        frames[..100]
-            .iter()
-            .for_each(|f| drop(thinner.push(f.clone())));
-        thinner.finish();
-        let mut later = frames[100..].iter().flat_map(|f| thinner.push(f.clone()));
-        assert!(later.any(|f| f.now_utc == frames[150].now_utc));
-
-        // A clock set back: every read is kept until one is past where it was, in a new segment too.
-        let mut frames = quiet.clone();
-        for f in &mut frames[200..] {
-            f.now_utc -= 995;
-            f.read_utc -= 995;
-            f.confirmations[0].0 -= 995;
-        }
-        let mut thinner = Thinner::default();
-        let mut thin = |frames: &[Frame]| {
-            let kept = frames.iter().flat_map(|f| thinner.push(f.clone()));
-            let mut kept: Vec<_> = kept.collect();
-            kept.extend(thinner.finish());
-            kept.len()
-        };
-        thin(&frames[..260]);
-        // Read 299 is 1 ms past read 199.
-        assert_eq!(thin(&frames[260..300]), 40);
-        assert_eq!(thin(&frames[300..400]), 17 + 1);
-
-        // So is one that shows a new value, or that the result reader has been round.
-        let mut frames = quiet.clone();
-        for f in &mut frames[140..] {
-            let trade = value(Source::Kraken, "last_trade", 5, "1".into());
-            f.seeds = vec![(f.now_utc, KRAKEN, vec![trade])];
-        }
-        frames[180..].iter_mut().for_each(|f| f.rotated = true);
-        let mut thinner = Thinner::default();
-        let compact: Vec<_> = frames
-            .iter()
-            .flat_map(|f| thinner.push(f.clone()))
-            .collect();
-        for n in [140, 180] {
-            assert!(
-                compact.iter().any(|f| f.now_utc == frames[n].now_utc),
-                "read {n} dropped"
-            );
-        }
-
-        // What only a dropped read confirmed is still told, at its own time.
-        let mut frames = quiet.clone();
-        let told = (frames[190].now_utc, KRAKEN);
-        frames[30].confirmations.push((told.0 - 1_600, KRAKEN));
-        frames[190].confirmations.push((told.0 - 800, KRAKEN));
-        let mut thinner = Thinner::default();
-        let mut compact = frames.iter().flat_map(|f| thinner.push(f.clone()));
-        let next = compact.find(|f| f.now_utc >= told.0).unwrap();
-        assert!(next.now_utc > told.0 && next.confirmations.contains(&(told.0 - 800, KRAKEN)));
-
-        // A stream heard again after most of the freshness limit: both ends of the gap are exact.
-        let mut frames = steady(700, 10);
-        for (n, f) in frames.iter_mut().enumerate() {
-            let heard = if n < 650 { OPEN + 60_000 } else { f.now_utc };
-            f.confirmations.push((heard, KRAKEN));
-        }
-        let ends: Vec<_> = (649..=666).collect();
-        assert!(kept(&frames).ends_with(&ends));
-
-        let market = FrameMarket {
-            ticker: "KXBTC15M-0".into(),
-            contract: "KXBTC15M-0".into(),
-            open_utc: OPEN,
-            verified: true,
-            opening: None,
-        };
-        // Frame 150 would be dropped, as would 149 before it and those after it.
-        let at = 150;
-        let now = quiet[at].now_utc;
-        type Change = Box<dyn Fn(&mut Frame)>;
-        let once: Vec<(&str, Change)> = vec![
-            ("lost", Box::new(|f| f.lost[TRADES] = true)),
-            ("metadata", {
-                let market = market.clone();
-                Box::new(move |f| f.metadata = vec![(f.now_utc, market.clone())])
-            }),
-            (
-                "late",
-                Box::new(move |f| {
-                    let trade = value(Source::Coinbase, "last_trade", 1, "1".into());
-                    f.changes = vec![(now - 11, COINBASE, vec![trade])];
-                }),
-            ),
-        ];
-        let lasting: Vec<(&str, Change)> = vec![
-            ("access", Box::new(|f| f.open[1] = false)),
-            ("epoch", Box::new(|f| f.epochs[TRADES] = 2)),
-            (
-                "market",
-                Box::new(move |f| f.markets = vec![market.clone()]),
-            ),
-            (
-                "result",
-                Box::new(|f| f.results = vec![("KXBTC15M-0".into(), Side::Yes, OPEN, OPEN)]),
-            ),
-            (
-                "first heard",
-                Box::new(|f| f.confirmations.push((f.now_utc, KRAKEN))),
-            ),
-            (
-                "gap",
-                Box::new(|f| {
-                    f.now_utc += 1_000;
-                    f.confirmations[0].0 += 1_000;
-                }),
-            ),
-            ("next quarter", Box::new(|f| f.now_utc += QUARTER - 60_500)),
-            (
-                "silence",
-                Box::new(move |f| f.confirmations[0].0 = now - 10),
-            ),
-        ];
-        let cases = once
-            .iter()
-            .map(|c| (c, at + 1))
-            .chain(lasting.iter().map(|c| (c, 400)));
-        for ((name, change), until) in cases {
-            let mut frames = quiet.clone();
-            if *name == "next quarter" {
-                // Crossed by an ordinary step, not a jump.
-                for f in &mut frames {
-                    let shift = OPEN + QUARTER - now;
-                    f.now_utc += shift;
-                    f.confirmations[0].0 += shift;
-                }
-            } else {
-                frames[at..until].iter_mut().for_each(change);
-            }
-            // Silence is an interruption once it reaches the freshness limit.
-            let (frames, at) = if *name == "silence" {
-                let mut frames = steady(1_400, 10);
-                frames[at..].iter_mut().for_each(change);
-                (frames, at - 1 + (HEARD_MS / 10) as usize)
-            } else {
-                (frames, at)
-            };
-            let kept = kept(&frames);
-            for n in at - 1..=at + 16 {
-                assert!(
-                    kept.contains(&n),
-                    "{name}: frame {n} dropped, kept {kept:?}"
-                );
-            }
-            assert!(
-                !kept.contains(&(at - 2)) && !kept.contains(&(at + 17)),
-                "{name}: {kept:?}"
-            );
-        }
     }
 }

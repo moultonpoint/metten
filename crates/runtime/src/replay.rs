@@ -9,7 +9,7 @@ use crate::{
     arena::{self, FrameSink, StrategyEntry},
     ledger,
     paper::{self, Frame, FrameMarket, FrameValue},
-    tape::{Encoder, Lines, Thinner},
+    tape::{Encoder, Lines},
 };
 use flate2::{Compression, write::GzEncoder};
 use metten_engine::{
@@ -41,7 +41,7 @@ const SERIES_RECORDING_VERSION: u8 = 2;
 pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 /// Default target size per rolling compressed segment (4 MiB).
 pub const DEFAULT_MAX_SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
-/// Reads kept per segment, so that replay can load any one of them.
+/// Reads per segment, so that replay can load any one of them.
 const MAX_SEGMENT_FRAMES: usize = 100_000;
 /// Longest stretch of a tape a crash can lose, by its own clock.
 const FLUSH_MS: u64 = 1000;
@@ -49,8 +49,6 @@ const FLUSH_MS: u64 = 1000;
 const RETRY_MS: u64 = 1000;
 /// How far a segment's times may be ahead of the clock, after it was set back, and be believed.
 const MAX_AHEAD_MS: u64 = 24 * 60 * 60 * 1000;
-/// How far reads may be ahead of the clock that dates their file.
-const FEED_AHEAD_MS: u64 = 2000;
 /// Default maximum retention age for closed recording segments (14 days).
 pub const DEFAULT_MAX_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 /// Default bounded in-memory frame queue separating live feed ingestion from disk I/O.
@@ -526,19 +524,11 @@ fn list_segment_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// The latest time a folder's segments were opened or written at. The clock may be behind it.
+/// The latest time a folder's segments are named for. The clock may be behind it.
 fn latest_segment_ms(dir: &Path) -> Option<u64> {
     let believed = unix_now_ms().saturating_add(MAX_AHEAD_MS);
     (list_segment_files(dir).iter())
-        .flat_map(|path| {
-            let written = fs::metadata(path).and_then(|m| m.modified()).ok();
-            let written = written.and_then(|at| at.duration_since(UNIX_EPOCH).ok());
-            [
-                parse_segment_timestamp_ms(path),
-                written.map(|at| at.as_millis() as u64),
-            ]
-        })
-        .flatten()
+        .filter_map(|path| parse_segment_timestamp_ms(path))
         .filter(|ms| *ms <= believed)
         .max()
 }
@@ -599,7 +589,6 @@ struct SegmentWriter {
     counters: Arc<RecorderCounters>,
     effective_segment_cap: u64,
     seq: u64,
-    thinner: Thinner,
     active: Option<Segment>,
     /// The time of the last failure. The next try waits, so a full disk does not keep it busy.
     failed_utc: Option<i64>,
@@ -622,14 +611,11 @@ impl SegmentWriter {
             .max_segment_bytes
             .min((config.max_total_bytes / 2).max(1))
             .max(1);
-        // The feed may have been past here before a restart, by a clock that was set back since.
-        let latest = latest_segment_ms(&config.dir).map_or(0, |ms| ms + FEED_AHEAD_MS);
         let writer = Self {
             config,
             counters,
             effective_segment_cap,
             seq: 0,
-            thinner: Thinner::after(latest as i64),
             active: None,
             failed_utc: None,
         };
@@ -698,25 +684,23 @@ impl SegmentWriter {
                 }
             },
         };
-        let frames = self.thinner.push(frame);
-        segment.frames += frames.len();
-        let mut written = segment.write(&frames);
+        segment.frames += 1;
+        let mut written = segment.write(frame);
         if written.is_ok() && now_utc.abs_diff(segment.flushed_utc) >= FLUSH_MS {
             segment.flushed_utc = now_utc;
             written = segment.writer.flush();
         }
-        if self.count(&mut segment, frames.len(), written) {
+        if self.count(&mut segment, 1, written) {
             self.active = Some(segment);
             self.failed_utc = None;
         } else {
-            self.thinner.finish();
             self.failed_utc = Some(now_utc);
         }
     }
 
     /// Counts what a write did. After a failed one the segment ends there, and the next frame
     /// starts a new one: later lines would build on a line that is not on disk.
-    fn count(&self, segment: &mut Segment, frames: usize, written: std::io::Result<()>) -> bool {
+    fn count(&self, segment: &mut Segment, frames: u64, written: std::io::Result<()>) -> bool {
         let bytes = segment.writer.get_ref().metadata().map_or(0, |m| m.len());
         self.counters
             .bytes_written
@@ -727,7 +711,7 @@ impl SegmentWriter {
         } else {
             &self.counters.frames_dropped
         };
-        counter.fetch_add(frames as u64, Ordering::Relaxed);
+        counter.fetch_add(frames, Ordering::Relaxed);
         if written.is_err() && bytes == 0 {
             let _ = fs::remove_file(&segment.path);
         }
@@ -736,23 +720,17 @@ impl SegmentWriter {
 
     fn close(&mut self) {
         if let Some(mut segment) = self.active.take() {
-            let frames = self.thinner.finish();
-            let written = segment
-                .write(&frames)
-                .and_then(|()| segment.writer.try_finish());
-            self.count(&mut segment, frames.len(), written);
+            let written = segment.writer.try_finish();
+            self.count(&mut segment, 0, written);
         }
         self.prune(self.config.max_total_bytes);
     }
 }
 
 impl Segment {
-    fn write(&mut self, frames: &[Frame]) -> std::io::Result<()> {
-        for frame in frames {
-            let line = (self.encoder.line(frame)).map_err(std::io::Error::other)?;
-            self.writer.write_all(&line)?;
-        }
-        Ok(())
+    fn write(&mut self, frame: Frame) -> std::io::Result<()> {
+        let line = (self.encoder.line(frame)).map_err(std::io::Error::other)?;
+        self.writer.write_all(&line)
     }
 }
 

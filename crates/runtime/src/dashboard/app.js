@@ -1482,6 +1482,14 @@
           ? `This page cannot reach Metten. Numbers are from ${timeFormatter.format(new Date(state.lastUpdatedMs))}. Trying again.`
           : "This page cannot reach Metten. Trying again.",
       });
+      for (const node of $("feed-sources").querySelectorAll(".feed-state")) node.textContent = "Not known";
+      for (const node of $("feed-sources").querySelectorAll(".dot")) node.className = "dot";
+      for (const node of $("feed-sources").querySelectorAll(".feed-row")) node.dataset.state = "idle";
+      if (!state.status) {
+        for (const id of ["kpi-today-note", "kpi-settled-note", "kpi-pending-note", "kpi-fills-note", "kpi-winrate-note", "arena-empty"]) {
+          $(id).textContent = "Not known: no answer from Metten";
+        }
+      }
       $("footer-updated").textContent = `Offline · ${err.message}`;
       return false;
     }

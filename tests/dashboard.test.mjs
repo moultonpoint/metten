@@ -375,6 +375,10 @@ test("dashboard never says Running while a coin has no prices, and tells when th
     assert.equal(await page.poll(gone, eth, now + 2000), `No Bitcoin prices since ${hour(stopped)}`);
   }
 
+  // Every coin frozen, though each says it is connected.
+  assert.equal(await page.poll(feed("KXBTC15M", "300000"), feed("KXETH15M", "240000")), `Not trading since ${hour(now - 4 * MIN)}`);
+  assert.doesNotMatch(page.$("workspace-subtitle").textContent, /not connected/);
+
   // From the first load on, whichever of the two answers comes first.
   page = await load(feed("KXBTC15M", "300000"), eth);
   assert.match(page.$("workspace-subtitle").textContent, /1 of 2 strategies cannot buy/);
@@ -405,6 +409,15 @@ test("dashboard never shows zeros for money it could not read", async () => {
   const html = fs.readFileSync(path.join(dashboardDir, "index.html"), "utf8");
   for (const id of ["kpi-today", "kpi-settled", "kpi-pending", "kpi-fills", "kpi-winrate"]) {
     assert.match(html, new RegExp(`id="${id}">—<`), `${id} before the first answer`);
+  }
+  // No answer, an error in place of one, or one without its parts: unknown, never zero or "none yet".
+  for (const answer of [() => { throw new Error("offline"); }, () => reply(500, {}), () => reply(200, { error: "status snapshot worker failed" })]) {
+    const page = openPage(async (url) => (url === "/api/status" ? answer() : reply(200, { strategies: [], recordings: [] })));
+    await page.settle();
+    assert.equal(page.$("run-state-title").textContent, "Not connected");
+    for (const id of ["kpi-today-note", "kpi-settled-note", "kpi-pending-note", "kpi-fills-note", "kpi-winrate-note", "arena-empty"]) {
+      assert.match(page.$(id).textContent, /^Not known/, id);
+    }
   }
   const good = { slug: "a", name: "A", control_state: "active", settled_net_usd: "-3.00", starting_balance_usd: "100.00" };
   const unread = { slug: "b", name: "B", control_state: "starting", settled_net_usd: "0.00", starting_balance_usd: "0.00", error: "failed to read run state: storage" };

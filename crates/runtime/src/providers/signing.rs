@@ -3,10 +3,7 @@ use super::{Failure, Route};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signer, pkcs8::DecodePrivateKey};
 use rsa::{
-    RsaPrivateKey,
-    pkcs1::DecodeRsaPrivateKey,
-    signature::{RandomizedSigner, SignatureEncoding},
-    traits::PublicKeyParts,
+    PrivateKey, pkcs1::DecodeRsaPrivateKey, signature::SignatureEncoding, traits::PublicKeyParts,
 };
 use sha2::Sha256;
 
@@ -24,10 +21,10 @@ impl Key {
         if let Ok(key) = ed25519_dalek::SigningKey::from_pkcs8_pem(pem) {
             return Ok(Self::Ed25519(Box::new(key)));
         }
-        let key = RsaPrivateKey::from_pkcs8_pem(pem)
-            .or_else(|_| RsaPrivateKey::from_pkcs1_pem(pem))
+        let key = PrivateKey::from_pkcs8_pem(pem)
+            .or_else(|_| PrivateKey::from_pkcs1_pem(pem))
             .map_err(|_| Failure::InvalidCredential)?;
-        if key.n().bits() != 2048 {
+        if key.n().bit_width() != 2048 {
             return Err(Failure::InvalidCredential);
         }
         key.validate().map_err(|_| Failure::InvalidCredential)?;
@@ -71,8 +68,9 @@ impl Key {
     fn sign_raw(&self, message: &str) -> Result<String, Failure> {
         Ok(STANDARD.encode(match self {
             Self::Ed25519(key) => key.sign(message.as_bytes()).to_bytes().to_vec(),
+            // Blinded, with a random salt as long as the digest.
             Self::Rsa(key) => key
-                .try_sign_with_rng(&mut rsa::rand_core::OsRng, message.as_bytes())
+                .try_sign(message.as_bytes())
                 .map_err(|_| Failure::Signing)?
                 .to_vec(),
         }))

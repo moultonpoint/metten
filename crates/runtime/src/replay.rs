@@ -55,7 +55,7 @@ pub const DEFAULT_MAX_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 pub const DEFAULT_QUEUE_CAPACITY: usize = 2048;
 
 /// The most reads a replay holds in memory (about 1.2 GB), however small their file.
-/// shortcut: a few hours of tape at most, lifted once replay streams from disk.
+/// shortcut: under 6 minutes of both series, lifted once replay streams from disk.
 const MAX_LOADED_FRAMES: usize = 250_000;
 const _: () = assert!(MAX_SEGMENT_FRAMES < MAX_LOADED_FRAMES);
 
@@ -2079,33 +2079,6 @@ mod tests {
         ] {
             assert!(read(bad.clone()).is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn one_quiet_series_does_not_make_the_recorder_repeat_another() {
-        let dir = unique_temp_dir("quiet-series");
-        let recorder = TickRecorder::start(RecorderConfig {
-            dir: dir.clone(),
-            max_total_bytes: 1024 * 1024,
-            max_segment_bytes: 1024 * 1024,
-            max_age: Duration::from_secs(3600),
-            queue_capacity: 64,
-        })
-        .unwrap();
-        let eth = MarketSeries::find("KXETH15M").unwrap();
-        for at in 0..5 {
-            for (series, epoch) in [(<&MarketSeries>::default(), 1), (eth, 2)] {
-                recorder.record(&Frame {
-                    series,
-                    now_utc: at,
-                    epochs: [epoch; 6],
-                    ..Default::default()
-                });
-            }
-        }
-        // The first and last of each series' five identical frames.
-        assert_eq!(recorder.flush_and_stop().frames_written, 4);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -2,7 +2,6 @@ use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::pkcs8::EncodePrivateKey;
 use rsa::pkcs8::LineEnding;
-use rsa::{pkcs1::EncodeRsaPrivateKey, signature::Verifier};
 fn ed_pem() -> String {
     ed25519_dalek::SigningKey::from_bytes(&[7; 32])
         .to_pkcs8_pem(LineEnding::LF)
@@ -32,37 +31,68 @@ fn signatures_use_canonical_finite_requests() {
             &ed25519_dalek::Signature::from_slice(&sig).unwrap(),
         )
         .unwrap();
-    let rsa = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
-    for pem in [
-        rsa.to_pkcs8_pem(LineEnding::LF).unwrap(),
-        rsa.to_pkcs1_pem(LineEnding::LF).unwrap(),
-        format!(
-            " \n{}\n",
-            rsa.to_pkcs1_pem(LineEnding::LF).unwrap().as_str()
-        )
-        .into(),
-    ] {
-        let key = signing::Key::parse(&pem).unwrap();
-        assert_eq!(key.kind(), "rsa");
-        let sig = STANDARD.decode(key.sign(&route, 123).unwrap()).unwrap();
-        rsa::pss::VerifyingKey::<sha2::Sha256>::new(rsa.to_public_key())
-            .verify(
-                b"123GET/trade-api/ws/v2",
-                &rsa::pss::Signature::try_from(sig.as_slice()).unwrap(),
-            )
-            .unwrap();
-    }
-    for bad in [
-        "garbage".into(),
-        "x".repeat(16385),
-        rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 1024)
-            .unwrap()
-            .to_pkcs8_pem(LineEnding::LF)
-            .unwrap()
-            .to_string(),
-    ] {
+    for bad in ["garbage".into(), "x".repeat(16385)] {
         assert!(signing::Key::parse(&bad).is_err());
     }
+}
+/// Checks our signing against OpenSSL, so one library is not vouching for itself.
+/// Needs OpenSSL 3 or later on the PATH.
+#[test]
+fn openssl_keys_load_and_openssl_accepts_our_signatures() {
+    let dir = tempfile::tempdir().unwrap();
+    let openssl = |args: &str| {
+        std::process::Command::new("openssl")
+            .args(args.split(' '))
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+    };
+    let made = |args| {
+        let out = openssl(args);
+        assert!(out.status.success(), "{args}: {out:?}");
+    };
+    made("genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out pkcs8.pem");
+    made("rsa -traditional -in pkcs8.pem -out pkcs1.pem");
+    made("rsa -in pkcs8.pem -pubout -out public.pem");
+    let message = b"123GET/trade-api/ws/v2";
+    std::fs::write(dir.path().join("message"), message).unwrap();
+    std::fs::write(dir.path().join("other"), b"124GET/trade-api/ws/v2").unwrap();
+    let verify = |salt: u8, file: &str| {
+        openssl(&format!(
+            "dgst -sha256 -verify public.pem -signature signature -sigopt rsa_padding_mode:pss \
+             -sigopt rsa_pss_saltlen:{salt} -sigopt rsa_mgf1_md:sha256 {file}"
+        ))
+        .status
+        .success()
+    };
+    for (file, header) in [
+        ("pkcs8.pem", "-----BEGIN PRIVATE KEY-----"),
+        ("pkcs1.pem", "-----BEGIN RSA PRIVATE KEY-----"),
+    ] {
+        let pem = std::fs::read_to_string(dir.path().join(file)).unwrap();
+        assert!(pem.starts_with(header));
+        let key = signing::Key::parse(&format!(" \n{pem}\n")).unwrap();
+        assert_eq!(key.kind(), "rsa");
+        let signature = STANDARD
+            .decode(key.sign(&Route::Socket, 123).unwrap())
+            .unwrap();
+        assert_eq!(signature.len(), 256);
+        std::fs::write(dir.path().join("signature"), signature).unwrap();
+        assert!(verify(32, "message"), "{file}");
+        assert!(!verify(20, "message"), "the salt is not 32 bytes");
+        assert!(!verify(32, "other"));
+    }
+    made("genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:1024 -out short.pem");
+    let short = std::fs::read_to_string(dir.path().join("short.pem")).unwrap();
+    assert!(signing::Key::parse(&short).is_err());
+    // Ed25519 signatures are deterministic: this one is OpenSSL's for the same key and message.
+    assert_eq!(
+        signing::Key::parse(&ed_pem())
+            .unwrap()
+            .sign(&Route::Socket, 123)
+            .unwrap(),
+        "81KW/qj6lJQNtk8W0aK303eOq4wcrkuf7n26jqO6RWfZdFv9RPlLhLqWyse9qxKrnHY0xr8fNQ8udaKBWlg1Dg=="
+    );
 }
 #[test]
 fn routes_cannot_escape_manifest() {

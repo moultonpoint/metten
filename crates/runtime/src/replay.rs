@@ -47,6 +47,10 @@ const MAX_SEGMENT_FRAMES: usize = 100_000;
 const FLUSH_MS: u64 = 1000;
 /// How long the recorder waits, by the tape's clock, after a failed write.
 const RETRY_MS: u64 = 1000;
+/// How far a segment's times may be ahead of the clock, after it was set back, and be believed.
+const MAX_AHEAD_MS: u64 = 24 * 60 * 60 * 1000;
+/// How far reads may be ahead of the clock that dates their file.
+const FEED_AHEAD_MS: u64 = 2000;
 /// Default maximum retention age for closed recording segments (14 days).
 pub const DEFAULT_MAX_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 /// Default bounded in-memory frame queue separating live feed ingestion from disk I/O.
@@ -498,6 +502,8 @@ pub(crate) fn is_recording(name: &str) -> bool {
     name.ends_with(".jsonl") || name.ends_with(".jsonl.gz")
 }
 
+/// The segments of a folder in the order they were written. One named for a time far ahead is from
+/// before the clock was put right.
 fn list_segment_files(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = fs::read_dir(dir)
         .ok()
@@ -512,8 +518,29 @@ fn list_segment_files(dir: &Path) -> Vec<PathBuf> {
                     .is_some_and(|n| n.starts_with("frames-") && is_recording(n))
         })
         .collect();
-    files.sort();
+    let believed = unix_now_ms().saturating_add(MAX_AHEAD_MS);
+    files.sort_by_cached_key(|path| {
+        let far = parse_segment_timestamp_ms(path).is_some_and(|ms| ms > believed);
+        (!far, path.clone())
+    });
     files
+}
+
+/// The latest time a folder's segments were opened or written at. The clock may be behind it.
+fn latest_segment_ms(dir: &Path) -> Option<u64> {
+    let believed = unix_now_ms().saturating_add(MAX_AHEAD_MS);
+    (list_segment_files(dir).iter())
+        .flat_map(|path| {
+            let written = fs::metadata(path).and_then(|m| m.modified()).ok();
+            let written = written.and_then(|at| at.duration_since(UNIX_EPOCH).ok());
+            [
+                parse_segment_timestamp_ms(path),
+                written.map(|at| at.as_millis() as u64),
+            ]
+        })
+        .flatten()
+        .filter(|ms| *ms <= believed)
+        .max()
 }
 
 /// Removes closed recording segments older than `max_age` or exceeding `max_total_bytes`,
@@ -595,12 +622,14 @@ impl SegmentWriter {
             .max_segment_bytes
             .min((config.max_total_bytes / 2).max(1))
             .max(1);
+        // The feed may have been past here before a restart, by a clock that was set back since.
+        let latest = latest_segment_ms(&config.dir).map_or(0, |ms| ms + FEED_AHEAD_MS);
         let writer = Self {
             config,
             counters,
             effective_segment_cap,
             seq: 0,
-            thinner: Thinner::default(),
+            thinner: Thinner::after(latest as i64),
             active: None,
             failed_utc: None,
         };
@@ -624,7 +653,10 @@ impl SegmentWriter {
         // Leave room for the whole new segment, so the total passes the cap by one flush at most.
         let room = self.effective_segment_cap;
         self.prune(self.config.max_total_bytes.saturating_sub(room));
-        let name = format!("frames-{:016}-{:06}.jsonl.gz", unix_now_ms(), self.seq);
+        // Replay and pruning go by name, so it is later than every other even if the clock is not.
+        let latest = latest_segment_ms(&self.config.dir).map_or(0, |ms| ms + 1);
+        let stamp = unix_now_ms().max(latest);
+        let name = format!("frames-{stamp:016}-{:06}.jsonl.gz", self.seq);
         self.seq = self.seq.saturating_add(1);
         let path = self.config.dir.join(name);
         let file = OpenOptions::new()

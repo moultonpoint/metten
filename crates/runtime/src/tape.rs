@@ -103,9 +103,19 @@ struct Clock {
 pub(crate) struct Thinner {
     lanes: BTreeMap<&'static str, Lane>,
     clocks: BTreeMap<&'static str, Clock>,
+    /// A time earlier segments may have reached.
+    after: i64,
 }
 
 impl Thinner {
+    /// Goes on from segments whose feeds may have reached `after`.
+    pub(crate) fn after(after: i64) -> Self {
+        Self {
+            after,
+            ..Default::default()
+        }
+    }
+
     /// Returns the frames to write now, in order.
     pub(crate) fn push(&mut self, mut frame: Frame) -> Vec<Frame> {
         // Book events are compared by price and size only, so their identities are never read.
@@ -122,7 +132,7 @@ impl Thinner {
             .into_iter()
             .collect();
         let clock = (self.clocks.entry(frame.series.ticker)).or_insert(Clock {
-            latest: now,
+            latest: now.max(self.after),
             starting: vec![],
         });
         let Some(lane) = self.lanes.get_mut(frame.series.ticker) else {
@@ -794,7 +804,10 @@ mod tests {
     use super::*;
     use crate::{
         paper::{EVIDENCE, FrameMarket},
-        replay::{RecorderConfig, TickRecorder, load_recording, replay_strategy_json},
+        replay::{
+            RecorderConfig, TickRecorder, load_recording, prune_recordings, replay_strategy_json,
+            unix_now_ms,
+        },
     };
     use serde_json::{Value, json};
     use std::{fs, io::Write, path::Path, time::Duration};
@@ -1189,17 +1202,20 @@ mod tests {
 
     fn record(frames: &[Frame], segment_bytes: u64) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
+        record_in(dir.path(), frames, segment_bytes);
+        dir
+    }
+    fn record_in(dir: &Path, frames: &[Frame], segment_bytes: u64) {
         let recorder = TickRecorder::start(RecorderConfig {
-            dir: dir.path().into(),
+            dir: dir.into(),
             max_total_bytes: 1 << 30,
             max_segment_bytes: segment_bytes,
-            max_age: Duration::from_secs(3_600),
+            max_age: Duration::MAX,
             queue_capacity: frames.len(),
         })
         .unwrap();
         frames.iter().for_each(|f| recorder.record(f));
         assert_eq!(recorder.flush_and_stop().frames_dropped, 0);
-        dir
     }
     fn segments(dir: &Path) -> Vec<PathBuf> {
         let mut files: Vec<_> = fs::read_dir(dir)
@@ -1267,11 +1283,15 @@ mod tests {
         assert!(traded >= 2 && sold >= 1, "{traded} purchases, {sold} sales");
     }
 
-    /// Replays reads that only confirm a book and an index, for a run that buys once its 10 s average
+    /// Makes reads that only confirm a book and an index, and replays them for a run that buys once its 10 s average
     /// is ready. The ask leaves soon after, so a run set up from a later read buys nothing. Each
     /// read is its time after `OPEN`, how far the wall clock is ahead, and whether the feed was lost
     /// before it. The index is first heard at read `index_from`.
-    fn buys_the_same(name: &str, reads: &[(i64, i64, bool)], index_from: usize, leaves: i64) {
+    fn average_run(
+        reads: &[(i64, i64, bool)],
+        index_from: usize,
+        leaves: i64,
+    ) -> (Vec<Frame>, impl Fn(&str, &Path) + use<>) {
         let compare = |reference: &str, comparison: &str, right: Value| {
             json!({ "type": "compare", "left": { "reference": reference },
                 "comparison": comparison, "right": right })
@@ -1343,15 +1363,23 @@ mod tests {
             })
             .collect();
         let expected = outcome(&strategy, &frames);
-        assert_eq!(expected["report"]["full_fills"], 1, "{name}");
+        assert_eq!(expected["report"]["full_fills"], 1);
+        let compare = move |name: &str, dir: &Path| {
+            let (compact, _) = load_recording(dir).unwrap();
+            let mut differ = vec![];
+            differences(name, &expected, &outcome(&strategy, &compact), &mut differ);
+            assert!(differ.is_empty(), "{}", differ.join("\n"));
+        };
+        (frames, compare)
+    }
+    fn buys_the_same(name: &str, reads: &[(i64, i64, bool)], index_from: usize, leaves: i64) {
+        let (frames, compare) = average_run(reads, index_from, leaves);
         // As one segment, and as one for each second.
         for segment_bytes in [1 << 20, 100] {
             let dir = record(&frames, segment_bytes);
             let (compact, _) = load_recording(dir.path()).unwrap();
             assert!(compact.len() * 2 < frames.len(), "{} kept", compact.len());
-            let mut differ = vec![];
-            differences(name, &expected, &outcome(&strategy, &compact), &mut differ);
-            assert!(differ.is_empty(), "{segment_bytes}: {}", differ.join("\n"));
+            compare(name, dir.path());
         }
     }
 
@@ -1382,6 +1410,48 @@ mod tests {
         // waiting for a time the feed had passed long before.
         let twice = [(-8_000, -4_000), (-7_500, -5_000), (-5_800, 7_500)];
         buys_the_same("twice", &reads(&twice, true), 430, 5_300);
+
+        // The recorder restarts while the clock is behind.
+        let (frames, compare) = average_run(&reads(&once, true), 0, 6_300);
+        let dir = record(&frames[..400], 1 << 20);
+        let written = Duration::from_millis(frames[399].now_utc as u64);
+        date(&segments(dir.path())[0], written);
+        record_in(dir.path(), &frames[400..], 1 << 20);
+        compare("restarted", dir.path());
+    }
+
+    /// Dates a file as last written `at` after 1970.
+    fn date(path: &Path, at: Duration) {
+        let file = File::options().append(true).open(path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + at).unwrap();
+    }
+
+    /// Replay and pruning go by the order of the names, whatever the clock does.
+    #[test]
+    fn segments_stay_in_the_order_they_were_written() {
+        let frames = steady(400, 10);
+        for (name, ahead) in [("a minute", 60_000), ("a year", 31_536_000_000)] {
+            let dir = record(&frames[..200], 1 << 20);
+            // As if the clock had been this far ahead, then put right.
+            let ahead = unix_now_ms() + ahead;
+            let first = dir
+                .path()
+                .join(format!("frames-{ahead:016}-000000.jsonl.gz"));
+            fs::rename(&segments(dir.path())[0], &first).unwrap();
+            date(&first, Duration::from_millis(ahead));
+            for part in frames[200..].chunks(100) {
+                record_in(dir.path(), part, 1 << 20);
+            }
+            let (read, _) = load_recording(dir.path()).unwrap();
+            let read: Vec<_> = read.iter().map(|f| f.now_utc).collect();
+            assert!(read.is_sorted() && read[0] == frames[0].now_utc, "{name}");
+            // The later segments keep every read until the first one's time, but not for a year.
+            assert_eq!(read.len() > 200, name == "a minute", "{}", read.len());
+            let files = segments(dir.path());
+            let total: u64 = files.iter().map(|f| fs::metadata(f).unwrap().len()).sum();
+            prune_recordings(dir.path(), total - 1, Duration::MAX, None);
+            assert!(!first.exists() && segments(dir.path()).len() == 2, "{name}");
+        }
     }
 
     #[test]
@@ -1556,6 +1626,17 @@ mod tests {
             kept(&frames),
             [&once_a_second[..18], &begin, &[266, 366]].concat()
         );
+
+        // It may do that in the next segment.
+        let mut frames = quiet.clone();
+        frames[0].read_utc += 1_500;
+        let mut thinner = Thinner::default();
+        frames[..100]
+            .iter()
+            .for_each(|f| drop(thinner.push(f.clone())));
+        thinner.finish();
+        let mut later = frames[100..].iter().flat_map(|f| thinner.push(f.clone()));
+        assert!(later.any(|f| f.now_utc == frames[150].now_utc));
 
         // A clock set back: every read is kept until one is past where it was, in a new segment too.
         let mut frames = quiet.clone();

@@ -35,18 +35,19 @@
         </svg>
       </a>
 
-      <div class="live-ticker-strip" aria-label="Active market status">
+      <section class="live-ticker-strip" id="market-strip" aria-label="Current market">
         <span class="dot" id="ticker-dot"></span>
+        <h2 class="ticker-title" id="active-market-title">Current market</h2>
         <span class="ticker-market" id="active-market-ticker" translate="no">Connecting…</span>
-        <progress class="window-progress" id="window-progress" max="100" value="0" aria-label="Market window progress"></progress>
-        <span class="ticker-clock" id="active-market-clock">--:--</span>
-      </div>
+        <progress class="window-progress" id="window-progress" max="100" value="0" aria-label="How much of this market has passed"></progress>
+        <span class="ticker-time"><span class="ticker-clock" id="active-market-clock">--:--</span><span id="active-market-left" hidden> left</span></span>
+      </section>
 
-      <div class="topbar-actions">
-        <span class="badge badge--cobalt" id="badge-mode">Paper Mode</span>
+      <div class="topbar-actions" id="topbar-actions">
+        <span class="badge badge--cobalt" id="badge-mode">Paper Money</span>
         <button type="button" class="btn btn--ghost" id="btn-cmd" aria-label="Open command palette">
           <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
-          <span>Command</span>
+          <span class="btn-label">Command</span>
           <span class="kbd-chip" translate="no">⌘K</span>
         </button>
         <button type="button" class="btn btn--ghost btn--icon" id="btn-theme" aria-label="Toggle dark or light theme" title="Toggle dark or light theme">
@@ -57,13 +58,13 @@
   </header>
 
   <div class="app-shell">
-    <aside class="sidebar" aria-label="Workspace navigation and runtime controls">
-      <div class="sidebar-top">
+    <aside class="sidebar" id="sidebar" aria-label="Views and controls">
+      <div class="sidebar-top" id="sidebar-top">
         <nav class="nav-group" role="tablist" aria-label="Workspace views">
           <button type="button" class="nav-tab" role="tab" id="tab-arena" data-view="arena" aria-selected="true" aria-controls="view-arena">
             <span class="nav-tab-lead">
               <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
-              <span>Arena Overview</span>
+              <span><span class="wide-only">Arena </span>Overview</span>
             </span>
             <span class="nav-count" id="nav-count-arena">0</span>
           </button>
@@ -71,7 +72,7 @@
           <button type="button" class="nav-tab" role="tab" id="tab-lab" data-view="lab" aria-selected="false" aria-controls="view-lab">
             <span class="nav-tab-lead">
               <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
-              <span>Strategy Lab</span>
+              <span><span class="wide-only">Strategy </span>Lab</span>
             </span>
             <span class="nav-count" id="nav-count-lab">Replay</span>
           </button>
@@ -79,13 +80,20 @@
           <button type="button" class="nav-tab" role="tab" id="tab-journal" data-view="journal" aria-selected="false" aria-controls="view-journal">
             <span class="nav-tab-lead">
               <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
-              <span>Market Journal</span>
+              <span><span class="wide-only">Market </span>Journal</span>
             </span>
             <span class="nav-count" id="nav-count-journal">0</span>
           </button>
         </nav>
 
-        <section class="sidebar-section" aria-label="Market data feeds">
+        <button type="button" class="nav-tab nav-jump" id="btn-jump-controls">
+          <span class="nav-tab-lead">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.5"/><circle cx="8" cy="17" r="2.5"/></svg>
+            <span>Controls</span>
+          </span>
+        </button>
+
+        <section class="sidebar-section" id="feeds" aria-label="Market data feeds">
           <h2 class="sidebar-heading">Market Feeds</h2>
           <div class="feed-list" id="feed-sources">
             <div class="feed-row" data-state="idle"><span class="feed-name"><span class="dot"></span>Kalshi</span><span class="feed-state">Loading…</span></div>
@@ -95,38 +103,40 @@
           </div>
         </section>
 
-        <section class="sidebar-section" aria-label="Arena runtime controls">
-          <h2 class="sidebar-heading">Runtime Controls</h2>
+        <section class="sidebar-section" id="controls" aria-labelledby="controls-heading">
+          <h2 class="sidebar-heading" id="controls-heading" tabindex="-1">Controls</h2>
           <div class="runtime-card">
             <div class="runtime-row">
               <span>Status</span>
               <span class="badge" id="badge-runtime">Connecting…</span>
             </div>
             <div class="runtime-row" id="recorder-row" hidden>
-              <span>Tick Recorder</span>
-              <span class="badge badge--cobalt" id="badge-recorder">0 frames</span>
+              <span>Saving prices for replay<span class="code-note" id="recorder-note"></span></span>
+              <span class="badge badge--cobalt" id="badge-recorder">On</span>
             </div>
             <div class="runtime-controls">
               <button type="button" class="btn btn--sm btn--full btn--gain" id="btn-resume" hidden title="Resume paused strategies">
                 <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
                 <span>Resume Arena</span>
               </button>
-              <button type="button" class="btn btn--sm btn--full btn--warn" id="btn-pause" disabled title="Available when running a live Arena">
+              <button type="button" class="btn btn--sm btn--full btn--warn" id="btn-pause" aria-describedby="pause-note" disabled title="Available when running a live Arena">
                 <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
                 <span>Pause All</span>
               </button>
-              <button type="button" class="btn btn--sm btn--full btn--danger" id="btn-stop" disabled title="Available when running a live Arena">
+              <p class="control-note" id="pause-note">Stops new buys. Trades already open can still sell or settle.</p>
+              <button type="button" class="btn btn--sm btn--full btn--danger" id="btn-stop" aria-describedby="stop-note" disabled title="Available when running a live Arena">
                 <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>
                 <span>Stop After Market</span>
               </button>
+              <p class="control-note" id="stop-note">Shuts Metten down once the current market closes.</p>
             </div>
           </div>
         </section>
       </div>
 
-      <footer class="sidebar-foot">
+      <footer class="sidebar-foot" id="page-foot">
         <span id="footer-updated">Waiting for status…</span>
-        <span id="footer-disclaimer">Paper &amp; replay never prove live fills.</span>
+        <span id="footer-disclaimer">Paper results never prove a real trade would have filled.</span>
         <div class="sidebar-links">
           <a href="/healthz" translate="no">/healthz</a>
           <a href="/api/status" translate="no">/api/status</a>
@@ -146,12 +156,16 @@
         <div class="view-head">
           <div class="view-title-group">
             <div class="view-title-row">
-              <h1 class="view-title">Arena Overview</h1>
+              <h1 class="view-title" id="overview-title">Arena Overview</h1>
               <span class="badge badge--cobalt" id="overview-source-badge" hidden>Replay Benchmark</span>
             </div>
-            <p class="view-sub" id="workspace-subtitle">Parallel strategies sharing one observed feed with isolated SQLite ledgers.</p>
+            <div class="run-state" id="run-state">
+              <span class="dot" id="run-state-dot"></span>
+              <strong class="run-state-title" id="run-state-title" role="status">Connecting…</strong>
+              <span class="view-sub" id="workspace-subtitle"></span>
+            </div>
           </div>
-          <div class="action-row">
+          <div class="action-row" id="overview-tools">
             <button type="button" class="btn btn--primary" id="btn-quick-benchmark">
               <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
               <span>Run Replay Benchmark</span>
@@ -169,71 +183,76 @@
 
         <div id="standby-callout" class="callout-strip" hidden>
           <div class="callout-text">
-            <strong>Standby Mode — ready to test strategies offline</strong>
-            <span>No live arena runs are active in this workspace yet. Run the bundled 5-market BTC 15m replay benchmark in ~60 ms, or edit JSON rules in Strategy Lab.</span>
+            <strong>No strategy has run here yet</strong>
+            <span>Results appear here once an arena is started. Until then, you can try the example strategies on five recorded Bitcoin markets.</span>
           </div>
-          <button type="button" class="btn btn--primary btn--sm" id="btn-callout-benchmark">Run 3-Strategy Benchmark</button>
+          <button type="button" class="btn btn--primary btn--sm" id="btn-callout-benchmark">Try the Examples</button>
         </div>
 
-        <section class="kpi-strip" aria-label="Performance summary">
-          <div class="kpi-cell">
-            <span class="kpi-label">Realized Net P&amp;L</span>
+        <section class="kpi-strip" id="kpi-strip" aria-label="Money summary">
+          <div class="kpi-cell kpi-cell--main">
+            <span class="kpi-label">Today</span>
+            <span class="kpi-value" id="kpi-today">—</span>
+            <span class="kpi-note" id="kpi-today-note">Loading…</span>
+          </div>
+          <div class="kpi-cell kpi-cell--main">
+            <span class="kpi-label">Overall</span>
             <span class="kpi-value" id="kpi-settled">$0.00</span>
-            <span class="kpi-note" id="kpi-settled-note">Realized across closed markets</span>
+            <span class="kpi-note" id="kpi-settled-note">Finished trades since this run started</span>
           </div>
           <div class="kpi-cell">
-            <span class="kpi-label">Max Drawdown &amp; Pending</span>
+            <span class="kpi-label">In Open Trades</span>
             <span class="kpi-value" id="kpi-pending">$0.00</span>
-            <span class="kpi-note" id="kpi-pending-note">Peak-to-trough · $0.00 pending</span>
+            <span class="kpi-note" id="kpi-pending-note">Biggest drop so far $0.00</span>
           </div>
           <div class="kpi-cell">
-            <span class="kpi-label">Filled Markets / Attempts</span>
+            <span class="kpi-label">Markets Bought / Tries</span>
             <span class="kpi-value" id="kpi-fills">0 / 0</span>
-            <span class="kpi-note" id="kpi-fills-note">0 full · 0 partial · 0 zero-fill</span>
+            <span class="kpi-note" id="kpi-fills-note">0 full · 0 partial · 0 not filled</span>
           </div>
           <div class="kpi-cell">
-            <span class="kpi-label">Win Rate &amp; Fees</span>
+            <span class="kpi-label">Win Rate</span>
             <span class="kpi-value" id="kpi-winrate">—</span>
-            <span class="kpi-note" id="kpi-winrate-note">$0.00 total fees · 0/4 feeds open</span>
+            <span class="kpi-note" id="kpi-winrate-note">$0.00 fees · 0 of 4 feeds connected</span>
           </div>
         </section>
 
-        <section class="panel" aria-label="Cumulative equity curve">
+        <section class="panel" id="chart-panel" aria-label="Profit over time">
           <div class="panel-head">
-            <h2 class="panel-title" id="overview-chart-title">Cumulative Realized Equity Curve</h2>
-            <div class="panel-meta" id="overview-chart-meta">Exact fixed-point realized P&amp;L per market</div>
+            <h2 class="panel-title" id="overview-chart-title">Profit Over Time</h2>
+            <div class="panel-meta" id="overview-chart-meta">Adds up each finished market</div>
           </div>
           <div class="chart-body" id="overview-chart-wrap">
-            <div class="chart-empty">No settled trades recorded yet. Click <strong>Run Replay Benchmark</strong> above to plot settled equity across the bundled 5-market sample tape.</div>
+            <div class="chart-empty">No finished trades yet.</div>
           </div>
         </section>
 
-        <section class="panel" aria-label="Strategy leaderboard">
+        <section class="panel" id="leaderboard-panel" aria-labelledby="leaderboard-title">
           <div class="panel-head">
-            <h2 class="panel-title" id="leaderboard-title">Strategy Leaderboard</h2>
+            <h2 class="panel-title" id="leaderboard-title">Strategies</h2>
             <div class="panel-meta">
               <button type="button" class="btn btn--sm" id="btn-clear-overview-replay" hidden>Back to Workspace</button>
-              <span id="leaderboard-meta">Ranked by realized net P&amp;L</span>
+              <span id="leaderboard-meta">Best result first</span>
             </div>
           </div>
           <div class="table-scroll" tabindex="0" role="region" aria-label="Strategy leaderboard">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th scope="col">Strategy</th>
-                  <th scope="col" class="num">Realized P&amp;L</th>
-                  <th scope="col" class="num">Drawdown</th>
-                  <th scope="col" class="num">Cash</th>
-                  <th scope="col" class="num">Filled / Att</th>
-                  <th scope="col" class="num">Win Rate</th>
-                  <th scope="col" class="num">Fees</th>
-                  <th scope="col">Top Skip</th>
-                  <th scope="col" class="num">Actions</th>
+            <table class="data-table" role="table">
+              <thead role="rowgroup">
+                <tr role="row">
+                  <th scope="col" role="columnheader">Strategy</th>
+                  <th scope="col" role="columnheader" class="num">Profit / Loss</th>
+                  <th scope="col" role="columnheader" class="num">Biggest Drop</th>
+                  <th scope="col" role="columnheader" class="num">Cash</th>
+                  <th scope="col" role="columnheader" class="num">Bought / Tries</th>
+                  <th scope="col" role="columnheader" class="num">Win Rate</th>
+                  <th scope="col" role="columnheader" class="num">Fees</th>
+                  <th scope="col" role="columnheader">Usual Reason Not Bought</th>
+                  <th scope="col" role="columnheader" class="num">Trades</th>
                 </tr>
               </thead>
-              <tbody id="arena-tbody">
-                <tr>
-                  <td colspan="9" class="empty-cell">Loading strategy arena…</td>
+              <tbody id="arena-tbody" role="rowgroup">
+                <tr role="row">
+                  <td role="cell" colspan="9" class="empty-cell">Loading strategies…</td>
                 </tr>
               </tbody>
             </table>
@@ -353,10 +372,10 @@
               <h1 class="view-title">Market Journal</h1>
               <span class="badge badge--cobalt" id="badge-journal-origin" hidden>Replay</span>
             </div>
-            <p class="view-sub" id="journal-subtitle">Per-market entries, fill prices, fees, early exits, settlements, and skip reasons.</p>
+            <p class="view-sub" id="journal-subtitle">What each strategy did in each market, and why.</p>
           </div>
 
-          <div class="action-row">
+          <div class="action-row journal-tools">
             <button type="button" class="btn btn--sm" id="btn-exit-replay" hidden>Back to Arena Journal</button>
 
             <div class="field-group">
@@ -367,37 +386,37 @@
             </div>
 
             <div class="field-group">
-              <span class="field-label" id="filter-label">Filter</span>
+              <span class="field-label" id="filter-label">Show</span>
               <div class="filter-group" role="group" aria-labelledby="filter-label">
                 <button type="button" class="filter-btn" data-filter="all" aria-pressed="true">All</button>
-                <button type="button" class="filter-btn" data-filter="filled" aria-pressed="false">Filled</button>
-                <button type="button" class="filter-btn" data-filter="unfilled" aria-pressed="false">Unfilled</button>
+                <button type="button" class="filter-btn" data-filter="filled" aria-pressed="false">Bought</button>
+                <button type="button" class="filter-btn" data-filter="unfilled" aria-pressed="false">Not bought</button>
               </div>
             </div>
           </div>
         </div>
 
-        <div class="skip-bar" id="skip-bar" aria-label="Skip reason breakdown"></div>
+        <div class="skip-bar" id="skip-bar" role="group" aria-label="Why it did not buy"></div>
 
         <section class="panel">
           <div class="table-scroll" tabindex="0" role="region" aria-label="Market journal table">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th scope="col">Market</th>
-                  <th scope="col">Opened</th>
-                  <th scope="col">Outcome / Reason</th>
-                  <th scope="col">Side</th>
-                  <th scope="col" class="num">Price</th>
-                  <th scope="col" class="num">Attempt</th>
-                  <th scope="col" class="num">Filled</th>
-                  <th scope="col" class="num">Fee</th>
-                  <th scope="col" class="num">Realized Net</th>
+            <table class="data-table" role="table">
+              <thead role="rowgroup">
+                <tr role="row">
+                  <th scope="col" role="columnheader">Market</th>
+                  <th scope="col" role="columnheader">Opened</th>
+                  <th scope="col" role="columnheader">What Happened</th>
+                  <th scope="col" role="columnheader">Side</th>
+                  <th scope="col" role="columnheader" class="num">Price</th>
+                  <th scope="col" role="columnheader" class="num">Order (Tries)</th>
+                  <th scope="col" role="columnheader" class="num">Contracts</th>
+                  <th scope="col" role="columnheader" class="num">Fees</th>
+                  <th scope="col" role="columnheader" class="num">Profit / Loss</th>
                 </tr>
               </thead>
-              <tbody id="journal-tbody">
-                <tr>
-                  <td colspan="9" class="empty-cell">No recorded markets yet. Run Fast Replay in Strategy Lab to inspect trades immediately.</td>
+              <tbody id="journal-tbody" role="rowgroup">
+                <tr role="row">
+                  <td role="cell" colspan="9" class="empty-cell">No markets recorded yet.</td>
                 </tr>
               </tbody>
             </table>
@@ -416,12 +435,25 @@
     <ul id="cmd-list" class="cmd-list" role="listbox" aria-label="Commands"></ul>
   </dialog>
 
-  <dialog id="stop-dialog" class="modal" aria-labelledby="stop-dialog-title">
+  <dialog id="pause-dialog" class="modal" aria-labelledby="pause-dialog-title">
     <div class="modal-head">
-      <h2 class="modal-title" id="stop-dialog-title">Stop Arena After Current Market?</h2>
+      <h2 class="modal-title" id="pause-dialog-title">Pause All Strategies?</h2>
     </div>
     <div class="modal-body">
-      <p class="m-0">No new entries will start after the active 15-minute market closes. Open paper holdings settle cleanly before the container exits.</p>
+      <p class="m-0">No strategy will buy until you press Resume. Trades already open can still sell or settle.</p>
+    </div>
+    <div class="modal-actions">
+      <button type="button" class="btn btn--sm" id="btn-pause-cancel">Cancel</button>
+      <button type="button" class="btn btn--sm btn--warn" id="btn-pause-confirm">Pause All</button>
+    </div>
+  </dialog>
+
+  <dialog id="stop-dialog" class="modal" aria-labelledby="stop-dialog-title">
+    <div class="modal-head">
+      <h2 class="modal-title" id="stop-dialog-title">Stop Metten After This Market?</h2>
+    </div>
+    <div class="modal-body">
+      <p class="m-0">No new trades start after the current 15-minute market closes. Open trades settle first, then Metten shuts down.</p>
     </div>
     <div class="modal-actions">
       <button type="button" class="btn btn--sm" id="btn-stop-cancel">Cancel</button>

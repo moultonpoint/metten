@@ -117,8 +117,8 @@ test("dashboard computes arena totals, chronological equity series, and strategy
   assert.equal(bp.windowLabel, "0s–720s");
   assert.deepEqual([...bp.fields], ["kalshi.bid", "kalshi.buyable_ask"]);
 
-  assert.equal(topSkipReason({ rule_not_met: 5, daily_limit: 2 }), "rule_not_met (5)");
-  assert.equal(topSkipReason({}), "None");
+  assert.deepEqual([...topSkipReason({ rule_not_met: 5, daily_limit: 2 })], ["rule_not_met", 5]);
+  assert.equal(topSkipReason({}), null);
 
   const markets = [
     { source_market_id: "M1", filled_quantity: "2" },
@@ -170,11 +170,14 @@ test("dashboard assets self-host Inter, honor strict CSP, token discipline, focu
   assert.match(indexHtml, /id="btn-replay"/, "Fast Replay CTA required");
   assert.match(indexHtml, /id="btn-resume"/, "Resume control required");
   assert.match(indexHtml, /<dialog id="cmd-dialog"/, "command palette dialog required");
+  assert.match(indexHtml, /<dialog id="pause-dialog"/, "pause dialog required");
   assert.match(indexHtml, /<dialog id="stop-dialog"/, "stop dialog required");
   assert.match(indexHtml, /<dialog id="overwrite-dialog"/, "overwrite dialog required");
 });
 
-test("dashboard pause banners never outlive the state they describe", async () => {
+// Runs app.js against stand-in elements: `status()` answers /api/status, `tick(ms)` fires the timers
+// that run every `ms`, and `deviceNow` is the phone's own clock.
+function openPage(fetch, deviceNow = Date.now) {
   const elements = new Map();
   const node = () => ({
     textContent: "", className: "", hidden: false, value: "", options: [], selectedOptions: [],
@@ -185,12 +188,7 @@ test("dashboard pause banners never outlive the state they describe", async () =
   });
   const $ = (id) => elements.get(id) ?? elements.set(id, node()).get(id);
   $("status-banner").hidden = true;
-  const controls = { paused: false, pause_saved: false, can_pause: true, can_resume: false, can_stop: true };
-  let control;
-  let poll;
-  let offline = false;
-  let slow = null;
-  const reply = (status, body) => ({ ok: status < 400, status, json: async () => body });
+  const timers = [];
   const localStorage = { getItem: () => null, setItem() {} };
   const sandbox = {
     document: {
@@ -199,23 +197,184 @@ test("dashboard pause banners never outlive the state they describe", async () =
     },
     window: {
       location: { hash: "", pathname: "/", search: "" }, history: { replaceState() {} }, localStorage,
-      setInterval(handler) { poll = handler; }, matchMedia: () => ({ matches: false, addEventListener() {} }),
+      setInterval(handler, ms) { timers.push([ms, handler]); },
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
     },
-    localStorage, Intl, AbortController, setTimeout, clearTimeout,
-    fetch: async (url) => {
-      if (url.startsWith("/api/control/")) return control();
-      if (offline) throw new Error("offline");
-      if (url !== "/api/status") return reply(200, { strategies: [], recordings: [] });
-      const body = {
-        mode: "paper", runtime_state: "live_arena", scorecard: { strategies: [] },
-        sources: { sources: [], markets: [] }, controls: { ...controls },
-      };
-      await slow;
-      return reply(200, body);
-    },
+    localStorage, Intl, AbortController, setTimeout, clearTimeout, fetch,
+    Date: class extends Date { static now() { return deviceNow(); } },
   };
   vm.runInNewContext(fs.readFileSync(path.join(dashboardDir, "app.js"), "utf8"), sandbox);
-  const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+  return {
+    $,
+    tick: (every) => timers.forEach(([ms, handler]) => { if (ms === every) handler(); }),
+    settle: () => new Promise((resolve) => setTimeout(resolve, 5)),
+  };
+}
+
+const reply = (status, body) => ({ ok: status < 400, status, json: async () => body });
+
+test("dashboard counts down to the market's real close, by the server's clock", async () => {
+  // The two readings taken from a live bot that started at 22:51:59 UTC: open_ms and close_ms count
+  // from that start, not from the time of the answer.
+  const started = Date.parse("2026-12-26T22:51:59Z");
+  const row = (market_id, close) => ({
+    market_id,
+    open_ms: String(Date.parse(close) - 900000 - started),
+    close_ms: String(Date.parse(close) - started),
+  });
+  const m2300 = row("KXBTC15M-26DEC261800-00", "2026-12-26T23:00:00Z");
+  const m2315 = row("KXBTC15M-26DEC261815-15", "2026-12-26T23:15:00Z");
+  const m2345 = row("KXBTC15M-26DEC261845-45", "2026-12-26T23:45:00Z");
+  const m0000 = row("KXBTC15M-26DEC261900-00", "2026-12-27T00:00:00Z");
+
+  let server;
+  let deviceAhead = 0;
+  let markets;
+  const page = openPage(async (url) => {
+    if (url !== "/api/status") return reply(200, { strategies: [], recordings: [] });
+    return reply(200, {
+      mode: "paper", runtime_state: "live_arena", server_utc_ms: server, scorecard: { strategies: [] },
+      sources: { sources: [], markets }, controls: {},
+    });
+  }, () => server + deviceAhead);
+  const at = async (iso, rows) => {
+    server = Date.parse(iso);
+    markets = rows;
+    page.tick(2000);
+    await page.settle();
+  };
+  const shown = () => [
+    page.$("active-market-ticker").textContent, page.$("active-market-clock").textContent, page.$("window-progress").value,
+  ];
+  await page.settle();
+
+  await at("2026-12-26T23:44:39Z", [m2345, m0000]);
+  assert.deepEqual(shown(), [m2345.market_id, "00:21", 98]);
+  await at("2026-12-26T22:53:57Z", [m2300, m2315]);
+  assert.deepEqual(shown(), [m2300.market_id, "06:03", 60]);
+
+  // A phone clock an hour out changes nothing.
+  for (deviceAhead of [3600000, -3600000]) {
+    await at("2026-12-26T22:53:57Z", [m2300, m2315]);
+    assert.deepEqual(shown(), [m2300.market_id, "06:03", 60]);
+  }
+
+  // Between answers the page counts by itself, and moves to the next market at the close.
+  server += 3000;
+  page.tick(1000);
+  assert.deepEqual(shown(), [m2300.market_id, "06:00", 60]);
+  server = Date.parse("2026-12-26T22:59:59.500Z");
+  page.tick(1000);
+  assert.equal(shown()[1], "00:01");
+  server = Date.parse("2026-12-26T23:00:00Z");
+  page.tick(1000);
+  assert.deepEqual(shown(), [m2315.market_id, "15:00", 0]);
+
+  // Left open for hours without an answer, it says the market closed; the next answer puts it right.
+  server = Date.parse("2026-12-27T03:10:00Z");
+  page.tick(1000);
+  assert.deepEqual(shown(), [m2315.market_id, "Closed", 100]);
+  await at("2026-12-26T23:44:39Z", [m2345, m0000]);
+  assert.deepEqual(shown(), [m2345.market_id, "00:21", 98]);
+
+  // Tickers are in New York time: four hours behind UTC in summer. Only an upcoming market is known.
+  await at("2026-07-01T16:58:00Z", [{ market_id: "KXETH15M-26JUL011315-15" }]);
+  assert.deepEqual(shown(), ["KXETH15M-26JUL011315-15", "Opens in 02:00", 0]);
+
+  // Never a made-up time.
+  await at("2026-12-26T23:44:39Z", [{ ...m2345, market_id: "KXBTC15M-NEW-FORMAT" }]);
+  assert.deepEqual(shown(), ["KXBTC15M-NEW-FORMAT", "--:--", 0]);
+});
+
+test("dashboard says in plain words what happened and whether the bot is running", () => {
+  const { plainWords, runState, summarizeToday, marketClock, classifySourceConnection } = loadDashboardHelpers();
+
+  assert.equal(plainWords("condition_false"), "Entry conditions not met");
+  assert.equal(plainWords("some_new_code"), "Some new code");
+  assert.equal(plainWords("constructor"), "Constructor");
+  assert.equal(classifySourceConnection("missing_credentials").label, "Needs a key");
+
+  const live = (strategies, controls = {}, connection = "open") => runState({
+    mode: "paper", runtime_state: "live_arena", scorecard: { strategies }, controls,
+    sources: { sources: [{ source: "kalshi", connection }] },
+  });
+  const active = { control_state: "active" };
+  assert.equal(live([active]).title, "Running");
+  assert.equal(live([active]).detail, "Paper money, no real trades.");
+  assert.match(live([active, { control_state: "stopped" }]).detail, /1 of 2 strategies stopped or failed/);
+  assert.equal(live([{ ...active, error: "storage" }, { control_state: "stopped" }]).title, "Not trading");
+  assert.match(live([active], {}, "disconnected").detail, /Kalshi is not connected/);
+  assert.equal(live([active], { paused: true, pause_saved: true, can_resume: true }).title, "Paused");
+  assert.equal(live([active], { paused: true, pause_saved: false, can_resume: true }).title, "Paused, Not Saved");
+  assert.equal(live([active], { can_resume: true }).title, "Partly paused");
+  assert.equal(runState({ mode: "live", runtime_state: "standby" }).title, "Not running");
+  assert.equal(runState({ mode: "live", runtime_state: "standby" }).detail, "Real money.");
+
+  // Exact, and never a guess for a strategy whose figure is missing or from another day.
+  const daily = new Map([
+    ["a", { day: "20813", net: "700240001" }], ["b", { day: "20813", net: "-31740000" }],
+    ["c", { day: "20812", net: "500000000" }], ["d", { day: null, net: null }],
+  ]);
+  const today = summarizeToday(["a", "b", "c", "d", "e"].map((slug) => ({ slug })), daily, "20813");
+  assert.deepEqual({ ...today }, { net: 668500001n, known: 2, total: 5 });
+
+  // 01:45 happens twice when New York's clocks go back; the server's time tells which one is meant.
+  const twice = [{ market_id: "KXBTC15M-26NOV010145-45" }];
+  assert.equal(marketClock(twice, Date.parse("2026-11-01T05:40:00Z")).text, "05:00");
+  assert.equal(marketClock(twice, Date.parse("2026-11-01T06:40:00Z")).text, "05:00");
+  assert.equal(marketClock([], 0), null);
+});
+
+test("dashboard shows today's result from the engine's figure for the current UTC day", async () => {
+  let server = Date.parse("2026-12-26T23:59:58Z");
+  let risk = { utc_day: "20813", settled_net: "668500000" };
+  let asked = 0;
+  const { $, tick, settle } = openPage(async (url) => {
+    if (url.endsWith("/history")) {
+      asked += 1;
+      return reply(200, { slug: "a", name: "A", markets: [], run: { daily_risk: risk } });
+    }
+    if (url !== "/api/status") return reply(200, { strategies: [], recordings: [] });
+    return reply(200, {
+      mode: "paper", runtime_state: "live_arena", server_utc_ms: server, sources: { sources: [], markets: [] },
+      scorecard: { strategies: [{ slug: "a", name: "A", control_state: "active", settled_net_usd: "9.00" }] }, controls: {},
+    });
+  }, () => server);
+  const poll = async () => { tick(2000); await settle(); };
+  await settle();
+  assert.equal($("kpi-today").textContent, "+$6.685");
+  assert.equal($("kpi-settled").textContent, "+$9.00");
+  const before = asked;
+  await poll();
+  assert.equal(asked, before, "nothing changed, so nothing is read again");
+
+  // Past midnight UTC yesterday's result is not today's, even while the engine still reports it.
+  server += 4000;
+  await poll();
+  assert.equal($("kpi-today").textContent, "—");
+  risk = { utc_day: "20814", settled_net: "0" };
+  server += 31000;
+  await poll();
+  assert.equal($("kpi-today").textContent, "$0.00");
+});
+
+test("dashboard pause banners never outlive the state they describe", async () => {
+  const controls = { paused: false, pause_saved: false, can_pause: true, can_resume: false, can_stop: true };
+  let control;
+  let offline = false;
+  let slow = null;
+  const { $, tick, settle } = openPage(async (url) => {
+    if (url.startsWith("/api/control/")) return control();
+    if (offline) throw new Error("offline");
+    if (url !== "/api/status") return reply(200, { strategies: [], recordings: [] });
+    const body = {
+      mode: "paper", runtime_state: "live_arena", scorecard: { strategies: [] },
+      sources: { sources: [], markets: [] }, controls: { ...controls },
+    };
+    await slow;
+    return reply(200, body);
+  });
+  const poll = () => tick(2000);
   const arena = async (paused, pause_saved, can_resume = paused) => {
     Object.assign(controls, { paused, pause_saved, can_resume });
     poll();

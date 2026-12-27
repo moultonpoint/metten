@@ -203,8 +203,9 @@
     }
   }
 
+  // The most frequent reason for not buying, as [code, count].
   function topSkipReason(skipMap) {
-    if (!skipMap || typeof skipMap !== "object") return "None";
+    if (!skipMap || typeof skipMap !== "object") return null;
     let bestKey = null;
     let bestCount = 0;
     for (const [k, v] of Object.entries(skipMap)) {
@@ -214,22 +215,148 @@
         bestKey = k;
       }
     }
-    return bestKey ? `${bestKey} (${bestCount})` : "None";
+    return bestKey ? [bestKey, bestCount] : null;
+  }
+
+  const PLAIN_WORDS = {
+    // Why a market ended as it did (`reason`, `risk_block`)
+    prepared: "Not reached yet",
+    condition_false: "Entry conditions not met",
+    unavailable: "Data the rules need was missing",
+    unavailable_evidence: "Price data was missing",
+    ambiguous_side: "Rules matched both YES and NO",
+    price: "Price outside the allowed range",
+    objective_blocked: "Not allowed to buy at that moment",
+    eligible: "Ready to buy",
+    lower_priority: "Another rule went first",
+    insufficient_funds: "Not enough cash",
+    funds_unavailable: "Cash balance was not available",
+    daily_budget: "Too close to the daily loss limit",
+    daily_entry_block: "Daily limit reached",
+    purchases_paused: "Buying was paused",
+    evidence_mismatch: "Prices changed before the order",
+    insufficient_quantity: "Not enough on offer at that price",
+    canceled_before_dispatch: "Order canceled before it was sent",
+    checking_purchase: "Checking whether the order went through",
+    confirmed_full_fill_pending_settlement: "Bought, waiting for the result",
+    confirmed_partial_fill_pending_settlement: "Partly bought, waiting for the result",
+    exited: "Sold before the close",
+    exited_partial_pending_settlement: "Partly sold, rest waiting for the result",
+    settled: "Held to the close",
+    report_conflict: "Results conflict, needs checking",
+    // What a strategy is doing (`control_state`)
+    starting: "Starting",
+    collecting: "Collecting prices",
+    waiting: "Waiting for a market",
+    active: "Running",
+    running: "Running",
+    paused: "Paused",
+    stopping_after_market: "Stopping after this market",
+    stopped: "Stopped",
+    unresolved: "Needs checking",
+    // How an order went (`attempt_state`)
+    full: "Filled",
+    partial: "Partly filled",
+    zero: "Not filled",
+    canceled: "Canceled",
+    intent: "Sending",
+    dispatched: "Sent",
+    unknown: "Not confirmed",
+  };
+
+  // Plain words for an engine code. One added later still reads as words.
+  function plainWords(code) {
+    if (Object.hasOwn(PLAIN_WORDS, code)) return PLAIN_WORDS[code];
+    const words = String(code).replace(/_/g, " ");
+    return words.charAt(0).toUpperCase() + words.slice(1);
+  }
+
+  const MONTHS = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
+  const NEW_YORK_HOUR = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour: "numeric", hourCycle: "h23" });
+
+  // A Kalshi ticker names its close in New York time: KXBTC15M-26DEC261845-45 closes at 18:45 there.
+  // New York is four or five hours behind UTC; in the autumn hour that fits both, the nearer one is meant.
+  function tickerCloseMs(marketId, nowMs) {
+    const [, year, month, day, hour, minute] = /-(\d\d)([A-Z]{3})(\d\d)(\d\d)(\d\d)-/.exec(marketId) || [];
+    if (!MONTHS.includes(month)) return null;
+    const wall = Date.UTC(2000 + Number(year), MONTHS.indexOf(month), Number(day), Number(hour), Number(minute));
+    const closes = [4, 5]
+      .map((behind) => wall + behind * 3600000)
+      .filter((close) => Number(NEW_YORK_HOUR.format(close)) === Number(hour))
+      .sort((a, b) => Math.abs(a - nowMs) - Math.abs(b - nowMs));
+    return closes.length ? closes[0] : null;
+  }
+
+  // The market open at `nowMs` (server time) and its time left. The API's open_ms and close_ms count
+  // from when the bot started, which it does not report, so only their difference is usable here.
+  function marketClock(markets, nowMs) {
+    const rows = (Array.isArray(markets) ? markets : []).filter((m) => m && m.market_id);
+    if (!rows.length) return null;
+    const timed = rows
+      .map((m) => ({ id: m.market_id, close: tickerCloseMs(m.market_id, nowMs), length: Number(m.close_ms) - Number(m.open_ms) || 900000 }))
+      .filter((m) => m.close !== null)
+      .sort((a, b) => a.close - b.close);
+    if (!timed.length) return { id: rows[0].market_id, close: null, text: "--:--", pct: 0, open: false };
+    const market = timed.find((m) => nowMs < m.close);
+    if (!market) {
+      const last = timed[timed.length - 1];
+      return { id: last.id, close: last.close, text: "Closed", pct: 100, open: false };
+    }
+    const elapsed = nowMs - (market.close - market.length);
+    const seconds = Math.ceil((elapsed < 0 ? -elapsed : market.close - nowMs) / 1000);
+    const text = `${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
+    return elapsed < 0
+      ? { id: market.id, close: market.close, text: `Opens in ${text}`, pct: 0, open: false }
+      : { id: market.id, close: market.close, text, pct: Math.round((elapsed / market.length) * 100), open: true };
+  }
+
+  // Whether the bot is running, in the words shown first on the page.
+  function runState(data) {
+    const strategies = (data.scorecard && data.scorecard.strategies) || [];
+    const controls = data.controls || {};
+    const notes = [data.mode === "live" ? "Real money." : "Paper money, no real trades."];
+    if (data.runtime_state !== "live_arena") return { title: "Not running", tone: "warn", detail: notes[0] };
+    const halted = strategies.filter((s) => s.error || s.control_state === "stopped" || s.control_state === "unresolved").length;
+    const kalshi = ((data.sources && data.sources.sources) || []).find((s) => s.source === "kalshi");
+    if (halted) notes.push(`${halted} of ${strategies.length} strategies stopped or failed.`);
+    if (kalshi && kalshi.connection !== "open") notes.push("Kalshi is not connected.");
+    const detail = notes.join(" ");
+    if (halted && halted === strategies.length) return { title: "Not trading", tone: "loss", detail };
+    if (controls.paused) {
+      return controls.pause_saved ? { title: "Paused", tone: "warn", detail } : { title: "Paused, Not Saved", tone: "loss", detail };
+    }
+    if (controls.can_resume) return { title: "Partly paused", tone: "warn", detail };
+    return { title: "Running", tone: notes.length > 1 ? "warn" : "open", detail };
+  }
+
+  // Adds up the engine's own figure for UTC day `day`; strategies without one are counted, not guessed.
+  function summarizeToday(strategies, daily, day) {
+    let net = 0n;
+    let known = 0;
+    for (const s of strategies) {
+      const entry = daily.get(s.slug);
+      const value = entry && entry.day === day ? safeBigInt(entry.net) : null;
+      if (value === null) continue;
+      net += value;
+      known += 1;
+    }
+    return { net, known, total: strategies.length };
   }
 
   function classifySourceConnection(connection) {
     switch (connection) {
       case "open":
-        return { label: "Open", state: "open" };
+        return { label: "Connected", state: "open" };
       case "access_refused":
-        return { label: "Refused", state: "refused" };
+        return { label: "Access refused", state: "refused" };
       case "missing_configuration":
-        return { label: "Missing Key", state: "warn" };
+      case "missing_credentials":
+        return { label: "Needs a key", state: "warn" };
       case "connecting":
       case "reconnecting":
         return { label: "Connecting…", state: "warn" };
       default:
-        return { label: "Standby", state: "idle" };
+        return { label: "Not connected", state: "idle" };
     }
   }
 
@@ -275,6 +402,10 @@
     describeOutcome,
     extractStrategyBlueprint,
     topSkipReason,
+    plainWords,
+    marketClock,
+    runState,
+    summarizeToday,
     classifySourceConnection,
     filterJournalMarkets,
   };
@@ -304,6 +435,11 @@
     lastArenaRenderKey: "",
     lastSelectedSignature: "",
     lastUpdatedMs: 0,
+    serverAheadMs: 0, // server clock minus this device's
+    daily: new Map(), // slug -> the engine's result for one UTC day
+    dailyLoading: false,
+    charts: new Map(), // container -> its last renderEquityChart arguments
+    compact: false, // panels are in their small-screen order
     cmdIndex: 0,
     cmdItems: [],
     polling: null,
@@ -320,12 +456,18 @@
     minute: "2-digit",
     second: "2-digit",
   });
+  const hourFormatter = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
   const dateTimeFormatter = new Intl.DateTimeFormat(undefined, {
     month: "short",
     day: "numeric",
     hour: "2-digit",
     minute: "2-digit",
   });
+
+  // Small screens show the panels in reading order; phones also draw the chart to be read at that size.
+  const smallScreen = window.matchMedia("(max-width: 980px)");
+  const phoneScreen = window.matchMedia("(max-width: 640px)");
+  const touchScreen = window.matchMedia("(max-width: 640px), (pointer: coarse)");
 
   function $(id) {
     return document.getElementById(id);
@@ -340,6 +482,29 @@
     }
     if (text !== undefined && text !== null) node.textContent = String(text);
     return node;
+  }
+
+  function tableRow(attrs) {
+    return el("tr", { role: "row", ...attrs });
+  }
+
+  // Roles are spelled out because the phone layout turns tables into cards, which drops the built-in ones.
+  function tableCell(label, text, cls) {
+    return el("td", { role: "cell", "data-label": label, class: cls || null }, text);
+  }
+
+  // Plain words first, the engine's exact code after them.
+  function withCode(text, code) {
+    const node = el("span", { class: "reason" });
+    node.appendChild(el("span", null, text));
+    node.appendChild(el("span", { class: "code-note", translate: "no" }, code));
+    return node;
+  }
+
+  function reasonChip(code, count) {
+    const chip = withCode(`${plainWords(code)}: ${count}`, code);
+    chip.setAttribute("class", "reason reason-chip");
+    return chip;
   }
 
   function svgEl(tag, attrs, text) {
@@ -380,8 +545,30 @@
       if (panel) panel.hidden = !active;
       if (tab) tab.setAttribute("aria-selected", active ? "true" : "false");
     }
+    placePanels();
     if (window.location.hash !== `#${valid}`) {
       window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}#${valid}`);
+    }
+  }
+
+  // On a small screen the page itself follows the reading order, so focus and screen readers do too:
+  // money, strategies, current market, controls, feeds, then the rest. Wide screens keep the sidebar.
+  function placePanels() {
+    if (!smallScreen.matches && !state.compact) return;
+    state.compact = smallScreen.matches;
+    const live = [$("market-strip"), $("controls"), $("feeds")];
+    if (state.compact) {
+      $("kpi-strip").after($("leaderboard-panel"));
+      $("view-arena").append($("overview-tools"));
+      $("main-content").after($("page-foot"));
+      if (state.activeView === "arena") $("leaderboard-panel").after(...live);
+      else $(`view-${state.activeView}`).append(...live);
+    } else {
+      $("topbar-actions").before($("market-strip"));
+      $("sidebar-top").append($("feeds"), $("controls"));
+      $("sidebar").append($("page-foot"));
+      $("chart-panel").after($("leaderboard-panel"));
+      $("overview-title").closest(".view-head").append($("overview-tools"));
     }
   }
 
@@ -475,6 +662,7 @@
 
   // Real data SVG Equity Curve (strictly from settled trades, zero decorative fake paths)
   function renderEquityChart(container, markets, emptyMessage, dimensions) {
+    state.charts.set(container, [markets, emptyMessage, dimensions]);
     container.replaceChildren();
     const points = computeEquitySeries(markets);
     if (points.length < 2) {
@@ -484,10 +672,11 @@
       return;
     }
 
-    const W = (dimensions && dimensions.width) || 920;
-    const H = (dimensions && dimensions.height) || 196;
-    const padL = 16;
-    const padR = 64;
+    const phone = phoneScreen.matches;
+    const W = phone ? 340 : (dimensions && dimensions.width) || 920;
+    const H = phone ? 220 : (dimensions && dimensions.height) || 196;
+    const padL = phone ? 6 : 16;
+    const padR = phone ? 76 : 64;
     const padT = 16;
     const padB = 26;
     const plotW = W - padL - padR;
@@ -556,7 +745,7 @@
         class: `chart-point ${ptCls}`,
         cx: cx.toFixed(1),
         cy: cy.toFixed(1),
-        r: idx === 0 ? "3" : "4",
+        r: phone && points.length > 25 ? "2" : idx === 0 ? "3" : "4",
       });
       const detail =
         idx === 0
@@ -565,7 +754,7 @@
       circle.appendChild(svgEl("title", null, detail));
       svg.appendChild(circle);
 
-      const showXLabel = points.length <= 8 || idx === 0 || idx === points.length - 1 || idx % Math.ceil(points.length / 6) === 0;
+      const showXLabel = (points.length <= 8 && !(phone && idx === 1)) || idx === 0 || idx === points.length - 1 || idx % Math.ceil(points.length / 6) === 0;
       if (showXLabel) {
         const shortLabel = idx === 0 ? "Start" : p.label.split("-").pop() || `M${idx}`;
         svg.appendChild(
@@ -595,39 +784,114 @@
     $("overview-source-badge").hidden = !isReplayPreview;
     $("btn-clear-overview-replay").hidden = !isReplayPreview;
     if (isReplayPreview && state.overviewReplayMeta) {
-      $("overview-source-badge").textContent = `Replay Benchmark · ${state.overviewReplayMeta.totalMs} ms`;
-      $("leaderboard-title").textContent = "Replay Benchmark Leaderboard";
-      $("leaderboard-meta").textContent = `${state.overviewReplayMeta.frames} frames · ${state.overviewReplayMeta.recordingPath}`;
+      $("overview-source-badge").textContent = "Replay, not live";
+      $("leaderboard-title").textContent = "Strategies in This Replay";
+      $("leaderboard-meta").textContent = state.overviewReplayMeta.recordingPath;
     } else {
-      $("leaderboard-title").textContent = "Strategy Leaderboard";
-      $("leaderboard-meta").textContent = "Ranked by realized net P&L";
+      $("leaderboard-title").textContent = "Strategies";
+      $("leaderboard-meta").textContent = "Best result first";
     }
 
     const settledEl = $("kpi-settled");
     settledEl.textContent = formatUsd1e8(totals.settled, true);
     settledEl.dataset.sign = totals.settled > 0n ? "pos" : totals.settled < 0n ? "neg" : "zero";
     $("kpi-settled-note").textContent = isReplayPreview
-      ? "Replay realized P&L (controlled sample)"
-      : "Paper realized P&L across closed markets";
+      ? "Finished trades in this replay"
+      : "Finished trades since this run started";
+    renderToday(isReplayPreview ? null : strategies);
 
-    $("kpi-pending").textContent = formatUsd1e8(totals.maxDrawdown, false);
-    $("kpi-pending-note").textContent = `Peak-to-trough · ${formatUsd1e8(totals.pending, false)} pending`;
+    $("kpi-pending").textContent = formatUsd1e8(totals.pending, false);
+    $("kpi-pending-note").textContent = `Biggest drop so far ${formatUsd1e8(totals.maxDrawdown, false)}${strategies.length > 1 ? " (one strategy)" : ""}`;
 
     $("kpi-fills").textContent = `${totals.filledMarkets} / ${totals.attempts}`;
-    $("kpi-fills-note").textContent = `${totals.fullFills} full · ${totals.partialFills} partial · ${totals.zeroFills} zero-fill`;
+    $("kpi-fills-note").textContent = `${totals.fullFills} full · ${totals.partialFills} partial · ${totals.zeroFills} not filled`;
 
     const decided = totals.wins + totals.losses;
     $("kpi-winrate").textContent =
       decided > 0 ? `${((totals.wins * 100) / decided).toFixed(1)}% (${totals.wins}–${totals.losses})` : "—";
-    $("kpi-winrate-note").textContent = `${formatUsd1e8(totals.fees, false)} fees · ${openCount}/${totalFeeds} feeds open`;
+    $("kpi-winrate-note").textContent = `${formatUsd1e8(totals.fees, false)} fees · ${openCount} of ${totalFeeds} feeds connected`;
 
     $("nav-count-arena").textContent = String(strategies.length);
     renderArenaTableIfChanged(strategies, isReplayPreview);
   }
 
+  function renderToday(strategies) {
+    const value = $("kpi-today");
+    const note = $("kpi-today-note");
+    const nowMs = Date.now() + state.serverAheadMs;
+    const day = Math.floor(nowMs / 86400000);
+    const { net, known, total } = summarizeToday(strategies || [], state.daily, String(day));
+    const shown = known > 0 || (strategies && total === 0);
+    value.textContent = shown ? formatUsd1e8(net, true) : "—";
+    value.dataset.sign = shown && net > 0n ? "pos" : shown && net < 0n ? "neg" : "zero";
+    if (!strategies) note.textContent = "Not counted in a replay";
+    else if (total === 0) note.textContent = "No trades yet";
+    else if (known === 0) note.textContent = "No figure for today yet";
+    else {
+      const since = `Markets closed since ${hourFormatter.format(day * 86400000)}`;
+      note.textContent = known === total ? since : `${since}, ${known} of ${total} strategies`;
+    }
+  }
+
+  function strategySignature(s) {
+    return `${s.slug}|${s.markets_seen}|${s.attempts}|${s.settled_net_usd}|${s.pending_holdings_usd}|${s.control_state}`;
+  }
+
+  // The status answer has no daily figure, so each strategy's is read from its history when it may
+  // have changed. While the engine still reports an earlier day, or fails, it is asked again.
+  async function loadDaily(strategies) {
+    if (state.dailyLoading) return;
+    const now = Date.now();
+    const day = String(Math.floor((now + state.serverAheadMs) / 86400000));
+    const due = strategies.filter((s) => {
+      const had = state.daily.get(s.slug);
+      return !had || had.key !== `${day}|${strategySignature(s)}` || (had.day !== day && now - had.at > 30000);
+    });
+    if (!due.length) return;
+    state.dailyLoading = true;
+    await Promise.all(due.map(async (s) => {
+      const entry = { key: `${day}|${strategySignature(s)}`, at: now, day: null, net: null };
+      try {
+        const res = await fetch(`/api/strategies/${encodeURIComponent(s.slug)}/history`, { headers: { Accept: "application/json" } });
+        const risk = res.ok && ((await res.json()).run || {}).daily_risk;
+        if (risk) Object.assign(entry, { day: String(risk.utc_day), net: risk.settled_net });
+      } catch {}
+      state.daily.set(s.slug, entry);
+    }));
+    state.dailyLoading = false;
+    if (!state.overviewReplayOutcomes) renderToday(strategies);
+  }
+
+  // Written only when it changes: the title is announced by screen readers.
+  function showRunState(shown) {
+    const { title, tone, detail } = shown;
+    if ($("run-state-title").textContent !== title) $("run-state-title").textContent = title;
+    $("run-state-dot").className = `dot dot--${tone}`;
+    $("workspace-subtitle").textContent = detail;
+    return shown;
+  }
+
+  function renderMarketClock() {
+    const data = state.status;
+    if (!data) return;
+    const clock = marketClock(data.sources && data.sources.markets, Date.now() + state.serverAheadMs);
+    const asset = clock && /^KX(BTC|ETH|SOL)/.exec(clock.id);
+    $("active-market-title").textContent =
+      clock && clock.close !== null && asset
+        ? `${{ BTC: "Bitcoin", ETH: "Ethereum", SOL: "Solana" }[asset[1]]}, ${clock.text === "Closed" ? "closed" : "closes"} ${hourFormatter.format(clock.close)}`
+        : "Current market";
+    $("active-market-ticker").textContent = clock
+      ? clock.id
+      : data.runtime_state === "live_arena" ? "Waiting for the next market…" : "No market while stopped";
+    $("active-market-clock").textContent = clock ? clock.text : "--:--";
+    $("active-market-left").hidden = !(clock && clock.open);
+    $("window-progress").value = clock ? clock.pct : 0;
+  }
+
   function renderStatus(data) {
     state.status = data;
     state.lastUpdatedMs = Date.now();
+    state.serverAheadMs = data.server_utc_ms ? Number(data.server_utc_ms) - state.lastUpdatedMs : 0;
     const liveStrategies = (data.scorecard && data.scorecard.strategies) || [];
 
     // If live/standby workspace has real strategies, clear any temporary standby replay preview
@@ -639,7 +903,7 @@
     const isLiveMode = data.mode === "live";
     const modeBadge = $("badge-mode");
     modeBadge.className = `badge ${isLiveMode ? "badge--loss" : "badge--cobalt"}`;
-    modeBadge.textContent = isLiveMode ? "Live Money" : "Paper Mode";
+    modeBadge.textContent = isLiveMode ? "Real Money" : "Paper Money";
 
     const runtimeBadge = $("badge-runtime");
     const tickerDot = $("ticker-dot");
@@ -651,29 +915,23 @@
       if (notice) showControlBanner(notice.message, notice.tone);
       else if ($("status-banner-text").textContent === state.controlMessage) hideBanner();
     }
-    if (notice) {
-      runtimeBadge.textContent = `Arena Paused${saved ? "" : ", Not Saved"} · ${liveStrategies.length}`;
-      runtimeBadge.className = `badge ${saved ? "badge--warn" : "badge--loss"}`;
-      tickerDot.className = "dot dot--warn";
-    } else if (data.runtime_state === "live_arena") {
-      runtimeBadge.textContent = `Live Arena · ${liveStrategies.length}`;
-      runtimeBadge.className = "badge badge--gain";
-      tickerDot.className = "dot dot--open";
-    } else {
-      runtimeBadge.textContent = "Standby";
-      runtimeBadge.className = "badge badge--warn";
-      tickerDot.className = "dot dot--warn";
-    }
+    const { title, tone } = showRunState(runState(data));
+    runtimeBadge.textContent = liveStrategies.length ? `${title} · ${liveStrategies.length}` : title;
+    runtimeBadge.className = `badge badge--${tone === "open" ? "gain" : tone}`;
+    tickerDot.className = `dot dot--${tone}`;
 
     const recRow = $("recorder-row");
     if (data.recorder) {
       recRow.hidden = false;
-      $("badge-recorder").textContent = `${data.recorder.frames_written} frames`;
+      const dropped = Number(data.recorder.frames_dropped || 0);
+      $("badge-recorder").textContent = dropped ? "On, some missed" : "On";
+      $("badge-recorder").className = `badge ${dropped ? "badge--warn" : "badge--cobalt"}`;
+      $("recorder-note").textContent = `${withCommas(String(data.recorder.frames_written))} frames${dropped ? `, ${withCommas(String(dropped))} dropped` : ""}`;
     } else {
       recRow.hidden = true;
     }
 
-    // Sidebar controls
+    // Controls
     const controls = data.controls || {};
     $("btn-pause").disabled = !controls.can_pause;
     $("btn-pause").title = controls.can_pause
@@ -723,41 +981,7 @@
       sourcesWrap.appendChild(row);
     }
 
-    // Topbar active market ticker
-    const activeMarket =
-      (data.sources && Array.isArray(data.sources.markets) && data.sources.markets[0]) || null;
-    if (activeMarket && activeMarket.market_id) {
-      $("active-market-ticker").textContent = activeMarket.market_id;
-      let pct = 0;
-      let remainingSec = 0;
-      if (activeMarket.close_ms !== undefined && activeMarket.close_ms !== null) {
-        // Live runtime reports open_ms / close_ms relative to server snapshot time
-        const openRel = Number(activeMarket.open_ms || 0);
-        const closeRel = Number(activeMarket.close_ms || 0);
-        const duration = closeRel - openRel;
-        const elapsed = -openRel;
-        pct = duration > 0 ? Math.max(0, Math.min(100, Math.round((elapsed / duration) * 100))) : 0;
-        remainingSec = Math.max(0, Math.floor(closeRel / 1000));
-      } else {
-        const nowMs = Number(data.server_utc_ms || Date.now());
-        const openMs = Number(activeMarket.open_utc_ms || 0);
-        const closeMs = Number(activeMarket.close_utc_ms || openMs + 900000);
-        pct =
-          closeMs > openMs
-            ? Math.max(0, Math.min(100, Math.round(((nowMs - openMs) / (closeMs - openMs)) * 100)))
-            : 0;
-        remainingSec = Math.max(0, Math.floor((closeMs - nowMs) / 1000));
-      }
-      $("window-progress").value = pct;
-      const mm = String(Math.floor(remainingSec / 60)).padStart(2, "0");
-      const ss = String(remainingSec % 60).padStart(2, "0");
-      $("active-market-clock").textContent = `${mm}:${ss}`;
-    } else {
-      $("active-market-ticker").textContent =
-        data.runtime_state === "live_arena" ? "Subscribing to markets…" : "Standby · Offline Replay Ready";
-      $("window-progress").value = 0;
-      $("active-market-clock").textContent = "--:--";
-    }
+    renderMarketClock();
 
     // Standby callout visibility
     $("standby-callout").hidden = liveStrategies.length > 0 || Boolean(state.overviewReplayOutcomes);
@@ -781,11 +1005,12 @@
     }
 
     syncStrategySelector(liveStrategies);
+    loadDaily(liveStrategies);
 
     if (state.journalMode === "arena" && state.selectedSlug) {
       const active = liveStrategies.find((s) => s.slug === state.selectedSlug);
       if (active) {
-        const sig = `${active.slug}|${active.markets_seen}|${active.attempts}|${active.settled_net_usd}|${active.pending_holdings_usd}|${active.control_state}`;
+        const sig = strategySignature(active);
         if (state.lastSelectedSignature && sig !== state.lastSelectedSignature) {
           loadStrategyHistory(state.selectedSlug, null);
         }
@@ -797,7 +1022,7 @@
       ? timeFormatter.format(new Date(Number(data.server_utc_ms)))
       : timeFormatter.format(new Date(state.lastUpdatedMs));
     $("footer-updated").textContent =
-      data.runtime_state === "live_arena" ? `Live · ${serverStamp}` : `Standby · ${serverStamp}`;
+      data.runtime_state === "live_arena" ? `Updated ${serverStamp}` : `Not running · ${serverStamp}`;
   }
 
   function renderArenaTableIfChanged(strategies, isReplayPreview) {
@@ -812,14 +1037,8 @@
     const tbody = $("arena-tbody");
     tbody.replaceChildren();
     if (!strategies.length) {
-      const tr = el("tr");
-      tr.appendChild(
-        el(
-          "td",
-          { colspan: "9", class: "empty-cell" },
-          "No recorded strategies in this workspace yet. Click Run Replay Benchmark above or open Strategy Lab."
-        )
-      );
+      const tr = tableRow();
+      tr.appendChild(el("td", { role: "cell", colspan: "9", class: "empty-cell" }, "No strategies have run here yet."));
       tbody.appendChild(tr);
       return;
     }
@@ -828,38 +1047,34 @@
       const selected = isReplayPreview
         ? s.slug === state.overviewChartSlug
         : state.journalMode === "arena" && s.slug === state.selectedSlug;
-      const tr = el("tr", { "data-slug": s.slug, "data-selected": selected ? "true" : "false" });
+      const tr = tableRow({ "data-slug": s.slug, "data-selected": selected ? "true" : "false" });
 
-      const tdName = el("td");
+      const tdName = tableCell("Strategy");
       const box = el("div", { class: "strat-cell" });
       box.appendChild(el("span", { class: "strat-name" }, s.name));
       const meta = el("div", { class: "strat-meta" });
-      meta.appendChild(el("span", { translate: "no" }, s.slug));
-      const stateCls =
-        s.control_state === "running" || s.control_state === "collecting" || s.control_state === "active" || s.control_state === "waiting"
+      const stateCls = s.error || s.control_state === "unresolved"
+        ? "badge--loss"
+        : ["running", "collecting", "active", "waiting"].includes(s.control_state)
           ? "badge--gain"
           : s.control_state === "paused" || s.control_state === "stopping_after_market"
             ? "badge--warn"
-            : s.error
-              ? "badge--loss"
-              : "";
-      meta.appendChild(el("span", { class: `badge ${stateCls}` }, s.error ? "error" : isReplayPreview ? `${s.elapsed_ms || 0} ms` : s.control_state));
+            : "";
+      meta.appendChild(el("span", { class: `badge ${isReplayPreview && !s.error ? "" : stateCls}` }, s.error ? "Error" : isReplayPreview ? "Replay" : plainWords(s.control_state)));
+      meta.appendChild(el("span", { translate: "no" }, isReplayPreview ? s.slug : `${s.slug} · ${s.control_state}`));
       box.appendChild(meta);
-      if (s.error) {
-        box.appendChild(el("span", { class: "kpi-note text-loss" }, s.error));
-      }
+      if (s.error) box.appendChild(el("span", { class: "kpi-note text-loss" }, s.error));
       tdName.appendChild(box);
       tr.appendChild(tdName);
 
       const netVal = parseFixed1e8(String(s.settled_net_usd || "0"));
-      const netCls = netVal > 0n ? "num num--pos" : netVal < 0n ? "num num--neg" : "num";
-      tr.appendChild(el("td", { class: netCls }, formatUsd1e8(netVal, true)));
-      tr.appendChild(el("td", { class: "num" }, formatUsdString(s.max_drawdown_usd || "0.00", false)));
-      tr.appendChild(el("td", { class: "num" }, formatUsdString(s.cash_usd || s.ending_cash_usd, false)));
-      tr.appendChild(el("td", { class: "num" }, `${s.markets_traded || 0} / ${s.attempts || 0}`));
+      tr.appendChild(tableCell("Profit / loss", formatUsd1e8(netVal, true), netVal > 0n ? "num num--pos" : netVal < 0n ? "num num--neg" : "num"));
+      tr.appendChild(tableCell("Biggest drop", formatUsdString(s.max_drawdown_usd || "0.00", false), "num"));
+      tr.appendChild(tableCell("Cash", formatUsdString(s.cash_usd || s.ending_cash_usd, false), "num"));
+      tr.appendChild(tableCell("Bought / tries", `${s.markets_traded || 0} / ${s.attempts || 0}`, "num"));
 
       // Win rate with subtle visual proportion bar
-      const tdWin = el("td", { class: "num" });
+      const tdWin = tableCell("Win rate", null, "num");
       const decided = Number(s.wins || 0) + Number(s.losses || 0);
       if (decided > 0 && s.win_rate_pct) {
         const winWrap = el("div", { class: "win-cell" });
@@ -875,11 +1090,15 @@
       }
       tr.appendChild(tdWin);
 
-      tr.appendChild(el("td", { class: "num" }, formatUsdString(s.total_fees_usd, false)));
-      tr.appendChild(el("td", null, topSkipReason(s.skip_reasons)));
+      tr.appendChild(tableCell("Fees", formatUsdString(s.total_fees_usd, false), "num"));
 
-      const tdAct = el("td", { class: "num" });
-      const btn = el("button", { type: "button", class: "btn btn--sm" }, "Journal");
+      const top = topSkipReason(s.skip_reasons);
+      const tdSkip = tableCell("Usual reason not bought", top ? null : "None");
+      if (top) tdSkip.appendChild(withCode(`${plainWords(top[0])} (${top[1]})`, top[0]));
+      tr.appendChild(tdSkip);
+
+      const tdAct = tableCell("Trades", null, "num");
+      const btn = el("button", { type: "button", class: "btn btn--sm", "aria-label": `Trades of ${s.name}` }, "Trades");
       btn.addEventListener("click", () => {
         if (isReplayPreview && state.overviewReplayOutcomes) {
           const match = state.overviewReplayOutcomes.find((o) => o.report.slug === s.slug);
@@ -899,8 +1118,8 @@
   }
 
   function renderOverviewChartForOutcome(outcome) {
-    $("overview-chart-title").textContent = `Cumulative Equity Curve — ${outcome.report.name}`;
-    $("overview-chart-meta").textContent = `${formatUsdString(outcome.report.settled_net_usd, true)} net · ${formatUsdString(outcome.report.max_drawdown_usd, false)} max drawdown`;
+    $("overview-chart-title").textContent = `Profit Over Time: ${outcome.report.name}`;
+    $("overview-chart-meta").textContent = `${formatUsdString(outcome.report.settled_net_usd, true)} net · ${formatUsdString(outcome.report.max_drawdown_usd, false)} biggest drop`;
     renderEquityChart($("overview-chart-wrap"), outcome.markets, "No settled trades in this replay.", { width: 920, height: 196 });
   }
 
@@ -942,11 +1161,11 @@
     if (!skipMap) return;
     const entries = Object.entries(skipMap).sort((a, b) => Number(b[1]) - Number(a[1]));
     if (!entries.length) {
-      wrap.appendChild(el("span", { class: "kpi-note" }, "Zero skipped or unfilled markets in this view."));
+      wrap.appendChild(el("span", { class: "kpi-note" }, "It has not passed on any market yet."));
       return;
     }
     for (const [reason, count] of entries) {
-      wrap.appendChild(el("span", { class: "badge" }, `${reason}: ${count}`));
+      wrap.appendChild(reasonChip(reason, count));
     }
   }
 
@@ -974,7 +1193,7 @@
 
     const badge = $("badge-journal-origin");
     badge.hidden = false;
-    badge.textContent = `Replay · ${outcome.report.elapsed_ms} ms`;
+    badge.textContent = "Replay, not live";
 
     const hasArena =
       state.status &&
@@ -984,7 +1203,7 @@
     $("btn-exit-replay").hidden = !hasArena;
     const stratField = $("journal-strategy-select").closest(".field-group");
     if (stratField) stratField.hidden = true;
-    $("journal-subtitle").textContent = `${outcome.report.name} (${outcome.report.slug}) · Deterministic replay on ${recordingPath}`;
+    $("journal-subtitle").textContent = `${outcome.report.name}, replayed on ${recordingPath}`;
     renderSkipBar(outcome.report.skip_reasons || {});
     renderJournalTable();
     if (openJournalView) switchView("journal");
@@ -1018,12 +1237,15 @@
         state.journalRows = incoming;
       }
       state.journalNextCursor = data.next_cursor || null;
-      $("journal-subtitle").textContent = `${data.name} (${data.slug}) · ${String(data.mode || "paper").toUpperCase()} journal`;
+      $("journal-subtitle").textContent = `${data.name}, ${data.mode === "live" ? "real money" : "paper money"}`;
       renderJournalTable();
 
       if (!state.overviewReplayOutcomes) {
-        $("overview-chart-title").textContent = `Cumulative Equity Curve — ${data.name}`;
-        renderEquityChart($("overview-chart-wrap"), state.journalRows, "No settled live paper trades yet for this strategy.");
+        $("overview-chart-title").textContent = `Profit Over Time: ${data.name}`;
+        $("overview-chart-meta").textContent = state.journalNextCursor
+          ? `Latest ${state.journalRows.length} markets only, counted from $0.00`
+          : "Adds up each finished market";
+        renderEquityChart($("overview-chart-wrap"), state.journalRows, "No finished trades yet for this strategy.");
       }
     } catch (err) {
       if (err && err.name === "AbortError") return;
@@ -1042,30 +1264,28 @@
     $("btn-load-more").hidden = state.journalMode !== "arena" || !state.journalNextCursor;
 
     if (!filtered.length) {
-      const tr = el("tr");
-      tr.appendChild(
-        el(
-          "td",
-          { colspan: "9", class: "empty-cell" },
-          state.journalRows.length
-            ? "No markets match this filter."
-            : "No recorded markets yet. Run Fast Replay in Strategy Lab to inspect trades immediately."
-        )
-      );
+      const tr = tableRow();
+      const empty = state.journalRows.length ? "No markets match this filter." : "No markets recorded yet.";
+      tr.appendChild(el("td", { role: "cell", colspan: "9", class: "empty-cell" }, empty));
       tbody.appendChild(tr);
       return;
     }
 
     for (const row of filtered) {
-      const tr = el("tr");
-      tr.appendChild(el("td", { translate: "no", class: "mono-cell" }, row.source_market_id));
+      const tr = tableRow({ "data-ordered": Number(row.attempt_count || 0) > 0 ? "true" : "false" });
+      const marketTd = tableCell("Market", row.source_market_id, "mono-cell");
+      marketTd.setAttribute("translate", "no");
+      tr.appendChild(marketTd);
 
       const openedMs = Number(row.open_utc_ms || 0);
-      tr.appendChild(el("td", null, openedMs > 0 ? dateTimeFormatter.format(new Date(openedMs)) : "—"));
+      tr.appendChild(tableCell("Opened", openedMs > 0 ? dateTimeFormatter.format(new Date(openedMs)) : "—"));
 
-      tr.appendChild(el("td", null, describeOutcome(row)));
+      const outcomeTd = tableCell("What happened");
+      const blocked = row.risk_block ? `. ${plainWords(row.risk_block)}` : "";
+      outcomeTd.appendChild(withCode(`${plainWords(row.reason)}${blocked}`, describeOutcome(row)));
+      tr.appendChild(outcomeTd);
 
-      const sideTd = el("td");
+      const sideTd = tableCell("Side");
       if (row.side === "yes" || row.side === "no") {
         sideTd.appendChild(el("span", { class: `side-pill side-pill--${row.side}` }, row.side));
       } else {
@@ -1073,18 +1293,17 @@
       }
       tr.appendChild(sideTd);
 
-      tr.appendChild(el("td", { class: "num" }, formatContractCents1e6(row.price)));
+      tr.appendChild(tableCell("Price", formatContractCents1e6(row.price), "num"));
 
-      const attemptLabel = row.attempt_state
-        ? `${row.attempt_state} (${row.attempt_count || "0"})`
-        : row.attempt_count || "0";
-      tr.appendChild(el("td", { class: "num" }, attemptLabel));
-      tr.appendChild(el("td", { class: "num" }, row.filled_quantity || "0"));
-      tr.appendChild(el("td", { class: "num" }, formatEngineRaw1e8(totalFee(row), false)));
+      const orderTd = tableCell("Order (tries)", row.attempt_state ? null : row.attempt_count || "0", "num");
+      if (row.attempt_state) orderTd.appendChild(withCode(`${plainWords(row.attempt_state)} (${row.attempt_count || "0"})`, row.attempt_state));
+      tr.appendChild(orderTd);
+      tr.appendChild(tableCell("Contracts", row.filled_quantity || "0", "num"));
+      tr.appendChild(tableCell("Fees", formatEngineRaw1e8(totalFee(row), false), "num"));
 
       const netBig = realizedNet(row);
       const netCls = netBig === null ? "num" : netBig > 0n ? "num num--pos" : netBig < 0n ? "num num--neg" : "num";
-      tr.appendChild(el("td", { class: netCls }, formatEngineRaw1e8(netBig, true)));
+      tr.appendChild(tableCell("Profit / loss", formatEngineRaw1e8(netBig, true), netCls));
       tbody.appendChild(tr);
     }
   }
@@ -1109,6 +1328,13 @@
       $("badge-runtime").textContent = "Offline";
       $("badge-runtime").className = "badge badge--loss";
       $("ticker-dot").className = "dot dot--loss";
+      showRunState({
+        title: "Not connected",
+        tone: "loss",
+        detail: state.status
+          ? `This page cannot reach Metten. Numbers are from ${timeFormatter.format(new Date(state.lastUpdatedMs))}. Trying again.`
+          : "This page cannot reach Metten. Trying again.",
+      });
       $("footer-updated").textContent = `Offline · ${err.message}`;
       return false;
     }
@@ -1279,7 +1505,7 @@
       chips.appendChild(el("span", { class: "badge badge--warn" }, `${r.unsettled_markets} unsettled`));
     }
     for (const [reason, count] of Object.entries(r.skip_reasons || {})) {
-      chips.appendChild(el("span", { class: "badge" }, `${reason}: ${count}`));
+      chips.appendChild(reasonChip(reason, count));
     }
     body.appendChild(chips);
 
@@ -1300,20 +1526,20 @@
     chip.className = "badge badge--gain";
 
     const scroll = el("div", { class: "table-scroll" });
-    const table = el("table", { class: "data-table" });
-    const thead = el("thead");
-    const hr = el("tr");
-    for (const [label, cls] of [["Strategy", ""], ["Realized Net", "num"], ["Drawdown", "num"], ["Win Rate", "num"], ["", "num"]]) {
-      hr.appendChild(el("th", cls ? { class: cls } : null, label));
+    const table = el("table", { class: "data-table", role: "table" });
+    const thead = el("thead", { role: "rowgroup" });
+    const hr = tableRow();
+    for (const [label, cls] of [["Strategy", null], ["Profit / Loss", "num"], ["Biggest Drop", "num"], ["Win Rate", "num"], ["Trades", "num"]]) {
+      hr.appendChild(el("th", { scope: "col", role: "columnheader", class: cls }, label));
     }
     thead.appendChild(hr);
     table.appendChild(thead);
 
-    const tbody = el("tbody");
+    const tbody = el("tbody", { role: "rowgroup" });
     for (const outcome of list) {
       const r = outcome.report;
-      const tr = el("tr");
-      const nameTd = el("td");
+      const tr = tableRow();
+      const nameTd = tableCell("Strategy");
       const cell = el("div", { class: "strat-cell" });
       cell.appendChild(el("span", { class: "strat-name", translate: "no" }, r.slug));
       cell.appendChild(el("span", { class: "strat-meta" }, `${r.markets_traded}/${r.attempts} filled · ${r.elapsed_ms} ms`));
@@ -1321,12 +1547,12 @@
       tr.appendChild(nameTd);
 
       const netVal = parseFixed1e8(String(r.settled_net_usd || "0"));
-      tr.appendChild(el("td", { class: netVal > 0n ? "num num--pos" : netVal < 0n ? "num num--neg" : "num" }, formatUsd1e8(netVal, true)));
-      tr.appendChild(el("td", { class: "num" }, formatUsdString(r.max_drawdown_usd, false)));
-      tr.appendChild(el("td", { class: "num" }, r.win_rate_pct ? `${r.wins}–${r.losses} (${r.win_rate_pct}%)` : "—"));
+      tr.appendChild(tableCell("Profit / loss", formatUsd1e8(netVal, true), netVal > 0n ? "num num--pos" : netVal < 0n ? "num num--neg" : "num"));
+      tr.appendChild(tableCell("Biggest drop", formatUsdString(r.max_drawdown_usd, false), "num"));
+      tr.appendChild(tableCell("Win rate", r.win_rate_pct ? `${r.wins}–${r.losses} (${r.win_rate_pct}%)` : "—", "num"));
 
-      const btnTd = el("td", { class: "num" });
-      const btn = el("button", { type: "button", class: "btn btn--sm" }, "Trades");
+      const btnTd = tableCell("Trades", null, "num");
+      const btn = el("button", { type: "button", class: "btn btn--sm", "aria-label": `Trades of ${r.slug}` }, "Trades");
       btn.addEventListener("click", () => showReplayInJournal(outcome, data.recording.path, true));
       btnTd.appendChild(btn);
       tr.appendChild(btnTd);
@@ -1496,6 +1722,12 @@
     }
   }
 
+  // On a touch screen a stray tap must not pause the bot, so it asks first, as Stop always does.
+  function requestPause() {
+    if (touchScreen.matches) $("pause-dialog").showModal();
+    else sendControl("/api/control/pause", "Pause All");
+  }
+
   // Command palette
   function buildCommands() {
     const cmds = [
@@ -1509,7 +1741,7 @@
     ];
     const controls = (state.status && state.status.controls) || {};
     if (controls.can_resume) cmds.push({ label: "Resume Paused Strategies", hint: "Control", run: () => sendControl("/api/control/resume", "Resume") });
-    if (controls.can_pause) cmds.push({ label: "Pause All Active Strategies", hint: "Control", run: () => sendControl("/api/control/pause", "Pause All") });
+    if (controls.can_pause) cmds.push({ label: "Pause All Active Strategies", hint: "Control", run: requestPause });
     if (controls.can_stop) cmds.push({ label: "Stop Arena After Current Market", hint: "Control", run: () => $("stop-dialog").showModal() });
     return cmds;
   }
@@ -1588,14 +1820,21 @@
       state.overviewReplayOutcomes = null;
       state.overviewReplayMeta = null;
       state.lastArenaRenderKey = "";
-      $("overview-chart-title").textContent = "Cumulative Settled Equity Curve";
-      $("overview-chart-wrap").replaceChildren(
-        el("div", { class: "chart-empty" }, "No settled trades recorded yet. Click Run Replay Benchmark above to plot settled equity.")
-      );
+      $("overview-chart-title").textContent = "Profit Over Time";
+      renderEquityChart($("overview-chart-wrap"), [], "No finished trades yet.");
       if (state.status) renderStatus(state.status);
     });
 
-    $("btn-pause").addEventListener("click", () => sendControl("/api/control/pause", "Pause All"));
+    $("btn-jump-controls").addEventListener("click", () => {
+      $("controls").scrollIntoView({ block: "center" });
+      $("controls-heading").focus({ preventScroll: true });
+    });
+    $("btn-pause").addEventListener("click", requestPause);
+    $("btn-pause-cancel").addEventListener("click", () => $("pause-dialog").close());
+    $("btn-pause-confirm").addEventListener("click", () => {
+      $("pause-dialog").close();
+      sendControl("/api/control/pause", "Pause All");
+    });
     $("btn-resume").addEventListener("click", () => sendControl("/api/control/resume", "Resume"));
     $("btn-stop").addEventListener("click", () => $("stop-dialog").showModal());
     $("btn-stop-cancel").addEventListener("click", () => $("stop-dialog").close());
@@ -1610,7 +1849,7 @@
       if (state.pendingOverwrite) { state.pendingOverwrite = null; saveStrategyJson(true); }
     });
 
-    for (const id of ["cmd-dialog", "stop-dialog", "overwrite-dialog"]) {
+    for (const id of ["cmd-dialog", "pause-dialog", "stop-dialog", "overwrite-dialog"]) {
       const dlg = $(id);
       dlg.addEventListener("click", (e) => { if (e.target === dlg) dlg.close(); });
     }
@@ -1694,7 +1933,16 @@
     $("btn-validate").addEventListener("click", validateStrategyJson);
     $("btn-save-strategy").addEventListener("click", () => saveStrategyJson(false));
 
-    document.addEventListener("visibilitychange", () => { if (!document.hidden) pollStatus(); });
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) return;
+      renderMarketClock();
+      pollStatus();
+    });
+
+    smallScreen.addEventListener("change", placePanels);
+    phoneScreen.addEventListener("change", () => {
+      for (const [container, args] of [...state.charts]) renderEquityChart(container, ...args);
+    });
   }
 
   function start() {
@@ -1708,6 +1956,7 @@
     pollStatus();
     loadCatalog();
     loadRecordings();
+    window.setInterval(renderMarketClock, 1000);
     window.setInterval(() => {
       if (!document.hidden) pollStatus();
     }, 2000);

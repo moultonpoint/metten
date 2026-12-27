@@ -4590,3 +4590,200 @@ async fn socket_intake_waits_within_age_limit_and_remains_cancelable() {
         peer.await.unwrap();
     }
 }
+
+/// Runs once, inside the first progress update made on `thread`: it holds that thread there until
+/// the exchange has received the next command. This fixes the order of a real two-thread race.
+struct HoldUntilSent {
+    thread: std::thread::ThreadId,
+    sent: std::sync::Mutex<std::sync::mpsc::Receiver<String>>,
+    held: std::sync::Mutex<Option<String>>,
+}
+impl std::task::Wake for HoldUntilSent {
+    fn wake(self: Arc<Self>) {
+        if std::thread::current().id() == self.thread {
+            *self.held.lock().unwrap() = self.sent.lock().unwrap().recv_timeout(WAIT).ok();
+        }
+    }
+}
+const WAIT: Duration = Duration::from_secs(10);
+/// A task that never awaits blocks an ordinary runtime drop, so a failure must not wait for it.
+struct Detached(Option<tokio::runtime::Runtime>);
+impl Drop for Detached {
+    fn drop(&mut self) {
+        self.0.take().unwrap().shutdown_background();
+    }
+}
+
+/// Issue #145. The exchange receives "add the new market" before the worker, still installing that
+/// market, decides whether to ask for new books. Every time limit runs on this test's own thread.
+#[test]
+fn a_new_market_added_before_its_book_request_keeps_the_connection_reading() {
+    use futures_util::{SinkExt, StreamExt};
+    use metten_engine::sources::Stream;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+    let runtime = Detached(Some(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(3)
+            .enable_all()
+            .build()
+            .unwrap(),
+    ));
+    let runtime = runtime.0.as_ref().unwrap();
+    let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let address = listener.local_addr().unwrap();
+    let (push, mut pushed) = mpsc::unbounded_channel::<String>();
+    let (seen, commands) = std::sync::mpsc::channel::<String>();
+    // Kalshi: answers each request that names books with one snapshot per market.
+    runtime.spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let mut seq = 0;
+        loop {
+            tokio::select! {
+                Some(frame) = pushed.recv() => socket.send(Message::Text(frame.into())).await.unwrap(),
+                received = socket.next() => {
+                    let Some(Ok(Message::Text(text))) = received else { return };
+                    let command: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    let _ = seen.send(command["params"]["action"].as_str().unwrap().into());
+                    for ticker in command["params"]["market_tickers"].as_array().unwrap() {
+                        seq += 1;
+                        let book = book_frame(seq, ticker.as_str().unwrap(), r#"[["0.36","1"]]"#, r#"[["0.64","1"]]"#);
+                        socket.send(Message::Text(book.into())).await.unwrap();
+                    }
+                }
+            }
+        }
+    });
+
+    let transport = Arc::new(transport::Transport::controlled(address));
+    let strategy = metten_engine::strategy::ValidatedStrategy::parse(include_str!(
+        "../../../../examples/learning.json"
+    ))
+    .unwrap();
+    let markets = source_markets();
+    let mut worker =
+        SourceWorker::prepare(&strategy, &markets[..1], transport.memory().clone()).unwrap();
+    worker
+        .connection(
+            Provider::Kalshi,
+            worker.tokens()[0],
+            metten_engine::sources::Connection::Open,
+            0,
+        )
+        .unwrap();
+    let (outbound, mut controls) = mpsc::channel(7);
+    worker.controls[0] = Some(outbound);
+    let (intake, mut received) = intake();
+    let progress = watch::channel(transport::Progress::new()).0;
+    let (_stop, stopped) = watch::channel(false);
+    let connection = runtime.block_on(transport::local_connection(
+        address,
+        Provider::Kalshi,
+        Fence::new(),
+    ));
+    let (tokens, serving) = (worker.tokens(), progress.clone());
+    let served = transport.clone();
+    let task = runtime.spawn(async move {
+        served
+            .serve(
+                connection,
+                &mut controls,
+                intake,
+                tokens,
+                stopped,
+                Some(serving),
+            )
+            .await
+    });
+
+    // Feeds the worker what the connection reads until `done`, or gives up.
+    let mut read_until = |worker: &mut SourceWorker, done: &dyn Fn(&SourceWorker) -> bool| {
+        let end = std::time::Instant::now() + WAIT;
+        while !done(worker) {
+            if std::time::Instant::now() >= end {
+                return false;
+            }
+            let Ok(mut item) = received.try_recv() else {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            };
+            item.receipt_ms = Some(0);
+            let _ = worker.process(item, 0, 0, |_| Ok(()));
+        }
+        true
+    };
+    // Every listed market shows a book received since the last change.
+    let fresh_books = |worker: &SourceWorker| {
+        let view = worker.state.snapshot(0).unwrap();
+        view.bindings.iter().all(|b| b.initialized)
+    };
+    let install = |worker: &mut SourceWorker, markets| {
+        let token = worker.tokens()[Stream::Metadata as usize];
+        worker
+            .install_markets(markets, token, 0, |_| Ok(()))
+            .unwrap();
+    };
+    // A closed exchange shows up below as a connection that stopped reading.
+    let change = |seq: u32| {
+        let _ = push.send(format!(
+            r#"{{"type":"market_lifecycle_v2","sid":4,"seq":{seq},"msg":{{"market_ticker":"KXBTC15M-0"}}}}"#
+        ));
+    };
+    for (sid, channel) in [(1, "orderbook_delta"), (4, "market_lifecycle_v2")] {
+        push.send(format!(
+            r#"{{"type":"subscribed","msg":{{"sid":{sid},"channel":"{channel}"}}}}"#
+        ))
+        .unwrap();
+    }
+
+    // An ordinary change first: the worker asks for the book again and gets it.
+    let before = worker.tokens();
+    change(1);
+    assert!(read_until(&mut worker, &|w| w.tokens() != before));
+    install(&mut worker, &markets[..1]);
+    assert!(read_until(&mut worker, &|w| fresh_books(w)
+        && progress.borrow().recovery.iter().all(Option::is_none)));
+
+    // The next change brings a new market, whose "add" overtakes the worker.
+    let before = worker.tokens();
+    change(2);
+    assert!(read_until(&mut worker, &|w| w.tokens() != before));
+    while commands.try_recv().is_ok() {}
+    let hold = Arc::new(HoldUntilSent {
+        thread: std::thread::current().id(),
+        sent: std::sync::Mutex::new(commands),
+        held: std::sync::Mutex::new(None),
+    });
+    let mut updates = progress.subscribe();
+    {
+        let mut update = std::pin::pin!(updates.changed());
+        let waker = std::task::Waker::from(hold.clone());
+        assert!(
+            update
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(&waker))
+                .is_pending()
+        );
+        install(&mut worker, &markets);
+    }
+    assert_eq!(hold.held.lock().unwrap().as_deref(), Some("add_markets"));
+
+    let fresh = read_until(&mut worker, &fresh_books);
+    // A stuck connection reads nothing more, whatever the exchange sends.
+    let last = received_messages(&transport);
+    change(3);
+    let end = std::time::Instant::now() + WAIT;
+    while received_messages(&transport) == last {
+        assert!(
+            std::time::Instant::now() < end,
+            "the connection stopped reading: task ended: {}, books fresh: {fresh}",
+            task.is_finished()
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(fresh, "the new markets never got a fresh book");
+}
+fn received_messages(transport: &transport::Transport) -> u64 {
+    transport.counters(Provider::Kalshi).unwrap()[4]
+}

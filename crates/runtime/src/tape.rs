@@ -1035,7 +1035,23 @@ mod tests {
         };
         let mut opening = input("opening", "kalshi", "opening_reference", false);
         opening["instrument"] = "current_market".into();
+        let gain = |comparison: &str, cents: &str| {
+            json!({ "type": "compare", "left": { "reference": "position_gain" },
+                "comparison": comparison, "right": { "value": cents, "unit": "contract_cents" } })
+        };
+        let selling = strategy(
+            json!([ask(), input("bid", "kalshi", "bid", true)]),
+            json!([]),
+            "yes",
+            json!({ "type": "held_for", "condition": below("70"), "duration_seconds": 2 }),
+        );
+        let mut selling: Value = serde_json::from_str(&selling).unwrap();
+        selling["exits"] = json!([
+            { "id": "take_profit", "when": { "type": "held_for", "duration_seconds": 3,
+                "condition": gain("at_least", "4") } },
+            { "id": "stop_loss", "when": gain("at_most", "-12") }]);
         vec![
+            selling.to_string(),
             include_str!("../../../examples/learning.json").into(),
             include_str!("../../../examples/reversal-2tick.json").into(),
             strategy(
@@ -1087,10 +1103,11 @@ mod tests {
             outcome["report"].as_object_mut().unwrap().remove(speed);
         }
         for market in outcome["markets"].as_array_mut().unwrap() {
-            market
-                .as_object_mut()
-                .unwrap()
-                .remove("settlement_recorded_at");
+            let market = market.as_object_mut().unwrap();
+            market.remove("settlement_recorded_at");
+            if let Some(exit) = market.get_mut("exit").and_then(Value::as_object_mut) {
+                exit.remove("recorded_at");
+            }
         }
         outcome["evidence"] = EVIDENCE.take().into();
         outcome
@@ -1155,7 +1172,7 @@ mod tests {
     #[test]
     fn a_compact_tape_replays_exactly_like_every_frame_it_was_made_from() {
         let compare = |seed: u64| {
-            let mut traded = 0;
+            let (mut traded, mut sold) = (0, 0);
             let mut differ = vec![];
             // A replay takes the engine seconds, so the ordinary run is a small sample.
             let (markets, picks) = if seed > 3 { (2, 2) } else { (1, 1) };
@@ -1167,18 +1184,20 @@ mod tests {
             println!("seed {seed}: {} frames of {}", compact.len(), full.len());
             assert!(compact.len() < full.len());
             let all = strategies();
-            for n in (0..picks).map(|n| (seed as usize + n) % all.len()) {
+            for n in (0..picks).map(|n| (seed as usize - 1 + n) % all.len()) {
                 let strategy = &all[n];
                 let expected = outcome(strategy, &full);
                 assert_eq!(expected["report"]["error"], Value::Null);
                 traded += expected["report"]["markets_traded"].as_u64().unwrap();
+                let markets = expected["markets"].as_array().unwrap();
+                sold += markets.iter().filter(|m| m["reason"] == "exited").count();
                 let path = format!("seed {seed} strategy {n}");
                 differences(&path, &expected, &outcome(strategy, &compact), &mut differ);
             }
-            (traded, differ)
+            (traded, sold, differ)
         };
         let seeds = std::env::var("METTEN_PARITY_SEEDS").map_or(3, |n| n.parse().unwrap());
-        let mut traded = 0;
+        let (mut traded, mut sold) = (0, 0);
         let mut differ = vec![];
         for seeds in (1..=seeds).collect::<Vec<_>>().chunks(3) {
             std::thread::scope(|scope| {
@@ -1186,8 +1205,9 @@ mod tests {
                     .map(|&seed| scope.spawn(move || compare(seed)))
                     .collect();
                 for run in runs {
-                    let (count, mut found) = run.join().unwrap();
-                    traded += count;
+                    let (bought, exited, mut found) = run.join().unwrap();
+                    traded += bought;
+                    sold += exited;
                     differ.append(&mut found);
                 }
             });
@@ -1198,7 +1218,8 @@ mod tests {
             differ.len(),
             differ.join("\n")
         );
-        assert!(traded >= 2, "only {traded} purchases compared");
+        println!("{traded} purchases and {sold} sales compared");
+        assert!(traded >= 2 && sold >= 1, "{traded} purchases, {sold} sales");
     }
 
     /// A run counts from the wall clock, which may be ahead of the reads. Its 10 s average must

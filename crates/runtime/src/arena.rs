@@ -1883,7 +1883,10 @@ mod tests {
         thread::sleep(Duration::from_millis(500));
         assert_eq!(error("btc"), None);
         stop.store(true, Ordering::SeqCst);
-        arena.join().unwrap().unwrap();
+        // Stopped while it waited for Kalshi: a clean end, not an error that restarts the container.
+        let card = arena.join().unwrap().unwrap();
+        let btc = card.strategies.iter().find(|s| s.slug == "btc").unwrap();
+        assert_eq!(btc.error, None);
         std::fs::remove_dir_all(root).unwrap();
     }
 

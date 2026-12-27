@@ -392,6 +392,8 @@
     return list;
   }
 
+  const PAUSE_STATE_UNREAD = "The arena's current state could not be read.";
+
   // Null unless every strategy is held; promises a restart keeps the pause only when it is saved.
   function pauseNotice(controls) {
     if (!controls || !controls.paused) return null;
@@ -554,19 +556,21 @@
     if (PAUSE_CONTROLS.includes(key)) state.messages.delete("notice");
     state.messages.set(key, { text, tone, lasting });
     renderBanner();
+    $("status-banner-text").scrollTop = 0;
   }
 
   function showBanner(message, tone) {
     showMessage("other", message, tone, false);
   }
 
+  // Newest first: a small screen shows only the top of a long banner.
   function renderBanner() {
-    const messages = [...state.messages];
-    const last = messages.findLast(([key]) => PAUSE_CONTROLS.includes(key));
+    const messages = [...state.messages].reverse();
+    const latest = messages.find(([key]) => PAUSE_CONTROLS.includes(key));
     $("status-banner-text").textContent = messages
-      .map((entry) => (entry === last ? `${entry[1].text} ${state.pauseSummary}`.trim() : entry[1].text))
+      .map((entry) => (entry === latest ? `${entry[1].text} ${state.pauseSummary}`.trim() : entry[1].text))
       .join("\n");
-    $("status-banner").dataset.tone = messages.some(([, m]) => m.tone === "loss") ? "loss" : messages.length ? messages.at(-1)[1].tone : "info";
+    $("status-banner").dataset.tone = messages.some(([, m]) => m.tone === "loss") ? "loss" : messages.length ? messages[0][1].tone : "info";
     $("status-banner").hidden = !messages.length;
   }
 
@@ -956,6 +960,9 @@
     if (controlKey !== state.controlKey) {
       state.controlKey = controlKey;
       pauseStateChanged(data.controls);
+    } else if (state.pauseSummary === PAUSE_STATE_UNREAD) {
+      state.pauseSummary = pauseSummary(data.controls);
+      renderBanner();
     }
     const { title, tone } = showRunState(runState(data));
     runtimeBadge.textContent = liveStrategies.length ? `${title} · ${liveStrategies.length}` : title;
@@ -1766,12 +1773,13 @@
     press.answered = true;
     state.pauseSummary = "";
     show(answer, tone);
-    // A poll already running may have read the old state. The answer is shown again after the
-    // refresh, with what is true by then: another Pause or Resume may have landed since.
+    // A poll already running may have read the old state. After the refresh the answer
+    // says what is true by then: another Pause or Resume may have landed since.
     await state.polling;
     const fresh = await pollStatus();
-    state.pauseSummary = fresh ? pauseSummary(state.status.controls) : "The arena's current state could not be read.";
-    if (PAUSE_CONTROLS.includes(label)) show(answer, tone);
+    state.pauseSummary = fresh ? pauseSummary(state.status.controls) : PAUSE_STATE_UNREAD;
+    // Shown again only if the refresh took it down, so that it never passes a newer message.
+    if (PAUSE_CONTROLS.includes(label) && !state.messages.has(label)) show(answer, tone);
     renderBanner();
   }
 

@@ -437,6 +437,14 @@ test("dashboard pause banners never outlive the state they describe", async () =
   await press("btn-pause", 200, {});
   assert.match(banner(), /Pause All was accepted.*No strategy is paused/, "a Resume landed after it");
 
+  // Once Metten can be read again the answer says what is true, though the pause state never changed.
+  offline = true;
+  await press("btn-pause", 409, { error: "disk full" });
+  assert.match(banner(), /disk full.*could not be read/);
+  offline = false;
+  await arena(false, false);
+  assert.equal(banner(), "Pause All was not completed: disk full. No strategy is paused.");
+
   // A status read before the press but answered after it does not count as fresh.
   let answerSlowPoll;
   slow = new Promise((resolve) => { answerSlowPoll = resolve; });
@@ -602,6 +610,40 @@ test("dashboard keeps a control's failure on screen whatever another control ans
   open.push(first);
   await answer(p, "pause", 200);
   assert.match(p.text(), /pause broke/);
+});
+
+test("dashboard shows the newest message first, scrolled into view", async () => {
+  const errors = { pause: "one", stop: "two", resume: "three" };
+  let hold = null;
+  const { $, settle } = openPage(async (url) => {
+    const control = url.startsWith("/api/control/") && url.split("/").pop();
+    if (control) return reply(409, { error: errors[control] });
+    if (url !== "/api/status") return reply(200, { strategies: [], recordings: [] });
+    await hold;
+    return reply(200, {
+      mode: "paper", runtime_state: "live_arena", scorecard: { strategies: [] },
+      sources: { sources: [], markets: [] }, controls: { paused: false, pause_saved: false },
+    });
+  });
+  const press = async (id) => { $(id).on.click(); await settle(); };
+  const order = () => $("status-banner-text").textContent.match(/one|two|three/g);
+  await settle();
+  await press("btn-pause");
+  await press("btn-stop-confirm");
+  $("status-banner-text").scrollTop = 99;
+  await press("btn-resume");
+  assert.deepEqual([...order()], ["three", "two", "one"]);
+  assert.equal($("status-banner-text").scrollTop, 0);
+
+  // The refresh after an older answer does not lift it above a newer one.
+  let release;
+  hold = new Promise((resolve) => { release = resolve; });
+  await press("btn-pause");
+  await press("btn-stop-confirm");
+  assert.deepEqual([...order()], ["two", "one", "three"]);
+  release();
+  await settle();
+  assert.deepEqual([...order()], ["two", "one", "three"]);
 });
 
 test("dashboard chart names points by local closing time and thins them so they never touch", () => {

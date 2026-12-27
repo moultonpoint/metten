@@ -2945,6 +2945,111 @@ async fn a_subscription_kalshi_ends_reconnects_and_subscribes_again() {
     peer.abort();
 }
 
+/// A market read that ends in an access or protocol error blocks the market streams while the
+/// connection stays open, so connecting again does nothing (issue #142). The provider task itself
+/// then drops that connection and starts clean on a new one, with nothing left blocked.
+#[tokio::test]
+async fn a_market_read_refused_or_unreadable_reconnects_instead_of_blocking_for_good() {
+    use futures_util::{SinkExt, StreamExt};
+    use metten_engine::sources::Stream;
+    use tokio::io::AsyncWriteExt;
+    use tokio_tungstenite::tungstenite::Message;
+    for reply in ["403 Forbidden", "200 OK"] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let transport = Arc::new(transport::Transport::controlled(
+            listener.local_addr().unwrap(),
+        ));
+        let peer = tokio::spawn(async move {
+            let mut connection = 0;
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut peek = [0; 4096];
+                let n = socket.peek(&mut peek).await.unwrap();
+                if !std::str::from_utf8(&peek[..n])
+                    .unwrap()
+                    .starts_with("GET /trade-api/ws/v2 ")
+                {
+                    // The first connection's read is fatal; later ones only have to wait.
+                    let (status, body) = if connection == 1 {
+                        (reply, "{}")
+                    } else {
+                        ("200 OK", r#"{"exchange_active":false}"#)
+                    };
+                    let _ = socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                    continue;
+                }
+                connection += 1;
+                tokio::spawn(async move {
+                    let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+                    while let Some(Ok(Message::Text(text))) = socket.next().await {
+                        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        if value["cmd"] != "subscribe" {
+                            continue;
+                        }
+                        let channel = value["params"]["channels"][0].as_str().unwrap();
+                        let sid = match channel {
+                            "orderbook_delta" => 1,
+                            "trade" => 2,
+                            "cfbenchmarks_value" => 3,
+                            _ => 4,
+                        };
+                        let mut frames = vec![format!(
+                            r#"{{"type":"subscribed","msg":{{"sid":{sid},"channel":"{channel}"}}}}"#
+                        )];
+                        if connection > 1 && sid == 1 {
+                            frames.push(r#"{"type":"orderbook_snapshot","sid":1,"seq":1,"msg":{"market_ticker":"KXBTC15M-0","yes_dollars_fp":[["0.36","1"]],"no_dollars_fp":[["0.64","1"]]}}"#.into());
+                        }
+                        for frame in frames {
+                            if socket.send(Message::Text(frame.into())).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let worker = SourceWorker::prepare(
+            &all_source_strategy(),
+            &source_markets(),
+            transport.memory().clone(),
+        )
+        .unwrap();
+        let mut owner = Coordinator::new();
+        let mut handle = owner.start_sources(worker).unwrap();
+        owner
+            .start_provider(
+                Provider::Kalshi,
+                transport.clone(),
+                &mut handle,
+                Some(("synthetic".into(), signing::Key::parse(&ed_pem()).unwrap())),
+            )
+            .unwrap();
+        // The new connection's book is current, and Go sees Kalshi open.
+        let current = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if handle.latest.borrow().as_ref().is_some_and(|view| {
+                    view.stream_current(Stream::Book)
+                        && view.wire_snapshot(0)["bindings"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|b| b["field"] == "buyable_ask" && b["value"] == "36")
+                        && view.paper_frame(None).is_ok_and(|frame| frame.open[0])
+                }) {
+                    break;
+                }
+                handle.latest.changed().await.unwrap();
+            }
+        })
+        .await;
+        let view = handle.latest.borrow().clone().unwrap();
+        assert!(current.is_ok(), "{reply}: {}", view.wire_snapshot(0));
+        assert_eq!(transport.attempts(Provider::Kalshi).unwrap()[1], 2);
+        assert!(owner.active(Provider::Kalshi));
+        owner.shutdown(Instant::now() + SHUTDOWN).await.unwrap();
+        peer.abort();
+    }
+}
+
 #[tokio::test]
 async fn unpolled_owned_service_drop_revokes_its_session_and_releases_the_socket() {
     use futures_util::StreamExt;

@@ -6185,32 +6185,177 @@ mod tests {
         assert!(!market["settled_net"].is_null());
         assert_eq!(connected, [strategy::Source::Kalshi; 2]);
     }
-    /// Go naming the same disconnected source past the limit ends the wait with one line.
-    #[test]
-    fn paper_run_gives_up_on_a_source_that_never_arrives() {
+    /// `paper_run_with_stop` on a first start whose every request `paper` answers itself.
+    fn first_start(
+        signal: &AtomicBool,
+        refused: &dyn Fn() -> Option<String>,
+        paper: &mut dyn FnMut(&std::path::Path) -> Failure,
+    ) -> Result<Value, String> {
         let workspace = Workspace::new();
         let engine = Engine::open(workspace.0.join("session.sqlite")).map(Arc::new);
-        let text = yes_at_most_50();
-        let started = Instant::now();
-        let (result, _, requests) = headless(
-            &engine,
+        let files = [
+            workspace.0.join("strategy.json"),
+            workspace.0.join("settings.json"),
+        ];
+        std::fs::write(&files[0], yes_at_most_50()).unwrap();
+        std::fs::write(&files[1], RUN_SETTINGS).unwrap();
+        let result = paper_run_with_stop(
             &workspace.0,
-            [&text, RUN_SETTINGS],
-            after(usize::MAX, kalshi_frame()),
-            |_| Ok(()),
-            None,
-            0,
-            any,
+            &engine,
+            &files,
+            signal,
+            &mut |_, _| Ok(()),
+            refused,
+            &mut |request| {
+                assert!(matches!(request, Request::Start { .. }), "{request:?}");
+                Err(paper(&workspace.0.join(STOP_FILE)))
+            },
         );
+        assert!(engine.unwrap().paper_latest().unwrap().is_none());
+        result
+    }
+    /// Polls that outlast the limit on a start.
+    const OUTAGE_POLLS: u128 = 2 * LATE_LIMIT.as_millis() / RUN_POLL.as_millis();
+    /// A first start still ends its wait on an engine that stays busy, with one line.
+    #[test]
+    fn paper_run_gives_up_on_a_run_that_stays_busy() {
+        let started = Instant::now();
+        let result = first_start(&AtomicBool::new(false), &|| None, &mut |_| {
+            assert!(started.elapsed() < LATE_LIMIT * 10, "no limit");
+            Failure::new("busy")
+        });
         assert_eq!(
             result.unwrap_err(),
             format!(
-                "paper run not started: no usable data from Kalshi for {} s",
+                "paper run not started: the run before was still busy after {} s",
                 LATE_LIMIT.as_secs()
             )
         );
         assert!(started.elapsed() >= LATE_LIMIT);
-        assert!(requests.iter().all(|r| r.starts_with("Start")));
+    }
+    /// Kalshi is down when the command first starts, for longer than the limit on a busy engine,
+    /// and its source task has ended (issue #142). The same command connects it again and trades
+    /// once data arrives.
+    #[test]
+    fn paper_run_first_start_waits_out_an_outage_and_connects_again() {
+        let workspace = Workspace::new();
+        let engine = Engine::open(workspace.0.join("session.sqlite")).map(Arc::new);
+        let feed = rolling(strategy::Side::Yes);
+        let connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let connected = connects.clone();
+        let started = Instant::now();
+        let observe: Observe = Arc::new(move |wanted: Option<&[Wanted]>| {
+            (connected.load(Ordering::SeqCst) >= 2 && started.elapsed() > LATE_LIMIT)
+                .then(|| feed(wanted))?
+        });
+        let (outcome, connected, _) = headless(
+            &engine,
+            &workspace.0,
+            [&yes_at_most_50(), RUN_SETTINGS],
+            observe,
+            |_| {
+                connects.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            None,
+            0,
+            |s| s["run"]["pending_holdings"] == true,
+        );
+        let report = outcome.unwrap();
+        assert_eq!(report["summary"]["run"]["run_id"], "1");
+        assert_eq!(report["earlier_runs"], json!([]));
+        assert_eq!(markets(&report)[0].1["filled_quantity"], "1");
+        assert_eq!(connected, [strategy::Source::Kalshi; 2]);
+    }
+    /// The stop file or a termination signal ends a first start's wait for Kalshi cleanly: an
+    /// error would have Docker start the bot again, which removes the stop file.
+    #[test]
+    fn paper_run_stop_ends_a_first_starts_wait_for_kalshi() {
+        for file in [true, false] {
+            let signal = AtomicBool::new(false);
+            let mut polls = 0;
+            let result = first_start(&signal, &|| None, &mut |stop| {
+                polls += 1;
+                assert!(polls <= 2, "the stop was ignored");
+                if polls == 2 && file {
+                    std::fs::write(stop, "").unwrap();
+                } else if polls == 2 {
+                    signal.store(true, Ordering::SeqCst);
+                }
+                Failure::new("kalshi_disconnected")
+            });
+            assert_eq!(result.unwrap(), json!({"earlier_runs": []}));
+        }
+    }
+    /// Waiting out an outage never waits on a refused key or a database fault: each ends the
+    /// command at its next poll, however long Kalshi was down before.
+    #[test]
+    fn paper_run_stops_at_once_on_a_bad_key_or_database_fault_in_an_outage() {
+        for (code, error) in [
+            ("kalshi_disconnected", "kalshi access refused"),
+            ("storage", "paper run not started: storage"),
+        ] {
+            let polls = std::cell::Cell::new(0);
+            let result = first_start(
+                &AtomicBool::new(false),
+                &|| (polls.get() == OUTAGE_POLLS).then(|| "kalshi access refused".into()),
+                &mut |_| {
+                    polls.set(polls.get() + 1);
+                    assert!(polls.get() <= OUTAGE_POLLS, "still waiting");
+                    Failure::new(if polls.get() == OUTAGE_POLLS {
+                        code
+                    } else {
+                        "kalshi_disconnected"
+                    })
+                },
+            );
+            assert_eq!(result.unwrap_err(), error);
+            assert_eq!(polls.get(), OUTAGE_POLLS);
+        }
+    }
+    /// Kalshi is down for longer than the limit on the last run's holding when a command starts.
+    /// The limit counts only while Kalshi is reachable: the holding settles and the new run starts
+    /// once it is back. A refused key still ends that wait at once.
+    #[test]
+    fn paper_run_settles_the_last_runs_holding_after_an_outage_but_not_with_a_bad_key() {
+        for refused in [None, Some("kalshi access refused")] {
+            let workspace = Workspace::new();
+            let engine = Engine::open(workspace.0.join("session.sqlite")).map(Arc::new);
+            let run = |observe, refused| {
+                headless(
+                    &engine,
+                    &workspace.0,
+                    [&yes_at_most_50(), RUN_SETTINGS],
+                    observe,
+                    |_| Ok(()),
+                    refused,
+                    0,
+                    // Only a run's snapshot: the stop file would end the wait for run 1's holding.
+                    |s| s.get("playback_error").is_some(),
+                )
+            };
+            assert!(run(moving(u64::MAX), None).0.is_err());
+            let feed = moving(1);
+            let started = Instant::now();
+            let observe: Observe = Arc::new(move |wanted: Option<&[Wanted]>| {
+                (started.elapsed() > GO_SETTLE_LIMIT + Duration::from_secs(1))
+                    .then(|| feed(wanted))?
+            });
+            let (outcome, _, _) = run(observe, refused);
+            let engine = engine.as_ref().unwrap();
+            let (first, latest) = (
+                engine.paper_summary(1).unwrap(),
+                engine.paper_latest().unwrap().unwrap(),
+            );
+            if let Some(refused) = refused {
+                assert_eq!(outcome.unwrap_err(), refused);
+                assert!(started.elapsed() < GO_SETTLE_LIMIT);
+                assert!(first.pending_holdings && latest.run_id == "1");
+            } else {
+                outcome.unwrap();
+                assert!(!first.pending_holdings && latest.run_id == "2");
+            }
+        }
     }
     /// Each startup failure ends the command at once with one line saying why, before any run
     /// starts; a bad settings file is refused before the strategy is saved.

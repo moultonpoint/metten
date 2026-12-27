@@ -3461,7 +3461,10 @@ async fn run_metadata(
     let mut checks: Option<(i64, discovery::PreparationChecks)> = None;
     let mut attempted_metadata = None;
     let mut previous = (Instant::now(), utc_now_ms()?);
-    let mut missing_after_open = None;
+    // Set while the last market read failed: without the retry a series stays without Kalshi
+    // prices until a minute before the next close.
+    let mut retry_at: Option<Instant> = None;
+    let mut failure_logged = false;
     // A verified market still without `floor_strike` is read again, at most every 15 s.
     let mut reread_at: Option<Instant> = None;
     loop {
@@ -3549,19 +3552,15 @@ async fn run_metadata(
                 let due = checks
                     .as_mut()
                     .is_some_and(|(_, c)| c.due(relative, !needs_work, false, false));
-                let post_open = relative >= open;
-                let permitted = !post_open || missing_after_open.is_none_or(|t| instant >= t);
-                let request = initial_attempt
-                    || (needs_work && (due || retired) && permitted)
-                    || (!unverified.is_empty() && attempted_metadata != Some(token) && permitted)
-                    || reread;
+                let request = retry_at.is_none_or(|t| instant >= t)
+                    && (initial_attempt
+                        || (needs_work && (due || retired || retry_at.is_some()))
+                        || (!unverified.is_empty() && attempted_metadata != Some(token))
+                        || reread);
                 if request {
                     initial_attempt = false;
                     let startup = !*metadata_validated;
                     attempted_metadata = Some(token);
-                    if post_open && !reread {
-                        missing_after_open = Some(instant + Duration::from_secs(60));
-                    }
                     if reread {
                         reread_at = Some(instant + Duration::from_secs(15));
                     }
@@ -3584,7 +3583,7 @@ async fn run_metadata(
                         )
                         .await
                     };
-                    match result {
+                    let failed = match result {
                         Ok(discovered) => {
                             *metadata_validated = true;
                             let (reply, receive) = tokio::sync::oneshot::channel();
@@ -3602,19 +3601,17 @@ async fn run_metadata(
                             })
                             .await?;
                             match installed {
-                                Ok(()) => {
-                                    *metadata_validated = true;
-                                }
-                                Err(Failure::Stopped | Failure::Protocol) => (),
+                                Ok(()) => None,
+                                Err(error @ (Failure::Stopped | Failure::Protocol)) => Some(error),
                                 Err(error) => return Err(error),
                             }
                         }
                         Err(
-                            Failure::Budget
+                            error @ (Failure::Budget
                             | Failure::Unavailable
                             | Failure::Deadline
-                            | Failure::Stopped,
-                        ) => (),
+                            | Failure::Stopped),
+                        ) => Some(error),
                         Err(error) => {
                             use metten_engine::sources::Unavailable;
                             view.schedule_loss(ScheduleLoss {
@@ -3641,7 +3638,28 @@ async fn run_metadata(
                                 .await?;
                             }
                         }
+                    };
+                    // A stop is a newer revocation or shutdown, not a failed read: no line, no wait.
+                    let line = match failed {
+                        None if failure_logged => Some("confirmed again".to_owned()),
+                        Some(error) if error != Failure::Stopped && !failure_logged => {
+                            Some(format!("not confirmed ({error:?}); retrying"))
+                        }
+                        _ => None,
+                    };
+                    if let Some(line) = line {
+                        failure_logged = failed.is_some();
+                        use std::io::Write;
+                        let at = utc_text(utc_now_ms()?);
+                        let series = transport.series().ticker;
+                        let _ = writeln!(std::io::stderr(), "{series} market at {at}: {line}");
                     }
+                    // shortcut: a fixed 2 s, about one read every 2 s per series while Kalshi is
+                    // closed, grow it if Kalshi limits us. Server errors back off on their own.
+                    retry_at = failed.map(|error| {
+                        let wait = if error == Failure::Stopped { 0 } else { 2 };
+                        Instant::now() + Duration::from_secs(wait)
+                    });
                 }
             }
         }
@@ -4960,6 +4978,176 @@ mod tests {
     /// Kalshi's whole-second UTC text for `ms`.
     fn iso(ms: i64) -> String {
         format!("{}Z", &utc_text(ms)[..19])
+    }
+    /// What Kalshi's market reads do just after a market closes and the next one opens.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Rollover {
+        Healthy,
+        /// The first read after the close fails once.
+        ServerError,
+        /// The opened market is still reported `initialized` for three seconds.
+        StatusLag,
+        /// The next market is listed three seconds after it opened.
+        LateListing,
+        /// The closing market is read again and already shows `closed`, two seconds early.
+        ClosedEarly,
+    }
+    /// One series' metadata task across a real close; returns how long the opened market stayed
+    /// unverified, and so without prices.
+    async fn unverified_after_rollover(series: &str, trouble: Rollover) -> Duration {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let series = metten_engine::strategy::MarketSeries::find(series).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut transport = transport::Transport::controlled(listener.local_addr().unwrap());
+        transport.serve_series(series);
+        let transport = Arc::new(transport);
+        let mut worker = SourceWorker::prepare_display(transport.memory().clone(), series).unwrap();
+        // Whole seconds: Kalshi's times carry no milliseconds. The first market closes in 7 s.
+        worker.epoch_utc_ms -= worker.epoch_utc_ms % 1000 + 893_000;
+        worker.epoch -= Duration::from_secs(893);
+        let epoch = worker.epoch_utc_ms;
+        let clock = (worker.epoch, epoch);
+        let close = clock.0 + Duration::from_secs(900);
+        let ticker = series.ticker;
+        let peer = tokio::spawn(async move {
+            let mut failed = false;
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0; 1024];
+                while !request.ends_with(b"\r\n\r\n") {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    assert!(n > 0 && request.len() < 8192);
+                    request.extend_from_slice(&chunk[..n]);
+                }
+                let text = String::from_utf8(request).unwrap();
+                let path = text.split_whitespace().nth(1).unwrap();
+                let opened = utc_now_ms().unwrap() - (epoch + 900_000);
+                let settling = opened < 3000;
+                let row = |n: i64| {
+                    let lagging = trouble == Rollover::StatusLag && settling;
+                    let status = if n == 2 || n == 1 && (opened < 0 || lagging) {
+                        "initialized"
+                    } else if n == 0 && trouble == Rollover::ClosedEarly && opened > -2000 {
+                        "closed"
+                    } else {
+                        "active"
+                    };
+                    format!(
+                        r#"{{"ticker":"{ticker}-{n}","event_ticker":"{ticker}-E{n}","open_time":"{}","close_time":"{}","status":"{status}","floor_strike":97000.5}}"#,
+                        iso(epoch + n * 900_000),
+                        iso(epoch + (n + 1) * 900_000)
+                    )
+                };
+                let body = if path.ends_with("/exchange/status") {
+                    r#"{"exchange_active":true}"#.to_owned()
+                } else if path.contains("/series/") {
+                    format!(r#"{{"series":{{"ticker":"{ticker}"}}}}"#)
+                } else if path.contains("/markets?") {
+                    let unlisted = trouble == Rollover::LateListing && settling;
+                    let rows: Vec<_> = (0..3)
+                        .filter(|n| if opened < 0 { *n < 2 } else { *n > 0 })
+                        .filter(|n| *n != 1 || !unlisted)
+                        .map(row)
+                        .collect();
+                    format!(r#"{{"markets":[{}]}}"#, rows.join(","))
+                } else {
+                    let n = path.rsplit('-').next().unwrap().parse().unwrap();
+                    format!(r#"{{"market":{}}}"#, row(n))
+                };
+                let fail = trouble == Rollover::ServerError && opened >= 0 && !failed;
+                failed |= fail;
+                let status = if fail {
+                    "503 Service Unavailable"
+                } else {
+                    "200 OK"
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+        let mut owner = Coordinator::new();
+        let handle = owner.start_sources(worker).unwrap();
+        handle.enable(0, true).unwrap();
+        let opened = handle.clone();
+        tokio::task::spawn_blocking(move || {
+            opened.show_connection(Provider::Kalshi, metten_engine::sources::Connection::Open)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let (latest, command) = (handle.latest.clone(), handle.command.clone());
+        let (stop, stopped) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let mut validated = false;
+            run_metadata(
+                &transport,
+                latest,
+                command,
+                Fence::new(),
+                stopped,
+                clock,
+                &mut validated,
+            )
+            .await
+        });
+        let verified = |n: i64| {
+            handle.latest.borrow().as_ref().is_some_and(|view| {
+                view.snapshot().is_ok_and(|snapshot| {
+                    snapshot
+                        .markets
+                        .iter()
+                        .any(|m| m.verified && m.descriptor.market_id == format!("{ticker}-{n}"))
+                })
+            })
+        };
+        while !verified(0) {
+            assert!(Instant::now() < close, "{trouble:?}: not listed at startup");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Kalshi's lifecycle notice of the opening revokes the market views until they are read again.
+        let notice = || {
+            handle.schedule.send_replace(Some(ScheduleLoss {
+                epoch: None,
+                reason: metten_engine::sources::Unavailable::MetadataChanged,
+                terminal: false,
+            }))
+        };
+        if trouble == Rollover::ClosedEarly {
+            tokio::time::sleep_until(close - Duration::from_millis(1800)).await;
+            notice();
+        }
+        tokio::time::sleep_until(close + Duration::from_millis(600)).await;
+        notice();
+        while !verified(1) && close.elapsed() < Duration::from_secs(20) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let waited = close.elapsed();
+        stop.send_replace(true);
+        let _ = tokio::time::timeout(SHUTDOWN, task).await.unwrap();
+        owner.shutdown(Instant::now() + SHUTDOWN).await.unwrap();
+        peer.abort();
+        waited
+    }
+    /// Series roll over at the same moment. One bad reply costs its own series seconds of the
+    /// new market, not all of it, and costs the others nothing.
+    #[tokio::test]
+    async fn a_failed_market_read_at_a_rollover_is_retried_within_seconds() {
+        let (healthy, error, lag, late, closed) = tokio::join!(
+            unverified_after_rollover("KXBTC15M", Rollover::Healthy),
+            unverified_after_rollover("KXETH15M", Rollover::ServerError),
+            unverified_after_rollover("KXSOL15M", Rollover::StatusLag),
+            unverified_after_rollover("KXBTC15M", Rollover::LateListing),
+            unverified_after_rollover("KXETH15M", Rollover::ClosedEarly),
+        );
+        let waits = [healthy, error, lag, late, closed];
+        assert!(healthy < Duration::from_secs(5), "{waits:?}");
+        for wait in [error, lag, late, closed] {
+            assert!(wait < Duration::from_secs(12), "{waits:?}");
+        }
     }
     #[tokio::test]
     async fn reconnect_publishes_its_clock_before_capturing_the_open_notice() {

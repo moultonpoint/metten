@@ -225,8 +225,13 @@ impl Retry {
             self.next = None;
         }
     }
+    /// A read succeeded, so the next need not wait.
+    pub fn clear(&mut self) {
+        self.failures = 0;
+        self.next = None;
+    }
     /// Kalshi ended a wanted stream on a working connection: the reconnect waits the first
-    /// retry step without counting a failure, whose pace would also space out market discovery.
+    /// retry step without counting a failure.
     // shortcut: a fixed 5 s however often Kalshi repeats it, grow it if a closure shows a loop.
     pub fn hold(&mut self) {
         let until = Instant::now() + Duration::from_secs(5);

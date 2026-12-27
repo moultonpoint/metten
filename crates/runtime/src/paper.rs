@@ -365,6 +365,16 @@ pub fn dispatch(
                         .and_then(|observe| observe(None))
                         .unwrap_or_default();
                     let reqs = rules(&engine, version_id)?.source_requirements();
+                    // A blocked book replaces its connection by itself; the index and trades do
+                    // not, as that would interrupt the series' other strategies.
+                    if !frame.blocked[source::Stream::Book as usize]
+                        && let Some(r) = reqs.iter().find(|r| frame.blocked[stream(r)])
+                    {
+                        return Err(Failure::new(match r.source {
+                            strategy::Source::Brti => "index_blocked",
+                            _ => "trades_blocked",
+                        }));
+                    }
                     if let Some(code) = missing_go_source(&frame, &reqs) {
                         return Err(Failure::new(code));
                     }
@@ -654,6 +664,10 @@ pub struct Frame {
     pub deferred: bool,
     /// Access per `strategy::Source as usize`: connected, enabled and its stream not blocked.
     pub open: [bool; 4],
+    /// Per `sources::Stream as usize`: Kalshi refused the stream or sent data that cannot be read,
+    /// and it stays unused on this connection. Only the wait before a start reads this; it is not
+    /// recorded, and a replayed frame has none.
+    pub blocked: [bool; 6],
     /// Per `sources::Stream as usize`: the last frame proving that stream connected and in
     /// sequence (decision 7).
     pub heard_utc: [Option<i64>; 6],
@@ -692,6 +706,7 @@ impl Frame {
             now_utc: self.now_utc,
             deferred: self.deferred,
             open: self.open,
+            blocked: self.blocked,
             heard_utc: self.heard_utc,
             epochs: self.epochs,
             lost: self.lost,
@@ -715,6 +730,7 @@ impl Frame {
             now_utc: self.now_utc,
             deferred: self.deferred,
             open: self.open,
+            blocked: self.blocked,
             heard_utc: self.heard_utc,
             epochs: self.epochs,
             lost: [false; 6],
@@ -2199,7 +2215,8 @@ pub fn check_entry() -> Option<i32> {
 pub const STOP_FILE: &str = "stop-after-market";
 const RUN_POLL: Duration = Duration::from_millis(250);
 /// How long Go may keep finding the engine busy before a first start gives up. A source that is
-/// down has no limit: Go waits for it until it is back or the operator stops the command.
+/// down has no limit: Go waits for it until it is back or the operator stops the command. A
+/// stream Kalshi blocked ends the wait at once.
 const LATE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 /// How long a stopped `--paper-run` asks for its last holdings' final results before printing.
 const SETTLE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 300 });
@@ -2358,14 +2375,6 @@ pub fn paper_run_with_stop(
                 )
                 .map_err(not_started)?;
                 if waited.is_some() && stop_requested() {
-                    // Asked to stop before this command's first run: nothing started.
-                    if reports.is_empty() {
-                        return Err(if stop.exists() {
-                            format!("paper run not started: {} was touched", stop.display())
-                        } else {
-                            "paper run not started: stop signal received".into()
-                        });
-                    }
                     return Ok(None);
                 }
                 if let Some(reason) = refused().filter(|_| waited.is_some()) {
@@ -2444,6 +2453,12 @@ pub fn paper_run_with_stop(
                             }
                         }
                         thread::sleep(RUN_POLL);
+                    }
+                    Err(e) if e.code.ends_with("_blocked") => {
+                        return Err(format!(
+                            "paper run not started: {}: Kalshi refused that stream or sent data that cannot be read",
+                            e.code
+                        ));
                     }
                     Err(e) if e.code == "run_active" => {
                         return Err("paper run not started: an earlier run is unresolved, has a purchase still being checked or holds an unsettled result; inspect the workspace state before starting a new run".into());

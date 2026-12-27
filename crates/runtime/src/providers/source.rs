@@ -1891,6 +1891,15 @@ impl SourceView {
                 open(Source::Coinbase, Stream::Coinbase),
                 open(Source::Kraken, Stream::Kraken),
             ],
+            blocked: STREAMS.map(|s| {
+                let source = match s {
+                    Stream::Brti => Source::Brti,
+                    Stream::Coinbase => Source::Coinbase,
+                    Stream::Kraken => Source::Kraken,
+                    _ => Source::Kalshi,
+                };
+                self.enabled[source as usize] && self.blocked[s as usize]
+            }),
             heard_utc: paper.heard.map(|h| h.filter(|ms| *ms <= now).map(utc)),
             epochs: epochs(&paper),
             markets,

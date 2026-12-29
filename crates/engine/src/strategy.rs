@@ -436,16 +436,15 @@ impl Decimal {
 impl std::fmt::Display for Decimal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let n = self.0.abs();
-        let fraction = format!("{:06}", n % SCALE);
-        let fraction = fraction.trim_end_matches('0');
-        write!(
-            f,
-            "{}{}{}{}",
-            if self.0 < 0 { "-" } else { "" },
-            n / SCALE,
-            if fraction.is_empty() { "" } else { "." },
-            fraction
-        )
+        let sign = if self.0 < 0 { "-" } else { "" };
+        let (mut fraction, mut places) = (n % SCALE, 6);
+        if fraction == 0 {
+            return write!(f, "{sign}{}", n / SCALE);
+        }
+        while fraction % 10 == 0 {
+            (fraction, places) = (fraction / 10, places - 1);
+        }
+        write!(f, "{sign}{}.{fraction:0places$}", n / SCALE)
     }
 }
 pub(crate) fn divide_even(a: i128, b: i128) -> Option<i128> {

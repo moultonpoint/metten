@@ -1593,6 +1593,215 @@ fn market_id_of(scope: &BindingScope) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The text a run's saved receipts are compared with after a restart, byte for byte.
+    #[test]
+    fn an_input_receipt_keeps_its_exact_text() {
+        use crate::paper::{Book, Input, InputContext, Payload, SettlementManifestEntry};
+        let token = |stream| StreamToken {
+            stream,
+            owner: 1,
+            generation: 1,
+        };
+        let decimal = |text: &str| Decimal::parse(text).unwrap();
+        let receipt = |payload| {
+            Input {
+                context: InputContext {
+                    run_id: 7,
+                    generation: 3,
+                    last_value_transaction: 0,
+                    tokens: STREAMS.map(token),
+                    epoch_ms: 0,
+                },
+                ordinal: 12,
+                virtual_ms: 5000,
+                payload,
+            }
+            .canonical()
+            .map_err(|failure| failure.code)
+        };
+        let event = |event| Envelope {
+            clock: Clock {
+                at_ms: 5000,
+                receipt_ms: 4990,
+                received_through_ms: 5001,
+                completed_frontier_ms: 4000,
+            },
+            provider_identity: Some("a\"b\\\u{1}é[".into()),
+            provider_time_utc: None,
+            event,
+        };
+        let source = |inner| receipt(Payload::Source(event(inner)));
+        let head = r#"["paper_input_v1","7","3","12","5000","#;
+        let wrap = |inner: &str| {
+            Ok(format!(
+                r#"{head}["source","5000","4990","5001","4000","a\"b\\\u0001é[",null,{inner}]]"#
+            ))
+        };
+        assert_eq!(
+            source(SourceEvent::Connection {
+                provider: Provider::Kalshi,
+                token: token(Stream::Book),
+                state: Connection::Open,
+            }),
+            wrap(r#"["connection","Kalshi","Open"]"#)
+        );
+        assert_eq!(
+            source(SourceEvent::Subscription {
+                stream: Stream::Brti,
+                token: token(Stream::Brti),
+                state: Subscription::Acknowledged,
+            }),
+            wrap(r#"["subscription","Brti","Acknowledged"]"#)
+        );
+        assert_eq!(
+            source(SourceEvent::Metadata {
+                token: token(Stream::Metadata),
+                market_id: "M[".into(),
+                verified: true,
+            }),
+            wrap(r#"["metadata","M[",true]"#)
+        );
+        assert_eq!(
+            source(SourceEvent::Boundary {
+                market_id: "M".into()
+            }),
+            wrap(r#"["boundary","M"]"#)
+        );
+        assert_eq!(source(SourceEvent::Advance), wrap(r#"["advance"]"#));
+        assert_eq!(
+            source(SourceEvent::RegisterMarket {
+                token: token(Stream::Metadata),
+                descriptor: MarketDescriptor {
+                    series_id: "S".into(),
+                    market_id: "M".into(),
+                    contract_id: "C".into(),
+                    open_ms: -5,
+                    close_ms: 900_000,
+                },
+                bindings: vec![],
+                capabilities: vec![],
+            }),
+            wrap(r#"["register","S","M","C","-5","900000"]"#)
+        );
+        let update = |binding_id, input: &str, scope, value| BindingUpdate {
+            binding: BindingDescriptor {
+                binding_id,
+                input_id: input.into(),
+                scope,
+            },
+            unit: RuleUnit::ContractCents,
+            value,
+            valid_until_ms: (binding_id == 1).then_some(9000),
+        };
+        let contract = || BindingScope::Contract {
+            market_id: "M".into(),
+            contract_id: "C".into(),
+            side: Side::No,
+        };
+        let observed = Some(ValueUpdate::Observation {
+            number: 44,
+            value: decimal("37.05"),
+        });
+        assert_eq!(
+            source(SourceEvent::Update {
+                stream: Stream::Book,
+                token: token(Stream::Book),
+                updates: vec![
+                    update(1, "ask", contract(), observed),
+                    update(
+                        2,
+                        "ref",
+                        BindingScope::Market {
+                            market_id: "M".into()
+                        },
+                        Some(ValueUpdate::Initialize(decimal("-0.5")))
+                    ),
+                    update(3, "spot", BindingScope::Underlying, None),
+                ],
+                coverage: vec![CoverageFact {
+                    binding_id: 3,
+                    start_ms: 1,
+                    end_ms: 5000,
+                }],
+            }),
+            wrap(
+                r#"["update","Book",[[1,"ask",["contract","M","C","no"],"ContractCents",["observation","44","37.05"],"9000"],[2,"ref",["market","M"],"ContractCents",["initialize","-0.5"],null],[3,"spot",["underlying"],"ContractCents",null,null]],[[3,"1","5000"]]]"#
+            )
+        );
+        assert_eq!(
+            source(SourceEvent::Update {
+                stream: Stream::Coinbase,
+                token: token(Stream::Coinbase),
+                updates: vec![],
+                coverage: vec![],
+            }),
+            wrap(r#"["update","Coinbase",[],[]]"#)
+        );
+        let book = |source_generation| Book {
+            source_market_id: "M".into(),
+            source_contract_id: "C".into(),
+            side: Side::No,
+            binding_id: 1,
+            source_generation,
+            value_transaction: 0,
+            observation_number: 44,
+            ask: decimal("37.05"),
+            available_millionths: 120_000_000,
+            accepted_ms: 5000,
+            valid_until_ms: 9000,
+        };
+        let quoted = r#"["book","M","C","no",1,"3","0","44","37.05","120000000","5000","9000"]"#;
+        assert_eq!(
+            receipt(Payload::Book(book(3))),
+            Ok(format!("{head}{quoted}]"))
+        );
+        assert_eq!(receipt(Payload::Book(book(2))), Err("stale_result"));
+        let both = |books: Vec<Book>| {
+            receipt(Payload::SourceBook {
+                envelope: event(SourceEvent::Update {
+                    stream: Stream::Book,
+                    token: token(Stream::Book),
+                    updates: vec![update(1, "ask", contract(), observed)],
+                    coverage: vec![],
+                }),
+                books,
+            })
+        };
+        let inner = r#"["source","5000","4990","5001","4000","a\"b\\\u0001é[",null,["update","Book",[[1,"ask",["contract","M","C","no"],"ContractCents",["observation","44","37.05"],"9000"]],[]]]"#;
+        assert_eq!(
+            both(vec![book(0)]),
+            Ok(format!(r#"{head}["source_book",{inner},[{quoted}]]]"#))
+        );
+        assert_eq!(both(vec![]), Err("resource_limit"));
+        assert_eq!(both(vec![book(0), book(0)]), Err("unavailable_evidence"));
+        assert_eq!(
+            receipt(Payload::Advance),
+            Ok(format!(r#"{head}["advance"]]"#))
+        );
+        assert_eq!(
+            receipt(Payload::Settlement(SettlementManifestEntry {
+                source_market_id: "M".into(),
+                source_contract_id: "C".into(),
+                close_ms: 4000,
+                outcome_id: "O".into(),
+                winning_side: Side::Yes,
+                available_ms: 4500,
+            })),
+            Ok(format!(
+                r#"{head}["settlement",{{"available_ms":4500,"close_ms":4000,"outcome_id":"O","source_contract_id":"C","source_market_id":"M","winning_side":"yes"}}]]"#
+            ))
+        );
+        for (text, millionths) in [
+            ("0", 0),
+            ("0.000001", 1),
+            ("-0.1", -100_000),
+            ("12.345", 12_345_000),
+            ("999999999999.999999", 999_999_999_999_999_999),
+        ] {
+            assert_eq!(decimal(text).millionths(), millionths);
+            assert_eq!(decimal(text).to_string(), text);
+        }
+    }
     #[test]
     fn checked_source_counters_fail_closed_and_fixed_records_have_bounded_sizes() {
         let strategy=ValidatedStrategy::parse(r#"{"format":2,"name":"Counters","inputs":[{"id":"p","source":"coinbase","instrument":"btc_usd","field":"last_trade","unit":"usd_per_btc"}],"purchase_options":[{"id":"buy","side":{"type":"fixed","side":"yes"},"when":{"type":"compare","left":{"reference":"p"},"comparison":"greater_than","right":{"value":"1","unit":"usd_per_btc"}}}]}"#).unwrap();

@@ -337,10 +337,12 @@ pub struct Revocation {
 }
 impl Revocation {
     pub fn revoke(&self) {
-        self.stop.send_replace(true);
+        // Fences first, as in `Coordinator::revoke`: a provider task woken by `stop` alone would
+        // log that its source worker died.
         for fence in &self.fences {
             fence.revoke();
         }
+        self.stop.send_replace(true);
     }
 }
 impl Coordinator {

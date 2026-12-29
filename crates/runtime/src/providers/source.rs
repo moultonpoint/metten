@@ -42,7 +42,10 @@ pub struct SourceWorker {
     book_sid: Option<u32>,
     trade_sid: Option<u32>,
     progress: Option<watch::Sender<transport::Progress>>,
+    /// Not read: disabled, or stopped by a failure until the next connection.
     blocked: [bool; 6],
+    /// Stopped because Kalshi refused access: stays blocked across connections.
+    refused: [bool; 6],
     index_requested: bool,
     enabled: [bool; 4],
     failed_links: [Option<Fence>; 3],
@@ -268,6 +271,19 @@ impl Paper {
             self.lost[*s as usize] = true;
         }
     }
+    /// `streams` are read no more on this connection. Logged even when they were already lost.
+    fn stop_streams(
+        &mut self,
+        streams: &[metten_engine::sources::Stream],
+        why: std::fmt::Arguments,
+    ) {
+        #[cfg(test)]
+        self.logged.push(why.to_string());
+        print_loss(why);
+        for s in streams {
+            self.lost[*s as usize] = true;
+        }
+    }
     /// A provider's failure loses its streams, with the adapter's code; a stop is not a failure.
     pub(super) fn lose_provider(&mut self, provider: Provider, at: &str, error: Failure) {
         if error != Failure::Stopped {
@@ -360,6 +376,7 @@ impl SourceWorker {
             trade_sid: None,
             progress: None,
             blocked: [false; 6],
+            refused: [false; 6],
             index_requested: false,
             enabled: [true; 4],
             seen_revocations: [0; 4],
@@ -394,6 +411,7 @@ impl SourceWorker {
             series: self.state.series(),
             requirements: self.requirements.clone(),
             blocked: self.blocked,
+            refused: self.refused,
             enabled: self.enabled,
             failures: std::array::from_fn(|i| {
                 self.links[i]
@@ -443,6 +461,12 @@ impl SourceWorker {
         }
         if state == metten_engine::sources::Connection::Open {
             self.failed_links[provider.index()] = None;
+            // What stopped a stream may have passed: a new connection subscribes it again, unless
+            // it is disabled or access was refused (issue #163).
+            for stream in provider_streams(provider) {
+                let i = *stream as usize;
+                self.blocked[i] = !self.enabled[stream.source() as usize] || self.refused[i];
+            }
         } else {
             // Keep the existing fence's cause after active-link cleanup, not a second mutable reason.
             self.failed_links[provider.index()] = self.links[provider.index()]
@@ -650,6 +674,7 @@ impl SourceWorker {
         let sids = &mut self.sids;
         let enabled = self.enabled;
         let blocked = &mut self.blocked;
+        let refused = &mut self.refused;
         let schedule = self.schedule.clone();
         let paper = &self.paper;
         let mut accepted = None;
@@ -806,7 +831,7 @@ impl SourceWorker {
                     std::slice::from_ref(&stream)
                 };
                 if let Ok(mut paper) = paper.lock() {
-                    paper.lose(
+                    paper.stop_streams(
                         scopes,
                         format_args!("Kalshi {stream:?} subscription refused (code {code})"),
                     );
@@ -814,6 +839,7 @@ impl SourceWorker {
                 revoke_gates(gates, scopes)?;
                 for scope in scopes {
                     blocked[*scope as usize] = true;
+                    refused[*scope as usize] |= code == 9;
                 }
                 consume(
                     state
@@ -1051,7 +1077,7 @@ impl SourceWorker {
                     std::slice::from_ref(&stream)
                 };
                 if let Ok(mut paper) = self.paper.lock() {
-                    paper.lose(
+                    paper.stop_streams(
                         streams,
                         format_args!("Kalshi {stream:?} stream failed: {error:?}"),
                     );
@@ -1163,6 +1189,7 @@ pub struct SourceView {
     series: &'static MarketSeries,
     epoch_utc_ms: i64,
     blocked: [bool; 6],
+    refused: [bool; 6],
     enabled: [bool; 4],
     failures: [Option<Failure>; 3],
     revocations: [u64; 4],
@@ -1377,6 +1404,7 @@ impl SourceWorker {
             };
             for &stream in streams {
                 self.blocked[stream as usize] = !enabled;
+                self.refused[stream as usize] = false;
                 if let Some(progress) = &self.progress {
                     progress.send_modify(|p| {
                         p.tokens[stream as usize] = Some(self.state.token(stream));
@@ -1485,6 +1513,19 @@ impl SourceView {
                 }
             }
             *pending = Some(loss);
+        });
+    }
+    /// Stops this connection's market streams; refused access stops them on later ones too.
+    fn stop_market_data(&self, error: Failure) {
+        use metten_engine::sources::Unavailable;
+        self.schedule_loss(ScheduleLoss {
+            epoch: None,
+            reason: match error {
+                Failure::Denied => Unavailable::Access,
+                Failure::Capacity => Unavailable::Overflow,
+                _ => Unavailable::InvalidValue,
+            },
+            terminal: true,
         });
     }
     fn stream_epoch_current(&self, stream: metten_engine::sources::Stream) -> bool {
@@ -2115,13 +2156,15 @@ impl SourceWorker {
         }
         if loss.terminal {
             if let Ok(mut paper) = self.paper.lock() {
-                paper.lose(
+                paper.stop_streams(
                     &MARKET_STREAMS,
                     format_args!("Kalshi market data stopped: {}", loss.reason.code()),
                 );
             }
             for stream in MARKET_STREAMS {
                 self.blocked[stream as usize] = true;
+                self.refused[stream as usize] |=
+                    loss.reason == metten_engine::sources::Unavailable::Access;
             }
             if let Some(progress) = &self.progress {
                 progress.send_modify(|p| {
@@ -3152,7 +3195,7 @@ impl Coordinator {
                         }
                     };
                     if view.enabled[requirement.source as usize]
-                        && !view.blocked[stream as usize]
+                        && !view.refused[stream as usize]
                         && !streams.contains(&stream)
                     {
                         streams.push(stream)
@@ -3162,12 +3205,12 @@ impl Coordinator {
             };
             loop {
                 if !parent.current(parent.token()) || *stop.borrow() {
-                    return end.because("stopped");
+                    return end.stopped(&parent, &stop);
                 }
                 let context = loop {
                     let context = match connection_view(&mut latest, &mut stop).await {
                         Ok(view) => context_for(&view),
-                        Err(Failure::Stopped) => return end.because("stopped"),
+                        Err(Failure::Stopped) => return end.stopped(&parent, &stop),
                         // The source worker is late, not gone: each try waits up to `SHUTDOWN`.
                         Err(error) => {
                             if !std::mem::replace(&mut late, true) {
@@ -3176,7 +3219,7 @@ impl Coordinator {
                             if error != Failure::Deadline
                                 && pause(&parent, &mut stop, &mut failures).await.is_err()
                             {
-                                return end.because("stopped");
+                                return end.stopped(&parent, &stop);
                             }
                             continue;
                         }
@@ -3194,7 +3237,7 @@ impl Coordinator {
                         latest.changed().await.map_err(|_| Failure::Stopped)
                     });
                     if changed.await == Err(Failure::Stopped) {
-                        return end.because("stopped");
+                        return end.stopped(&parent, &stop);
                     }
                 };
                 let (tokens, _, streams, _) = context;
@@ -3211,7 +3254,7 @@ impl Coordinator {
                 }
                 let session = match parent.session() {
                     Ok(session) => session,
-                    Err(_) => return end.because("stopped"),
+                    Err(_) => return end.stopped(&parent, &stop),
                 };
                 while controls.receiver.as_mut().unwrap().try_recv().is_ok() {}
                 let material = credential.as_ref().map(|(id, key)| (id.as_str(), key));
@@ -3237,7 +3280,7 @@ impl Coordinator {
                             None,
                         )));
                         if !parent.current(parent.token()) {
-                            return end.because("stopped");
+                            return end.stopped(&parent, &stop);
                         }
                         if access_failure(error) {
                             return end.because(format!("not retried: {error:?}"));
@@ -3245,7 +3288,7 @@ impl Coordinator {
                         if !matches!(error, Failure::Transport | Failure::Deadline)
                             && pause(&parent, &mut stop, &mut failures).await.is_err()
                         {
-                            return end.because("stopped");
+                            return end.stopped(&parent, &stop);
                         }
                         continue;
                     }
@@ -3253,7 +3296,7 @@ impl Coordinator {
                 let fresh = connection_view(&mut latest, &mut stop).await;
                 let (fresh_tokens, tickers, streams, epoch_utc_ms) = match fresh {
                     Ok(view) => context_for(&view),
-                    Err(Failure::Stopped) => return end.because("stopped"),
+                    Err(Failure::Stopped) => return end.stopped(&parent, &stop),
                     Err(error) => {
                         end.log(format_args!(
                             "no current view for it ({error:?}); reconnecting"
@@ -3261,7 +3304,7 @@ impl Coordinator {
                         drop(connection);
                         obsolete = None;
                         if pause(&parent, &mut stop, &mut failures).await.is_err() {
-                            return end.because("stopped");
+                            return end.stopped(&parent, &stop);
                         }
                         continue;
                     }
@@ -3377,7 +3420,7 @@ impl Coordinator {
                     .or(result.err())
                     .unwrap_or(Failure::Stopped);
                 if !parent.current(parent.token()) || *stop.borrow() {
-                    return end.because("stopped");
+                    return end.stopped(&parent, &stop);
                 }
                 obsolete = Some(tokens[connection_stream as usize]);
                 notice.send_replace(Some((
@@ -3398,7 +3441,7 @@ impl Coordinator {
                 if !matches!(reason, Failure::Transport | Failure::Deadline) {
                     end.log(format_args!("ended ({reason:?}); reconnecting"));
                     if pause(&parent, &mut stop, &mut failures).await.is_err() {
-                        return end.because("stopped");
+                        return end.stopped(&parent, &stop);
                     }
                 }
             }
@@ -3417,6 +3460,16 @@ struct ProviderEnd {
 impl ProviderEnd {
     fn because(&mut self, why: impl Into<std::borrow::Cow<'static, str>>) {
         self.why = why.into();
+    }
+    /// Everything that interrupts the task looks the same to it; say which one it was.
+    fn stopped(&mut self, parent: &Fence, stop: &watch::Receiver<bool>) {
+        self.because(if *stop.borrow() || parent.stopped.load(Ordering::SeqCst) {
+            "stop requested"
+        } else if stop.has_changed().is_err() {
+            "its owner is gone"
+        } else {
+            "its source worker ended without a stop request"
+        });
     }
     fn log(&self, what: std::fmt::Arguments) {
         use std::io::Write;
@@ -3444,7 +3497,8 @@ fn access_failure(error: Failure) -> bool {
         Failure::Denied | Failure::Missing | Failure::InvalidCredential | Failure::Signing
     )
 }
-/// Waits before the next try: 5 s, doubling to 60 s with each failure in a row. A stop ends it.
+/// Waits before the next try: 5 s, doubling to 60 s with each failure in a row. Only a stop is an
+/// error.
 async fn pause(
     parent: &Fence,
     stop: &mut watch::Receiver<bool>,
@@ -3453,7 +3507,11 @@ async fn pause(
     let delay = Duration::from_secs((5 << (*failures).min(4)).min(60));
     *failures += 1;
     let deadline = Instant::now() + delay + SHUTDOWN;
-    parent.run(deadline, wait(stop, deadline, delay)).await
+    match parent.run(deadline, wait(stop, deadline, delay)).await {
+        Err(Failure::Stopped) => Err(Failure::Stopped),
+        // Past the deadline the process was frozen, not stopped, and the wait is over.
+        _ => Ok(()),
+    }
 }
 
 impl SourceWorker {
@@ -3722,18 +3780,14 @@ async fn run_metadata(
                             | Failure::Stopped),
                         ) => Some(error),
                         Err(error) => {
-                            use metten_engine::sources::Unavailable;
-                            view.schedule_loss(ScheduleLoss {
-                                epoch: None,
-                                reason: match error {
-                                    Failure::Denied => Unavailable::Access,
-                                    Failure::Capacity => Unavailable::Overflow,
-                                    _ => Unavailable::InvalidValue,
-                                },
-                                terminal: true,
-                            });
-                            // Market data has stopped for good; closed holdings still need
-                            // their results, read over HTTP.
+                            // The next session checks the exchange and series again in full.
+                            *metadata_validated = false;
+                            view.stop_market_data(error);
+                            let mut refused = error == Failure::Denied;
+                            let mut pace = Duration::from_secs(5);
+                            let mut probe_at = Instant::now() + pace;
+                            // Market data is stopped on this connection. Closed holdings still need
+                            // their results, read over HTTP, and any other stream stays up.
                             loop {
                                 let view = latest.borrow().clone();
                                 if let Some(view) = view {
@@ -3745,6 +3799,40 @@ async fn run_metadata(
                                     Duration::from_secs(1),
                                 )
                                 .await?;
+                                if refused || Instant::now() < probe_at {
+                                    continue;
+                                }
+                                let view = latest.borrow().clone();
+                                let Some(view) = view else { continue };
+                                let token = view
+                                    .snapshot
+                                    .streams
+                                    .iter()
+                                    .find(|(s, _, _)| *s == Stream::Metadata)
+                                    .unwrap()
+                                    .2;
+                                let now = utc_now_ms()?;
+                                let at = i64::try_from(source_clock.0.elapsed().as_millis())
+                                    .map_err(|_| Failure::Unavailable)?;
+                                let epoch = now.checked_sub(at).ok_or(Failure::Unavailable)?;
+                                match discovery::pair(
+                                    transport, &mut stop, &fence, now, epoch, true, &command, token,
+                                )
+                                .await
+                                {
+                                    // A valid answer, even that no market is open: a new connection
+                                    // starts market data again.
+                                    Ok(_) | Err(Failure::Unavailable) => {
+                                        return Err(Failure::Unavailable);
+                                    }
+                                    Err(Failure::Denied) => {
+                                        refused = true;
+                                        view.stop_market_data(Failure::Denied);
+                                    }
+                                    Err(_) => (),
+                                }
+                                pace = (pace * 2).min(Duration::from_secs(60));
+                                probe_at = Instant::now() + pace;
                             }
                         }
                     };
@@ -5892,7 +5980,11 @@ mod stopped_stream_tests {
         feed.until(&format!("{what}: book again"), 45, Kalshi::book)
             .await;
         assert!(feed.last("orderbook_delta").1, "{what}");
-        assert_eq!(feed.last("cfbenchmarks_value").1, brti, "{what}");
+        // BRTI's subscribe follows the book's, so it may still be on its way.
+        feed.until(&format!("{what}: BRTI"), 5, |f| {
+            f.last("cfbenchmarks_value").1 == brti
+        })
+        .await;
         assert!(feed.last("").0 <= 5, "{what}");
         assert!(!feed.logged("task ended"), "{what}");
         assert!(

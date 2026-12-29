@@ -1096,7 +1096,13 @@ impl SourceWorker {
             if let Ok(mut paper) = self.paper.lock() {
                 paper.lose_provider(item.provider, "decoding", error);
             }
-            item.fence.fail(error);
+            if error == Failure::Stopped {
+                // The session ended while this frame was decoded. That is not why it ended, and
+                // the provider task reads the cause to decide whether to reconnect (issue #163).
+                item.fence.revoke();
+            } else {
+                item.fence.fail(error);
+            }
             if dropped
                 && let Some(retry) = &item.retry
                 && let Ok(mut retry) = retry.lock()
@@ -3082,8 +3088,16 @@ impl Coordinator {
         let parent = self.fence(provider);
         let mut stop = self.cancellation(provider);
         let base_charge = handle._base_charge.clone();
+        let mut end = ProviderEnd {
+            series: transport.series().ticker,
+            provider,
+            why: "cancelled or panicked".into(),
+        };
         self.spawn(provider, async move {
             let _base_charge = base_charge;
+            // Failures in a row that the transport does not space out itself.
+            let mut failures = 0;
+            let mut late = false;
             let mut obsolete = None;
             let mut metadata_validated = false;
             let context_for = |view: &Arc<SourceView>| {
@@ -3137,13 +3151,26 @@ impl Coordinator {
             };
             loop {
                 if !parent.current(parent.token()) || *stop.borrow() {
-                    return;
+                    return end.because("stopped");
                 }
                 let context = loop {
                     let context = match connection_view(&mut latest, &mut stop).await {
                         Ok(view) => context_for(&view),
-                        Err(_) => return,
+                        Err(Failure::Stopped) => return end.because("stopped"),
+                        // The source worker is late, not gone: each try waits up to `SHUTDOWN`.
+                        Err(error) => {
+                            if !std::mem::replace(&mut late, true) {
+                                end.log(format_args!("waiting for a current view ({error:?})"));
+                            }
+                            if error != Failure::Deadline
+                                && pause(&parent, &mut stop, &mut failures).await.is_err()
+                            {
+                                return end.because("stopped");
+                            }
+                            continue;
+                        }
                     };
+                    late = false;
                     let stream = match provider {
                         Provider::Kalshi => metten_engine::sources::Stream::Book,
                         Provider::Coinbase => metten_engine::sources::Stream::Coinbase,
@@ -3152,13 +3179,11 @@ impl Coordinator {
                     if obsolete != Some(context.0[stream as usize]) {
                         break context;
                     }
-                    if bounded(&mut stop, Instant::now() + SHUTDOWN, async {
+                    let changed = bounded(&mut stop, Instant::now() + SHUTDOWN, async {
                         latest.changed().await.map_err(|_| Failure::Stopped)
-                    })
-                    .await
-                    .is_err()
-                    {
-                        return;
+                    });
+                    if changed.await == Err(Failure::Stopped) {
+                        return end.because("stopped");
                     }
                 };
                 let (tokens, _, streams, _) = context;
@@ -3171,11 +3196,11 @@ impl Coordinator {
                     .iter()
                     .any(|s| streams.contains(s))
                 {
-                    return;
+                    return end.because("none of its streams is wanted or allowed");
                 }
                 let session = match parent.session() {
                     Ok(session) => session,
-                    Err(_) => return,
+                    Err(_) => return end.because("stopped"),
                 };
                 while controls.receiver.as_mut().unwrap().try_recv().is_ok() {}
                 let material = credential.as_ref().map(|(id, key)| (id.as_str(), key));
@@ -3200,21 +3225,35 @@ impl Coordinator {
                             },
                             None,
                         )));
-                        if matches!(error, Failure::Transport | Failure::Deadline)
-                            && parent.current(parent.token())
-                        {
-                            continue;
-                        } else {
-                            return;
+                        if !parent.current(parent.token()) {
+                            return end.because("stopped");
                         }
+                        if access_failure(error) {
+                            return end.because(format!("not retried: {error:?}"));
+                        }
+                        if !matches!(error, Failure::Transport | Failure::Deadline)
+                            && pause(&parent, &mut stop, &mut failures).await.is_err()
+                        {
+                            return end.because("stopped");
+                        }
+                        continue;
                     }
                 };
-                let fresh = connection_view(&mut latest, &mut stop)
-                    .await
-                    .ok()
-                    .map(|view| context_for(&view));
-                let Some((fresh_tokens, tickers, streams, epoch_utc_ms)) = fresh else {
-                    return;
+                let fresh = connection_view(&mut latest, &mut stop).await;
+                let (fresh_tokens, tickers, streams, epoch_utc_ms) = match fresh {
+                    Ok(view) => context_for(&view),
+                    Err(Failure::Stopped) => return end.because("stopped"),
+                    Err(error) => {
+                        end.log(format_args!(
+                            "no current view for it ({error:?}); reconnecting"
+                        ));
+                        drop(connection);
+                        obsolete = None;
+                        if pause(&parent, &mut stop, &mut failures).await.is_err() {
+                            return end.because("stopped");
+                        }
+                        continue;
+                    }
                 };
                 if provider_streams(provider)
                     .iter()
@@ -3269,24 +3308,23 @@ impl Coordinator {
                     Provider::Kraken if streams.contains(&connection_stream) => {
                         commands.push(Control::Kraken { subscribe: true })
                     }
-                    _ => return,
+                    _ => (),
                 }
                 if commands.is_empty() {
-                    return;
+                    return end.because("nothing to subscribe to");
                 }
                 notice.send_replace(Some((
                     tokens[connection_stream as usize],
                     metten_engine::sources::Connection::Open,
                     Some(session.clone()),
                 )));
-                for command in commands {
-                    if outbound.try_send(command).is_err() {
-                        if let Ok(mut paper) = paper.lock() {
-                            paper.lose_provider(provider, "subscribing", Failure::Capacity);
-                        }
-                        session.fail(Failure::Capacity);
-                        return;
+                let opened = Instant::now();
+                if commands.into_iter().any(|c| outbound.try_send(c).is_err()) {
+                    if let Ok(mut paper) = paper.lock() {
+                        paper.lose_provider(provider, "subscribing", Failure::Capacity);
                     }
+                    // Ends the service below at once, with this cause.
+                    session.fail(Failure::Capacity);
                 }
                 let service = transport.serve_tracked(
                     connection,
@@ -3325,21 +3363,80 @@ impl Coordinator {
                     .lock()
                     .ok()
                     .and_then(|cause| *cause)
-                    .or(result.err());
-                if !matches!(reason, Some(Failure::Transport | Failure::Deadline))
-                    || !parent.current(parent.token())
-                {
-                    return;
+                    .or(result.err())
+                    .unwrap_or(Failure::Stopped);
+                if !parent.current(parent.token()) || *stop.borrow() {
+                    return end.because("stopped");
                 }
                 obsolete = Some(tokens[connection_stream as usize]);
                 notice.send_replace(Some((
                     tokens[connection_stream as usize],
-                    metten_engine::sources::Connection::Disconnected,
+                    if reason == Failure::Denied {
+                        metten_engine::sources::Connection::AccessRefused
+                    } else {
+                        metten_engine::sources::Connection::Disconnected
+                    },
                     None,
                 )));
+                if access_failure(reason) {
+                    return end.because(format!("not retried: {reason:?}"));
+                }
+                if opened.elapsed() >= Duration::from_secs(60) {
+                    failures = 0;
+                }
+                if !matches!(reason, Failure::Transport | Failure::Deadline) {
+                    end.log(format_args!("ended ({reason:?}); reconnecting"));
+                    if pause(&parent, &mut stop, &mut failures).await.is_err() {
+                        return end.because("stopped");
+                    }
+                }
             }
         })
     }
+}
+
+/// Logs why a provider task ended, however it ends; a cancelled or panicked task says so.
+struct ProviderEnd {
+    series: &'static str,
+    provider: Provider,
+    why: std::borrow::Cow<'static, str>,
+}
+impl ProviderEnd {
+    fn because(&mut self, why: impl Into<std::borrow::Cow<'static, str>>) {
+        self.why = why.into();
+    }
+    fn log(&self, what: std::fmt::Arguments) {
+        use std::io::Write;
+        let at = utc_now_ms().map_or_else(|_| "an unknown time".into(), utc_text);
+        let (series, provider) = (self.series, self.provider);
+        let _ = writeln!(
+            std::io::stderr(),
+            "{series} {provider:?} connection at {at}: {what}"
+        );
+    }
+}
+impl Drop for ProviderEnd {
+    fn drop(&mut self) {
+        self.log(format_args!("task ended: {}", self.why));
+    }
+}
+/// A failure only a person can clear: asking again with the same key would only repeat it.
+fn access_failure(error: Failure) -> bool {
+    matches!(
+        error,
+        Failure::Denied | Failure::Missing | Failure::InvalidCredential | Failure::Signing
+    )
+}
+/// Waits before the next try: 5 s, doubling to 60 s with each failure in a row. A stop ends it.
+async fn pause(
+    parent: &Fence,
+    stop: &mut watch::Receiver<bool>,
+    failures: &mut u32,
+) -> Result<(), Failure> {
+    let delay = Duration::from_secs((5 << (*failures).min(4)).min(60));
+    *failures += 1;
+    let deadline = Instant::now() + delay + SHUTDOWN;
+    parent.run(deadline, wait(stop, deadline, delay)).await
 }
 
 impl SourceWorker {

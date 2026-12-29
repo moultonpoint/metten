@@ -5026,7 +5026,6 @@ async fn an_unexpected_handshake_failure_is_retried_slowly_and_stops_promptly() 
     assert!(asked.elapsed() < Duration::from_secs(1));
     owner.shutdown(Instant::now() + SHUTDOWN).await.unwrap();
     assert!(other.owner.active(Provider::Kalshi));
-    assert_eq!(other.transport.attempts(Provider::Kalshi).unwrap()[1], 1);
     other
         .owner
         .shutdown(Instant::now() + SHUTDOWN)

@@ -1,6 +1,9 @@
 //! Synchronous trusted source evidence. Provider protocols and evaluator history live elsewhere.
 use crate::strategy::{self, *};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 const BINDINGS: usize = 128;
 const VIEW_BYTES: usize = 256 * 1024;
@@ -252,18 +255,18 @@ pub enum Preparation {
 }
 #[derive(Clone, Debug)]
 pub struct MarketView {
-    pub descriptor: MarketDescriptor,
+    pub descriptor: Arc<MarketDescriptor>,
     pub verified: bool,
     pub preparation: Preparation,
 }
 #[derive(Clone, Debug)]
 pub struct BindingView {
-    pub binding: BindingDescriptor,
-    pub requirement: SourceRequirement,
+    pub binding: Arc<BindingDescriptor>,
+    pub requirement: Arc<SourceRequirement>,
     pub capabilities: Capabilities,
     pub value: Option<Decimal>,
-    pub provider_identity: Option<String>,
-    pub provider_time_utc: Option<String>,
+    pub provider_identity: Option<Arc<str>>,
+    pub provider_time_utc: Option<Arc<str>>,
     pub age_ms: Option<u64>,
     pub valid_until_ms: u64,
     pub usable: bool,
@@ -286,7 +289,7 @@ pub struct SourceSnapshot {
     pub bindings: Vec<BindingView>,
 }
 struct Bound {
-    descriptor: BindingDescriptor,
+    descriptor: Arc<BindingDescriptor>,
     requirement: usize,
     caps: Capabilities,
     stream: Stream,
@@ -298,14 +301,14 @@ struct Bound {
     initialized: bool,
     valid_until: u64,
     receipt: Option<u64>,
-    provider_identity: Option<String>,
-    provider_time: Option<String>,
+    provider_identity: Option<Arc<str>>,
+    provider_time: Option<Arc<str>>,
     coverage: Option<(u64, u64)>,
     recovery_at: u64,
     reason: Option<Unavailable>,
 }
 struct Market {
-    descriptor: MarketDescriptor,
+    descriptor: Arc<MarketDescriptor>,
     verified: bool,
     entered: bool,
     ready_since: Option<u64>,
@@ -314,6 +317,8 @@ struct Market {
 pub struct SourceState {
     owner: u64,
     requirements: Vec<SourceRequirement>,
+    /// The same requirements, shared with every snapshot instead of copied into it.
+    shared: Vec<Arc<SourceRequirement>>,
     bindings: Vec<Bound>,
     series: &'static strategy::MarketSeries,
     markets: Vec<Market>,
@@ -438,6 +443,7 @@ impl SourceState {
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                 .map_err(|_| failure("resource_limit"))?,
             series,
+            shared: requirements.iter().cloned().map(Arc::new).collect(),
             requirements,
             bindings: Vec::new(),
             markets: Vec::new(),
@@ -461,7 +467,7 @@ impl SourceState {
                 state.series_id = Some(m.series_id.clone());
             }
             state.markets.push(Market {
-                descriptor: m.clone(),
+                descriptor: Arc::new(m.clone()),
                 verified: false,
                 entered: false,
                 ready_since: None,
@@ -520,7 +526,11 @@ impl SourceState {
         {
             return Err(failure("resource_limit"));
         }
-        let mut markets: Vec<_> = self.markets.iter().map(|m| m.descriptor.clone()).collect();
+        let mut markets: Vec<_> = self
+            .markets
+            .iter()
+            .map(|m| (*m.descriptor).clone())
+            .collect();
         if let Some(m) = extra {
             markets.push(m.clone());
         }
@@ -578,7 +588,7 @@ impl SourceState {
                 Source::Kraken => Stream::Kraken,
             };
             self.bindings.push(Bound {
-                descriptor: b.clone(),
+                descriptor: Arc::new(b.clone()),
                 requirement,
                 caps: caps
                     .iter()
@@ -768,7 +778,7 @@ impl SourceState {
                         .find(|b| b.descriptor.binding_id == u.binding.binding_id)
                         .ok_or_else(|| failure("identity_mismatch"))?;
                     if b.stream != stream
-                        || b.descriptor != u.binding
+                        || *b.descriptor != u.binding
                         || self.requirements[b.requirement].unit != u.unit
                         || ids.contains(&u.binding.binding_id)
                     {
@@ -884,6 +894,8 @@ impl SourceState {
                     }
                 }
                 let mut effect = self.effect(c, vec![changes], accepted_coverage, &ids)?;
+                let identity: Option<Arc<str>> = envelope.provider_identity.map(Into::into);
+                let time: Option<Arc<str>> = envelope.provider_time_utc.map(Into::into);
                 for u in updates {
                     let b = self
                         .bindings
@@ -904,8 +916,8 @@ impl SourceState {
                             _ => (),
                         }
                         b.receipt = Some(c.receipt_ms);
-                        b.provider_identity = envelope.provider_identity.clone();
-                        b.provider_time = envelope.provider_time_utc.clone();
+                        b.provider_identity = identity.clone();
+                        b.provider_time = time.clone();
                     }
                     if let Some(until) = u.valid_until_ms {
                         b.valid_until = if b.caps.current.is_none() { until } else { 0 };
@@ -1040,7 +1052,7 @@ impl SourceState {
                     self.series_id = Some(descriptor.series_id.clone());
                 }
                 self.markets.push(Market {
-                    descriptor,
+                    descriptor: Arc::new(descriptor),
                     verified: false,
                     entered: false,
                     ready_since: None,
@@ -1068,7 +1080,7 @@ impl SourceState {
                 let index = self
                     .markets
                     .iter()
-                    .position(|m| m.descriptor == expected)
+                    .position(|m| *m.descriptor == expected)
                     .ok_or_else(|| failure("identity_mismatch"))?;
                 if [
                     &replacement.series_id,
@@ -1111,7 +1123,7 @@ impl SourceState {
                         | (1 << Stream::Metadata.index());
                     return Err(failure("identity_mismatch"));
                 }
-                self.markets[index].descriptor = replacement;
+                self.markets[index].descriptor = Arc::new(replacement);
                 self.current = self
                     .markets
                     .iter()
@@ -1443,21 +1455,18 @@ impl SourceState {
             return Preparation::Identified;
         }
         for (r, requirement) in self.requirements.iter().enumerate() {
-            let matching: Vec<_> = self
-                .bindings
-                .iter()
-                .filter(|b| {
-                    b.requirement == r
-                        && market_id_of(&b.descriptor.scope)
-                            .is_none_or(|id| id == m.descriptor.market_id)
-                })
-                .collect();
-            if matching.is_empty()
-                || (requirement.side == Some(SourceSide::Selected) && matching.len() != 2)
-                || matching
-                    .iter()
-                    .any(|b| !self.usable(b, now) || !self.history_ready(b, now, coverage))
-            {
+            let mut matching = 0;
+            for b in self.bindings.iter().filter(|b| {
+                b.requirement == r
+                    && market_id_of(&b.descriptor.scope)
+                        .is_none_or(|id| id == m.descriptor.market_id)
+            }) {
+                if !self.usable(b, now) || !self.history_ready(b, now, coverage) {
+                    return Preparation::Collecting;
+                }
+                matching += 1;
+            }
+            if matching == 0 || (requirement.side == Some(SourceSide::Selected) && matching != 2) {
                 return Preparation::Collecting;
             }
         }
@@ -1466,6 +1475,34 @@ impl SourceState {
     /// Retained market identities in snapshot order, without constructing a view.
     pub fn market_ids(&self) -> impl Iterator<Item = &str> {
         self.markets.iter().map(|m| m.descriptor.market_id.as_str())
+    }
+    /// The market entered last, as a snapshot gives it.
+    pub fn current_market(&self) -> Option<&str> {
+        self.current.as_deref()
+    }
+    /// A snapshot's markets, and whether each is verified, without constructing a view.
+    pub fn markets(
+        &self,
+        now: u64,
+    ) -> Result<impl Iterator<Item = (&Arc<MarketDescriptor>, bool)>, SourceFailure> {
+        if now < self.last_at {
+            return Err(failure("invalid_request"));
+        }
+        Ok(self.markets.iter().map(|m| (&m.descriptor, m.verified)))
+    }
+    /// A snapshot's bindings, and whether each is initialized, without constructing a view.
+    pub fn bindings(
+        &self,
+        now: u64,
+    ) -> Result<
+        impl Iterator<Item = (&Arc<BindingDescriptor>, &Arc<SourceRequirement>, bool)>,
+        SourceFailure,
+    > {
+        if now < self.last_at {
+            return Err(failure("invalid_request"));
+        }
+        let requirement = |b: &Bound| &self.shared[b.requirement];
+        Ok((self.bindings.iter()).map(move |b| (&b.descriptor, requirement(b), b.initialized)))
     }
 
     pub fn snapshot(&self, now: u64) -> Result<SourceSnapshot, SourceFailure> {
@@ -1504,8 +1541,8 @@ impl SourceState {
                             + r.input_id.len()
                             + r.instrument.len()
                             + r.field.len()
-                            + b.provider_identity.as_ref().map_or(0, String::len)
-                            + b.provider_time.as_ref().map_or(0, String::len))
+                            + b.provider_identity.as_ref().map_or(0, |s| s.len())
+                            + b.provider_time.as_ref().map_or(0, |s| s.len()))
                 })
                 .sum::<usize>();
         if estimate > VIEW_BYTES {
@@ -1555,7 +1592,7 @@ impl SourceState {
                 .iter()
                 .map(|b| BindingView {
                     binding: b.descriptor.clone(),
-                    requirement: self.requirements[b.requirement].clone(),
+                    requirement: self.shared[b.requirement].clone(),
                     capabilities: b.caps,
                     value: b.value,
                     provider_identity: b.provider_identity.clone(),

@@ -2330,7 +2330,7 @@ impl Recorder {
         }
         for witness in &decision.witnesses {
             let encoded =
-                serde_json::to_string(witness).map_err(|_| Failure::new("resource_limit"))?;
+                serde_json::to_string(&**witness).map_err(|_| Failure::new("resource_limit"))?;
             if encoded.len() > 2048 {
                 return Err(Failure::new("resource_limit"));
             }
@@ -2356,7 +2356,7 @@ impl Recorder {
             });
             tx.execute_cached("INSERT INTO paper_evidence(run_id,paper_market_id,evidence_key,first_virtual_ms,last_virtual_ms,first_transaction,last_transaction,first_witness,latest_witness,first_qualified_witness) VALUES(?1,?2,?3,?4,?4,?5,?5,?6,?6,CASE WHEN ?7 THEN ?6 END) ON CONFLICT(paper_market_id,evidence_key) DO UPDATE SET last_virtual_ms=max(last_virtual_ms,excluded.last_virtual_ms),last_transaction=max(last_transaction,excluded.last_transaction),repetitions=repetitions+1,latest_witness=excluded.latest_witness,first_qualified_witness=coalesce(first_qualified_witness,excluded.first_qualified_witness)",params![run,market,key,at,transaction,encoded,qualified]).map_err(evidence_error)?;
         }
-        let primary = &decision.witnesses[0];
+        let primary = &*decision.witnesses[0];
         let leaf = decision
             .leaves
             .iter()

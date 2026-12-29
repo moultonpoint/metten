@@ -417,7 +417,7 @@ impl ContainerSession {
                     && let Some(ref f) = frame
                     && !f.deferred
                 {
-                    sink(f);
+                    sink(&Arc::new(f.clone()));
                 }
                 frame
             }),

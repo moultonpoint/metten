@@ -553,6 +553,10 @@ impl Default for IntakeWake {
     }
 }
 impl IntakeWake {
+    /// Whether it wakes the calling thread: only the thread that made it can wait on it.
+    pub(super) fn wakes_caller(&self) -> bool {
+        self.worker.id() == std::thread::current().id()
+    }
     pub(super) fn wait(&self, duration: Duration) {
         // A separate sticky flag survives other waits consuming the thread's park token.
         if !self.notified.swap(false, Ordering::Acquire) {

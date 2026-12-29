@@ -14,7 +14,7 @@ const MAX_MARKET_TRADES: usize = 4_096;
 /// Bound distinct unknown informational metadata message names logged per connection.
 const MAX_IGNORED_METADATA_KINDS: usize = 32;
 #[derive(Deserialize)]
-struct Message<'a> {
+pub(super) struct Message<'a> {
     #[serde(rename = "type")]
     kind: &'a str,
     sid: Option<u64>,
@@ -174,8 +174,11 @@ impl Kalshi {
         }
         Ok(())
     }
-    pub fn stream(&self, bytes: &[u8], disabled: &[bool; 6]) -> Result<Option<Stream>, Failure> {
-        let message: Message<'_> = decode(bytes)?;
+    pub fn stream(
+        &self,
+        message: &Message<'_>,
+        disabled: &[bool; 6],
+    ) -> Result<Option<Stream>, Failure> {
         let stream = match Self::stream_kind(message.kind) {
             Some(stream) => Some(stream),
             None if !Self::is_control_kind(message.kind)
@@ -198,14 +201,15 @@ impl Kalshi {
         self.retired.values().any(|owned| *owned == stream)
     }
     pub fn retired_frame(&self, bytes: &[u8]) -> bool {
-        decode::<Message<'_>>(bytes).is_ok_and(|m| {
-            m.sid
-                .and_then(|sid| self.retired.get(&sid))
-                .is_some_and(|stream| match Self::stream_kind(m.kind) {
-                    Some(kind_stream) => kind_stream == *stream,
-                    None => *stream == Stream::Metadata && !Self::is_control_kind(m.kind),
-                })
-        })
+        !self.retired.is_empty()
+            && decode::<Message<'_>>(bytes).is_ok_and(|m| {
+                m.sid
+                    .and_then(|sid| self.retired.get(&sid))
+                    .is_some_and(|stream| match Self::stream_kind(m.kind) {
+                        Some(kind_stream) => kind_stream == *stream,
+                        None => *stream == Stream::Metadata && !Self::is_control_kind(m.kind),
+                    })
+            })
     }
     pub fn sid(&self, stream: Stream) -> Option<u32> {
         self.sids
@@ -236,13 +240,24 @@ impl Kalshi {
         self.books.clear();
     }
 
+    pub fn message(bytes: &[u8]) -> Result<Message<'_>, Failure> {
+        decode(bytes)
+    }
+    #[cfg(test)]
     pub fn decode(
         &mut self,
         bytes: &[u8],
         tickers: &[String],
+        emit: impl FnMut(Event) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        self.accept(Self::message(bytes)?, tickers, emit)
+    }
+    pub fn accept(
+        &mut self,
+        m: Message<'_>,
+        tickers: &[String],
         mut emit: impl FnMut(Event) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
-        let m: Message<'_> = decode(bytes)?;
         if m.kind == "unsubscribed" {
             m.seq.ok_or(Failure::Protocol)?;
             let sid = m.sid.ok_or(Failure::Protocol)?;
@@ -800,7 +815,7 @@ mod tests {
         }
         assert_eq!(
             adapter.stream(
-                br#"{"type":"milestone_updated","sid":1,"seq":3}"#,
+                &Kalshi::message(br#"{"type":"milestone_updated","sid":1,"seq":3}"#).unwrap(),
                 &[false; 6]
             ),
             Ok(Some(Stream::Metadata))
@@ -993,7 +1008,9 @@ mod tests {
         // Unknown informational frame on active metadata subscription keeps sequence and emits Heartbeat.
         assert_eq!(
             adapter.stream(
-                br#"{"type":"event_future_notice","sid":1,"seq":1,"msg":{"event_ticker":"E1"}}"#,
+                &Kalshi::message(
+                br#"{"type":"event_future_notice","sid":1,"seq":1,"msg":{"event_ticker":"E1"}}"#)
+                .unwrap(),
                 &[false; 6]
             ),
             Ok(Some(Stream::Metadata))

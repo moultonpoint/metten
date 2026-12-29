@@ -1437,7 +1437,7 @@ impl Run {
                     .filter(|m| i128::from(m.descriptor.close_ms) > i128::from(input.virtual_ms))
                     .collect::<Vec<_>>();
                 let mut fresh_start = self.start.clone();
-                fresh_start.markets = retained.iter().map(|m| m.descriptor.clone()).collect();
+                fresh_start.markets = retained.iter().map(|m| (*m.descriptor).clone()).collect();
                 // Release the old evaluator before allocating its replacement.
                 self.evaluator = None;
                 let mut fresh = Run::new(self.id, fresh_start, rules, self.live)?;

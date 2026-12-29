@@ -26,9 +26,9 @@ pub struct SourceWorker {
     kraken: kraken::Kraken,
     pub(super) memory: memory::Memory,
     tickers: Vec<String>,
-    requirements: Vec<metten_engine::strategy::SourceRequirement>,
-    details: [Option<wire::Details>; 6],
-    market_details: BTreeMap<String, [Option<wire::Details>; 2]>,
+    requirements: Arc<[metten_engine::strategy::SourceRequirement]>,
+    details: Arc<[Option<wire::Details>; 6]>,
+    market_details: Arc<BTreeMap<String, [Option<wire::Details>; 2]>>,
     schedule: watch::Sender<Option<ScheduleLoss>>,
     worker_signal: Option<watch::Sender<bool>>,
     number: u64,
@@ -343,7 +343,7 @@ impl SourceWorker {
         let base_charge = memory.reserve(64 * 1024)?;
         let _initial_view_charge = memory.reserve(256 * 1024)?;
         let view = state.snapshot(0).map_err(|_| Failure::InvalidRequest)?;
-        let requirements = state.requirements().to_vec();
+        let requirements = state.requirements().into();
         let asset = state.series().asset;
         let tickers = view
             .markets
@@ -352,8 +352,8 @@ impl SourceWorker {
             .collect();
         Ok(Self {
             state,
-            details: std::array::from_fn(|_| None),
-            market_details: BTreeMap::new(),
+            details: Arc::default(),
+            market_details: Arc::default(),
             schedule: watch::channel(None).0,
             _base_charge: Arc::new(base_charge),
             worker_signal: None,
@@ -543,6 +543,7 @@ impl SourceWorker {
             item.fence.reject();
             return Err(Failure::Stopped);
         }
+        let mut message = None;
         let wire_stream = if item.provider == Provider::Kalshi && !expired {
             let disabled = std::array::from_fn(|i| {
                 !self.enabled[if i == metten_engine::sources::Stream::Brti as usize {
@@ -551,7 +552,12 @@ impl SourceWorker {
                     0
                 }]
             });
-            match self.kalshi.stream(item.bytes.as_slice(), &disabled) {
+            let read = kalshi::Kalshi::message(item.bytes.as_slice()).and_then(|m| {
+                let stream = self.kalshi.stream(&m, &disabled)?;
+                message = Some(m);
+                Ok(stream)
+            });
+            match read {
                 Ok(stream) => stream,
                 Err(error) => {
                     if let Ok(mut paper) = self.paper.lock() {
@@ -611,7 +617,7 @@ impl SourceWorker {
         if item.provider == Provider::Kalshi {
             self.progress = item.progress.clone();
             if let Some(progress) = &self.progress {
-                progress.send_modify(|p| {
+                transport::Progress::update(progress, |p| {
                     for stream in metten_engine::sources::STREAMS {
                         if self.blocked[stream as usize] {
                             p.disable(stream);
@@ -940,13 +946,13 @@ impl SourceWorker {
                     if !market_details.contains_key(market) && market_details.len() == 2 {
                         return Err(Failure::Capacity);
                     }
-                    market_details
+                    Arc::make_mut(market_details)
                         .entry(market.clone())
                         .or_insert_with(|| [None, None])
                         [usize::from(prices.stream == metten_engine::sources::Stream::Trades)] =
                         prices.details.clone();
                 } else {
-                    details[prices.stream as usize] = prices.details.clone();
+                    Arc::make_mut(details)[prices.stream as usize] = prices.details.clone();
                 }
             }
             let received = if let wire::Event::Prices(prices) = &event {
@@ -1034,7 +1040,7 @@ impl SourceWorker {
                 }
             }
             if let Some(progress) = &item.progress {
-                progress.send_modify(|p| {
+                transport::Progress::update(progress, |p| {
                     if let Some(stream) = acknowledged {
                         p.acknowledged[stream as usize] = true;
                     }
@@ -1049,10 +1055,9 @@ impl SourceWorker {
             Err(Failure::Deadline)
         } else {
             match item.provider {
-                Provider::Kalshi => {
-                    self.kalshi
-                        .decode(item.bytes.as_slice(), &self.tickers, &mut emit)
-                }
+                Provider::Kalshi => message
+                    .ok_or(Failure::InvalidRequest)
+                    .and_then(|m| self.kalshi.accept(m, &self.tickers, &mut emit)),
                 Provider::Coinbase => self.coinbase.decode(item.bytes.as_slice(), &mut emit),
                 Provider::Kraken => self.kraken.decode(item.bytes.as_slice(), &mut emit),
             }
@@ -1194,11 +1199,11 @@ pub struct SourceView {
     failures: [Option<Failure>; 3],
     revocations: [u64; 4],
     snapshot: metten_engine::sources::SourceSnapshot,
-    details: [Option<wire::Details>; 6],
-    market_details: BTreeMap<String, [Option<wire::Details>; 2]>,
+    details: Arc<[Option<wire::Details>; 6]>,
+    market_details: Arc<BTreeMap<String, [Option<wire::Details>; 2]>>,
     schedule: watch::Sender<Option<ScheduleLoss>>,
     worker_signal: Option<watch::Sender<bool>>,
-    requirements: Vec<metten_engine::strategy::SourceRequirement>,
+    requirements: Arc<[metten_engine::strategy::SourceRequirement]>,
     fences: [Option<(Fence, u64)>; 3],
     epochs: [u64; 6],
     gates: [Arc<AtomicU64>; 6],
@@ -1598,8 +1603,8 @@ impl SourceView {
             };
             json!({"id":b.binding.binding_id.to_string(), "source":source_name(b.requirement.source),
                 "field":b.requirement.field,"unit":b.requirement.unit,
-                "market_id":market,"side":side,"value":b.value.map(|v|v.to_string()),"identity":b.provider_identity,
-                "provider_time_utc":b.provider_time_utc,"age_ms":b.age_ms.map(|age|age.saturating_add(now_ms.saturating_sub(self.snapshot.at_ms)).to_string()),
+                "market_id":market,"side":side,"value":b.value.map(|v|v.to_string()),"identity":b.provider_identity.as_deref(),
+                "provider_time_utc":b.provider_time_utc.as_deref(),"age_ms":b.age_ms.map(|age|age.saturating_add(now_ms.saturating_sub(self.snapshot.at_ms)).to_string()),
                 "generation":b.generation.to_string(),"usable":permitted && market_unexpired && b.usable && now_ms < b.valid_until_ms,
                 "history_ready":permitted && market_unexpired && b.history_ready && b.capabilities.history.is_none(),
                 "reason":reason,
@@ -1696,7 +1701,7 @@ impl SourceView {
                                 _ => false,
                             }
                     });
-                    values.push(json!({"market_id":market,"detail":detail,"identity":binding.and_then(|b|b.provider_identity.as_ref()),"provider_time_utc":binding.and_then(|b|b.provider_time_utc.as_ref()),"receipt_age_ms":binding.and_then(|b|b.age_ms).map(|age|age.saturating_add(now_ms.saturating_sub(self.snapshot.at_ms)).to_string())}));
+                    values.push(json!({"market_id":market,"detail":detail,"identity":binding.and_then(|b|b.provider_identity.as_deref()),"provider_time_utc":binding.and_then(|b|b.provider_time_utc.as_deref()),"receipt_age_ms":binding.and_then(|b|b.age_ms).map(|age|age.saturating_add(now_ms.saturating_sub(self.snapshot.at_ms)).to_string())}));
                 }
             }
         }
@@ -1876,9 +1881,11 @@ impl SourceView {
                         BindingScope::Underlying => value.market.is_none(),
                         BindingScope::Contract {
                             market_id, side, ..
-                        } => value.market.as_ref() == Some(market_id) && value.side == Some(*side),
+                        } => {
+                            value.market.as_deref() == Some(market_id) && value.side == Some(*side)
+                        }
                         BindingScope::Market { market_id } => {
-                            value.market.as_ref() == Some(market_id)
+                            value.market.as_deref() == Some(market_id)
                         }
                     }
             })
@@ -2058,11 +2065,7 @@ impl SourceView {
         counts[Stream::Metadata as usize] += paper.metadata.len();
         paper.counts = counts;
         frame.reader = Some(self.paper_reader(&mut paper)?);
-        if paper
-            .wake
-            .as_ref()
-            .is_none_or(|wake| wake.worker.id() != std::thread::current().id())
-        {
+        if paper.wake.as_ref().is_none_or(|wake| !wake.wakes_caller()) {
             paper.wake = Some(Arc::new(IntakeWake::default()));
         }
         frame.wake = paper.wake.clone();
@@ -2116,7 +2119,7 @@ impl SourceWorker {
                 markets.reverse();
             }
             for market in markets {
-                let mut replacement = market.descriptor.clone();
+                let mut replacement = (*market.descriptor).clone();
                 replacement.open_ms = replacement
                     .open_ms
                     .checked_add(shift)
@@ -2130,7 +2133,7 @@ impl SourceWorker {
                         at,
                         metten_engine::sources::SourceEvent::ReplaceMarket {
                             token: self.state.token(metten_engine::sources::Stream::Metadata),
-                            expected: market.descriptor,
+                            expected: (*market.descriptor).clone(),
                             replacement,
                         },
                     ))
@@ -2232,6 +2235,8 @@ fn paper_change(event: &wire::Event) -> Option<(usize, Vec<crate::paper::FrameVa
     let wire::Event::Prices(p) = event else {
         return None;
     };
+    let market: Option<Arc<str>> = p.market.as_deref().map(Into::into);
+    let identity: Arc<str> = p.identity.as_str().into();
     let values = p
         .readings
         .iter()
@@ -2252,10 +2257,10 @@ fn paper_change(event: &wire::Event) -> Option<(usize, Vec<crate::paper::FrameVa
                 source: p.stream.source(),
                 field: r.field,
                 side: r.side,
-                market: p.market.clone(),
+                market: market.clone(),
                 value: r.value,
                 quantity,
-                identity: p.identity.clone(),
+                identity: identity.clone(),
             }
         })
         .collect();
@@ -2312,14 +2317,15 @@ fn apply_source_event(
             if tokens[prices.stream as usize] != state.token(prices.stream) {
                 return Err(Failure::Stopped);
             }
-            let view = state.snapshot(at).map_err(|_| Failure::Protocol)?;
             let source = prices.stream.source();
             let mut updates = Vec::new();
-            for binding in view.bindings {
-                if binding.requirement.source != source {
+            for (binding, requirement, initialized) in
+                state.bindings(at).map_err(|_| Failure::Protocol)?
+            {
+                if requirement.source != source {
                     continue;
                 }
-                let (market, side) = match &binding.binding.scope {
+                let (market, side) = match &binding.scope {
                     BindingScope::Underlying => (None, None),
                     BindingScope::Market { market_id } => (Some(market_id.as_str()), None),
                     BindingScope::Contract {
@@ -2332,10 +2338,10 @@ fn apply_source_event(
                 if let Some(reading) = prices
                     .readings
                     .iter()
-                    .find(|r| r.field == binding.requirement.field && r.side == side)
+                    .find(|r| r.field == requirement.field && r.side == side)
                 {
                     if let Some(value) = reading.value {
-                        let value = if prices.initialize || !binding.initialized {
+                        let value = if prices.initialize || !initialized {
                             ValueUpdate::Initialize(value)
                         } else {
                             ValueUpdate::Observation {
@@ -2344,16 +2350,16 @@ fn apply_source_event(
                             }
                         };
                         updates.push(BindingUpdate {
-                            binding: binding.binding,
-                            unit: binding.requirement.unit,
+                            binding: (**binding).clone(),
+                            unit: requirement.unit,
                             value: Some(value),
                             valid_until_ms: lease,
                         });
-                    } else if binding.initialized {
+                    } else if initialized {
                         // Expire this absent side without changing the live subscription identity.
                         updates.push(BindingUpdate {
-                            binding: binding.binding,
-                            unit: binding.requirement.unit,
+                            binding: (**binding).clone(),
+                            unit: requirement.unit,
                             value: None,
                             valid_until_ms: Some(0),
                         });
@@ -2500,8 +2506,12 @@ impl Coordinator {
                     return;
                 }
                 for provider in [Provider::Kalshi, Provider::Coinbase, Provider::Kraken] {
-                    if let Some((token, state, session)) =
-                        notice_readers[provider.index()].send_replace(None)
+                    let mut notice = None;
+                    notice_readers[provider.index()].send_if_modified(|n| {
+                        notice = n.take();
+                        false // Nothing waits for a notice to be taken.
+                    });
+                    if let Some((token, state, session)) = notice
                         && source.connection(provider, token, state, at).is_ok()
                         && let Some(session) = session
                     {
@@ -2706,7 +2716,7 @@ impl SourceWorker {
                 .iter()
                 .find(|m| m.descriptor.market_id == descriptor.market_id)
             {
-                if old.descriptor != *descriptor {
+                if *old.descriptor != *descriptor {
                     self.kalshi.discard_book();
                     revoke_gates(
                         &self.gates,
@@ -2718,7 +2728,7 @@ impl SourceWorker {
                             at,
                             SourceEvent::ReplaceMarket {
                                 token,
-                                expected: old.descriptor.clone(),
+                                expected: (*old.descriptor).clone(),
                                 replacement: descriptor.clone(),
                             },
                         ))
@@ -2878,7 +2888,7 @@ impl SourceWorker {
                         && matches!(&b.binding.scope, BindingScope::Market { market_id } if market_id == ticker)
                 })?;
                 Some(BindingUpdate {
-                    binding: b.binding.clone(),
+                    binding: (*b.binding).clone(),
                     unit: b.requirement.unit,
                     value: Some(ValueUpdate::Initialize(*value)),
                     valid_until_ms: None,
@@ -2930,13 +2940,18 @@ impl SourceWorker {
             .cloned()
             .collect();
         self.kalshi.retain(&tickers);
-        self.market_details.retain(|id, _| tickers.contains(id));
+        Arc::make_mut(&mut self.market_details).retain(|id, _| tickers.contains(id));
         // Queued changes may precede the close; only the latest-price cache retires here.
         self.paper
             .lock()
             .map_err(|_| Failure::Stopped)?
             .values
-            .retain(|(_, _, value)| value.market.as_ref().is_none_or(|id| tickers.contains(id)));
+            .retain(|(_, _, value)| {
+                value
+                    .market
+                    .as_deref()
+                    .is_none_or(|id| tickers.iter().any(|t| t == id))
+            });
         if let Some(outbound) = &self.controls[0] {
             for (stream, sid, channel) in [
                 (Stream::Book, self.book_sid, Channel::Book),
@@ -2994,11 +3009,14 @@ impl SourceWorker {
         if at < self.at {
             return Err(Failure::InvalidRequest);
         }
-        let mut view = self.state.snapshot(at).map_err(|_| Failure::Protocol)?;
-        if view
-            .markets
+        let mut markets: Vec<_> = (self.state.markets(at))
+            .map_err(|_| Failure::Protocol)?
+            .map(|(market, verified)| (market.clone(), verified))
+            .collect();
+        let current = self.state.current_market().map(str::to_owned);
+        if markets
             .iter()
-            .any(|m| i128::from(m.descriptor.close_ms) <= i128::from(at))
+            .any(|(m, _)| i128::from(m.close_ms) <= i128::from(at))
         {
             // The rollover fences stale views; for paper it is continuity, not a loss.
             let mut paper = self.paper.lock().map_err(|_| Failure::Stopped)?;
@@ -3008,15 +3026,12 @@ impl SourceWorker {
                     paper.view_revocations[stream as usize].wrapping_add(1);
             }
         }
-        view.markets.sort_by_key(|m| m.descriptor.open_ms);
-        for market in &view.markets {
-            let Ok(opening) = u64::try_from(market.descriptor.open_ms) else {
+        markets.sort_by_key(|(m, _)| m.open_ms);
+        for (market, _) in &markets {
+            let Ok(opening) = u64::try_from(market.open_ms) else {
                 continue;
             };
-            if self.at <= opening
-                && opening <= at
-                && i128::from(at) < i128::from(market.descriptor.close_ms)
-            {
+            if self.at <= opening && opening <= at && i128::from(at) < i128::from(market.close_ms) {
                 // Never give post-opening readiness or invalidity an earlier source clock.
                 let preparation = match self.state.snapshot(opening) {
                     Ok(view) => view,
@@ -3029,18 +3044,18 @@ impl SourceWorker {
                         .apply(source_envelope(
                             opening,
                             metten_engine::sources::SourceEvent::Boundary {
-                                market_id: market.descriptor.market_id.clone(),
+                                market_id: market.market_id.clone(),
                             },
                         ))
                         .map_err(|_| Failure::Protocol)?,
                 )?;
             }
         }
-        if let Some(market) = view.markets.iter().find(|m| {
-            m.verified
-                && i128::from(m.descriptor.open_ms) < i128::from(at)
-                && i128::from(at) < i128::from(m.descriptor.close_ms)
-                && view.current_market.as_deref() != Some(m.descriptor.market_id.as_str())
+        if let Some((market, _)) = markets.iter().find(|(m, verified)| {
+            *verified
+                && i128::from(m.open_ms) < i128::from(at)
+                && i128::from(at) < i128::from(m.close_ms)
+                && current.as_deref() != Some(m.market_id.as_str())
         }) {
             consume(
                 self.state
@@ -3048,7 +3063,7 @@ impl SourceWorker {
                         at,
                         metten_engine::sources::SourceEvent::Metadata {
                             token: self.state.token(metten_engine::sources::Stream::Metadata),
-                            market_id: market.descriptor.market_id.clone(),
+                            market_id: market.market_id.clone(),
                             verified: true,
                         },
                     ))
@@ -3170,7 +3185,7 @@ impl Coordinator {
                     .map(|m| m.descriptor.market_id.clone())
                     .collect::<Vec<_>>();
                 let mut streams = Vec::new();
-                for requirement in &view.requirements {
+                for requirement in view.requirements.iter() {
                     let stream = match requirement.source {
                         metten_engine::strategy::Source::Kalshi
                             if requirement.instrument == "current_market" =>
@@ -3608,7 +3623,7 @@ impl SourceWorker {
         let source = metten_engine::sources::SourceState::new(strategy, markets, &bindings, &[])
             .map_err(|_| Failure::InvalidRequest)?;
         let mut worker = Self::new(source, memory)?;
-        worker.requirements = strategy.source_requirements();
+        worker.requirements = strategy.source_requirements().into();
         Ok(worker)
     }
 }
@@ -3732,7 +3747,11 @@ async fn run_metadata(
                     if reread {
                         reread_at = Some(instant + Duration::from_secs(15));
                     }
-                    let revalidated: Vec<_> = unverified.iter().chain(&lacking).cloned().collect();
+                    let revalidated: Vec<_> = unverified
+                        .iter()
+                        .chain(&lacking)
+                        .map(|m| (**m).clone())
+                        .collect();
                     let result = if !startup && !missing && !revalidated.is_empty() {
                         discovery::revalidate(
                             transport,
@@ -4202,7 +4221,7 @@ mod tests {
                 value
                     .market
                     .as_ref()
-                    .is_some_and(|ticker| !retained.contains(ticker))
+                    .is_some_and(|ticker| retained.iter().all(|kept| **kept != **ticker))
             });
             maximum_prices = maximum_prices.max(paper.values.len());
             assert!(paper.values.iter().any(|(_, _, value)| value.market.is_none() && value.source == Source::Coinbase));
@@ -4679,7 +4698,7 @@ mod tests {
                 .seeds
                 .iter()
                 .any(|(_, stream, values)| *stream == Stream::Coinbase as usize
-                    && values.iter().any(|v| v.identity == "1"))
+                    && values.iter().any(|v| &*v.identity == "1"))
         );
         paper_feed(
             &mut worker,
@@ -4705,7 +4724,7 @@ mod tests {
                 .iter()
                 .any(|(at, stream, values)| *at == worker.epoch_utc_ms + 9001
                     && *stream == coin
-                    && values[0].identity == "2")
+                    && &*values[0].identity == "2")
         );
         paper_feed(
             &mut worker,
@@ -4726,7 +4745,7 @@ mod tests {
         assert!(recovered.changes.iter().any(|(at, stream, values)| *at
             == worker.epoch_utc_ms + 20_001
             && *stream == coin
-            && values[0].identity == "2"
+            && &*values[0].identity == "2"
             && values[0].value.unwrap().to_string() == "98000"));
     }
     #[test]

@@ -66,7 +66,7 @@ struct SeriesFeed {
     coordinator: Mutex<providers::Coordinator>,
     source_handle: Mutex<Option<providers::SourceHandle>>,
     transport: Arc<providers::transport::Transport>,
-    revocation: Mutex<providers::Revocation>,
+    revocation: providers::Revocation,
 }
 
 impl SeriesFeed {
@@ -82,7 +82,7 @@ impl SeriesFeed {
             coordinator: Mutex::new(coordinator),
             source_handle: Mutex::new(None),
             transport: Arc::new(transport),
-            revocation: Mutex::new(revocation),
+            revocation,
         })
     }
     /// The latest accepted state and its age, once a source has been connected.
@@ -243,10 +243,6 @@ impl SourceFeed {
                 .source_handle
                 .lock()
                 .map_err(|_| "source handle poisoned".to_string())? = None;
-            *feed
-                .revocation
-                .lock()
-                .map_err(|_| "revocation lock poisoned".to_string())? = owner.revocation();
         }
 
         let mut handle = {
@@ -337,9 +333,7 @@ impl SourceFeed {
         };
         // Revoke every series before waiting on any, and try them all before reporting one.
         for feed in &feeds {
-            if let Ok(revocation) = feed.revocation.lock() {
-                revocation.revoke();
-            }
+            feed.revocation.revoke();
         }
         let deadline = tokio::time::Instant::now() + providers::SHUTDOWN;
         let stop = |feed: &Arc<SeriesFeed>| match feed.coordinator.lock() {

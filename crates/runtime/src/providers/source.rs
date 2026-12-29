@@ -3140,14 +3140,15 @@ impl Coordinator {
         let parent = self.fence(provider);
         let mut stop = self.cancellation(provider);
         let base_charge = handle._base_charge.clone();
-        let mut end = ProviderEnd {
-            series: transport.series().ticker,
-            provider,
-            why: "cancelled or panicked".into(),
-            #[cfg(test)]
-            paper: handle.paper.clone(),
-        };
         self.spawn(provider, async move {
+            // Made by the task itself: a start that a stop refuses has no end to log.
+            let mut end = ProviderEnd {
+                series: transport.series().ticker,
+                provider,
+                why: "cancelled or panicked".into(),
+                #[cfg(test)]
+                paper: paper.clone(),
+            };
             let _base_charge = base_charge;
             // Failures in a row that the transport does not space out itself.
             let mut failures = 0;

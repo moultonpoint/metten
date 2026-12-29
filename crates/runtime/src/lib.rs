@@ -66,7 +66,7 @@ struct SeriesFeed {
     coordinator: Mutex<providers::Coordinator>,
     source_handle: Mutex<Option<providers::SourceHandle>>,
     transport: Arc<providers::transport::Transport>,
-    revocation: Mutex<providers::Revocation>,
+    revocation: providers::Revocation,
 }
 
 impl SeriesFeed {
@@ -82,7 +82,7 @@ impl SeriesFeed {
             coordinator: Mutex::new(coordinator),
             source_handle: Mutex::new(None),
             transport: Arc::new(transport),
-            revocation: Mutex::new(revocation),
+            revocation,
         })
     }
     /// The latest accepted state and its age, once a source has been connected.
@@ -243,10 +243,6 @@ impl SourceFeed {
                 .source_handle
                 .lock()
                 .map_err(|_| "source handle poisoned".to_string())? = None;
-            *feed
-                .revocation
-                .lock()
-                .map_err(|_| "revocation lock poisoned".to_string())? = owner.revocation();
         }
 
         let mut handle = {
@@ -337,9 +333,7 @@ impl SourceFeed {
         };
         // Revoke every series before waiting on any, and try them all before reporting one.
         for feed in &feeds {
-            if let Ok(revocation) = feed.revocation.lock() {
-                revocation.revoke();
-            }
+            feed.revocation.revoke();
         }
         let deadline = tokio::time::Instant::now() + providers::SHUTDOWN;
         let stop = |feed: &Arc<SeriesFeed>| match feed.coordinator.lock() {
@@ -506,6 +500,154 @@ mod tests {
             let series = MarketSeries::find(ticker).unwrap();
             let feed = SeriesFeed::new(providers::Environment::Demo, series).unwrap();
             assert_eq!(feed.transport.series(), series);
+        }
+    }
+
+    const COINBASE: providers::Provider = providers::Provider::Coinbase;
+
+    /// The real feed, with each of `tickers` reading Coinbase prices from one local peer.
+    fn local_feed(tickers: &[&str]) -> SourceFeed {
+        let listener = block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let address = listener.local_addr().unwrap();
+        runtime().spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                if let Ok(socket) = tokio_tungstenite::accept_async(socket).await {
+                    held.push(socket);
+                }
+            }
+        });
+        let demo = providers::Environment::Demo;
+        let store = provider_credential::FileEnvStore::from_env();
+        let feed = SourceFeed::open(demo, store).unwrap();
+        for ticker in tickers {
+            let series = MarketSeries::find(ticker).unwrap();
+            let mut transport = providers::transport::Transport::controlled(address);
+            transport.serve_series(series);
+            let mut own = SeriesFeed::new(demo, series).unwrap();
+            own.transport = Arc::new(transport);
+            let mut feeds = feed.series.lock().unwrap();
+            feeds.insert(series.ticker, Arc::new(own));
+        }
+        feed
+    }
+    fn connect(feed: &SourceFeed, ticker: &str) -> Result<(), String> {
+        let series = MarketSeries::find(ticker).unwrap();
+        feed.connect_source(series, strategy::Source::Coinbase)
+    }
+    fn wait_open(feed: &SourceFeed, ticker: &str) {
+        let own = feed.series.lock().unwrap()[ticker].clone();
+        let deadline = Instant::now() + providers::SHUTDOWN;
+        while own.wire_snapshot().unwrap()["sources"][2]["connection"] != "open" {
+            assert!(Instant::now() < deadline, "{ticker} did not connect");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    /// What each series' current provider tasks logged about ending.
+    fn ends(feed: &SourceFeed) -> Vec<(&'static str, String)> {
+        let feeds = feed.series.lock().unwrap().clone();
+        let mut ends = Vec::new();
+        for (ticker, own) in feeds {
+            let Some(handle) = own.source_handle.lock().unwrap().clone() else {
+                continue;
+            };
+            let logged = handle.logged().into_iter();
+            ends.extend(
+                logged
+                    .filter(|line| line.starts_with("task ended"))
+                    .map(|line| (ticker, line)),
+            );
+        }
+        ends
+    }
+
+    /// Shuts down a feed of two series after `before` ran on each. The app stops series one after
+    /// another, so a later one has only the first, shared signal to go by. Holding every
+    /// coordinator until the tasks have ended puts both series in that place on every run.
+    fn shutdown_reasons(before: impl Fn(&SourceFeed, &str)) -> Vec<(&'static str, String)> {
+        let tickers = ["KXBTC15M", "KXETH15M"];
+        let feed = local_feed(&tickers);
+        for ticker in tickers {
+            connect(&feed, ticker).unwrap();
+            wait_open(&feed, ticker);
+            before(&feed, ticker);
+            wait_open(&feed, ticker);
+        }
+        let series: Vec<_> = feed.series.lock().unwrap().values().cloned().collect();
+        let owners: Vec<_> = series
+            .iter()
+            .map(|own| own.coordinator.lock().unwrap())
+            .collect();
+        std::thread::scope(|scope| {
+            let stopping = scope.spawn(|| feed.shutdown());
+            let deadline = Instant::now() + providers::SHUTDOWN;
+            while owners.iter().any(|owner| owner.active(COINBASE)) {
+                assert!(Instant::now() < deadline, "a task ignored the shutdown");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            drop(owners);
+            stopping.join().unwrap().unwrap();
+        });
+        ends(&feed)
+    }
+    fn stops(each: usize) -> Vec<(&'static str, String)> {
+        ["KXBTC15M", "KXETH15M"]
+            .into_iter()
+            .flat_map(|ticker| vec![(ticker, "task ended: stop requested".to_owned()); each])
+            .collect()
+    }
+    #[test]
+    fn a_shutdown_is_logged_as_a_requested_stop_for_every_series() {
+        assert_eq!(shutdown_reasons(|_, _| ()), stops(1));
+    }
+    #[test]
+    fn a_shutdown_after_a_second_connect_is_logged_as_a_requested_stop() {
+        let ends = shutdown_reasons(|feed, ticker| {
+            let own = feed.series.lock().unwrap()[ticker].clone();
+            let deadline = tokio::time::Instant::now() + providers::SHUTDOWN;
+            let stopped = block_on(
+                own.coordinator
+                    .lock()
+                    .unwrap()
+                    .stop_provider(COINBASE, deadline),
+            );
+            stopped.unwrap();
+            connect(feed, ticker).unwrap();
+        });
+        // One line for the stop before the second connect, one for the shutdown.
+        assert_eq!(ends, stops(2));
+    }
+    #[test]
+    fn a_shutdown_after_the_whole_series_restarted_is_logged_as_a_requested_stop() {
+        let ends = shutdown_reasons(|feed, ticker| {
+            let own = feed.series.lock().unwrap()[ticker].clone();
+            own.coordinator.lock().unwrap().revoke();
+            connect(feed, ticker).unwrap();
+        });
+        assert_eq!(ends, stops(1));
+    }
+
+    /// A shutdown at any moment of a running `connect_source`: it still ends every task, none is
+    /// logged as anything but a requested stop, and nothing connects afterwards.
+    #[test]
+    fn a_shutdown_during_a_connect_is_logged_as_a_requested_stop() {
+        for step in 0..60 {
+            let feed = local_feed(&["KXBTC15M", "KXETH15M"]);
+            connect(&feed, "KXBTC15M").unwrap();
+            std::thread::scope(|scope| {
+                let connecting = scope.spawn(|| connect(&feed, "KXETH15M"));
+                std::thread::sleep(std::time::Duration::from_micros(step * 200));
+                feed.shutdown().unwrap();
+                // Refused or stopped again, depending on the moment.
+                let _ = connecting.join().unwrap();
+            });
+            for own in feed.series.lock().unwrap().values() {
+                assert!(!own.coordinator.lock().unwrap().active(COINBASE), "{step}");
+            }
+            for (ticker, line) in ends(&feed) {
+                assert_eq!(line, "task ended: stop requested", "{ticker}, step {step}");
+            }
+            assert_eq!(connect(&feed, "KXETH15M"), Err("quitting".into()));
         }
     }
 }

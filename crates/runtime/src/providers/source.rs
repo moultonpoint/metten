@@ -42,7 +42,10 @@ pub struct SourceWorker {
     book_sid: Option<u32>,
     trade_sid: Option<u32>,
     progress: Option<watch::Sender<transport::Progress>>,
+    /// Not read: disabled, or stopped by a failure until the next connection.
     blocked: [bool; 6],
+    /// Stopped because Kalshi refused access: stays blocked across connections.
+    refused: [bool; 6],
     index_requested: bool,
     enabled: [bool; 4],
     failed_links: [Option<Fence>; 3],
@@ -126,6 +129,9 @@ pub struct Paper {
     listening: Option<(Arc<tokio::sync::OwnedSemaphorePermit>, Instant)>,
     /// Wakes the thread that last read changes as soon as new ones are queued.
     wake: Option<Arc<IntakeWake>>,
+    /// Every loss and connection line logged for this series.
+    #[cfg(test)]
+    logged: Vec<String>,
 }
 /// The playback owns its buffer subscription; final drop releases it even on a quiet feed.
 pub struct PaperReader {
@@ -257,8 +263,23 @@ impl Paper {
     /// `streams` are lost for the run's next read, logged once with `why`.
     fn lose(&mut self, streams: &[metten_engine::sources::Stream], why: std::fmt::Arguments) {
         if streams.iter().any(|s| !self.lost[*s as usize]) {
+            #[cfg(test)]
+            self.logged.push(why.to_string());
             print_loss(why);
         }
+        for s in streams {
+            self.lost[*s as usize] = true;
+        }
+    }
+    /// `streams` are read no more on this connection. Logged even when they were already lost.
+    fn stop_streams(
+        &mut self,
+        streams: &[metten_engine::sources::Stream],
+        why: std::fmt::Arguments,
+    ) {
+        #[cfg(test)]
+        self.logged.push(why.to_string());
+        print_loss(why);
         for s in streams {
             self.lost[*s as usize] = true;
         }
@@ -355,6 +376,7 @@ impl SourceWorker {
             trade_sid: None,
             progress: None,
             blocked: [false; 6],
+            refused: [false; 6],
             index_requested: false,
             enabled: [true; 4],
             seen_revocations: [0; 4],
@@ -389,6 +411,7 @@ impl SourceWorker {
             series: self.state.series(),
             requirements: self.requirements.clone(),
             blocked: self.blocked,
+            refused: self.refused,
             enabled: self.enabled,
             failures: std::array::from_fn(|i| {
                 self.links[i]
@@ -438,6 +461,12 @@ impl SourceWorker {
         }
         if state == metten_engine::sources::Connection::Open {
             self.failed_links[provider.index()] = None;
+            // What stopped a stream may have passed: a new connection subscribes it again, unless
+            // it is disabled or access was refused (issue #163).
+            for stream in provider_streams(provider) {
+                let i = *stream as usize;
+                self.blocked[i] = !self.enabled[stream.source() as usize] || self.refused[i];
+            }
         } else {
             // Keep the existing fence's cause after active-link cleanup, not a second mutable reason.
             self.failed_links[provider.index()] = self.links[provider.index()]
@@ -645,6 +674,7 @@ impl SourceWorker {
         let sids = &mut self.sids;
         let enabled = self.enabled;
         let blocked = &mut self.blocked;
+        let refused = &mut self.refused;
         let schedule = self.schedule.clone();
         let paper = &self.paper;
         let mut accepted = None;
@@ -801,7 +831,7 @@ impl SourceWorker {
                     std::slice::from_ref(&stream)
                 };
                 if let Ok(mut paper) = paper.lock() {
-                    paper.lose(
+                    paper.stop_streams(
                         scopes,
                         format_args!("Kalshi {stream:?} subscription refused (code {code})"),
                     );
@@ -809,6 +839,7 @@ impl SourceWorker {
                 revoke_gates(gates, scopes)?;
                 for scope in scopes {
                     blocked[*scope as usize] = true;
+                    refused[*scope as usize] |= code == 9;
                 }
                 consume(
                     state
@@ -1046,7 +1077,7 @@ impl SourceWorker {
                     std::slice::from_ref(&stream)
                 };
                 if let Ok(mut paper) = self.paper.lock() {
-                    paper.lose(
+                    paper.stop_streams(
                         streams,
                         format_args!("Kalshi {stream:?} stream failed: {error:?}"),
                     );
@@ -1096,7 +1127,13 @@ impl SourceWorker {
             if let Ok(mut paper) = self.paper.lock() {
                 paper.lose_provider(item.provider, "decoding", error);
             }
-            item.fence.fail(error);
+            if error == Failure::Stopped {
+                // The session ended while this frame was decoded. That is not why it ended, and
+                // the provider task reads the cause to decide whether to reconnect (issue #163).
+                item.fence.revoke();
+            } else {
+                item.fence.fail(error);
+            }
             if dropped
                 && let Some(retry) = &item.retry
                 && let Ok(mut retry) = retry.lock()
@@ -1152,6 +1189,7 @@ pub struct SourceView {
     series: &'static MarketSeries,
     epoch_utc_ms: i64,
     blocked: [bool; 6],
+    refused: [bool; 6],
     enabled: [bool; 4],
     failures: [Option<Failure>; 3],
     revocations: [u64; 4],
@@ -1190,6 +1228,10 @@ fn logical_streams(index: usize) -> &'static [metten_engine::sources::Stream] {
     }
 }
 impl SourceHandle {
+    #[cfg(test)]
+    pub fn logged(&self) -> Vec<String> {
+        self.paper.lock().unwrap().logged.clone()
+    }
     pub fn disable(&self, index: usize) -> Result<(), Failure> {
         if index >= 4 {
             return Err(Failure::InvalidRequest);
@@ -1362,6 +1404,7 @@ impl SourceWorker {
             };
             for &stream in streams {
                 self.blocked[stream as usize] = !enabled;
+                self.refused[stream as usize] = false;
                 if let Some(progress) = &self.progress {
                     progress.send_modify(|p| {
                         p.tokens[stream as usize] = Some(self.state.token(stream));
@@ -1470,6 +1513,19 @@ impl SourceView {
                 }
             }
             *pending = Some(loss);
+        });
+    }
+    /// Stops this connection's market streams; refused access stops them on later ones too.
+    fn stop_market_data(&self, error: Failure) {
+        use metten_engine::sources::Unavailable;
+        self.schedule_loss(ScheduleLoss {
+            epoch: None,
+            reason: match error {
+                Failure::Denied => Unavailable::Access,
+                Failure::Capacity => Unavailable::Overflow,
+                _ => Unavailable::InvalidValue,
+            },
+            terminal: true,
         });
     }
     fn stream_epoch_current(&self, stream: metten_engine::sources::Stream) -> bool {
@@ -2100,13 +2156,15 @@ impl SourceWorker {
         }
         if loss.terminal {
             if let Ok(mut paper) = self.paper.lock() {
-                paper.lose(
+                paper.stop_streams(
                     &MARKET_STREAMS,
                     format_args!("Kalshi market data stopped: {}", loss.reason.code()),
                 );
             }
             for stream in MARKET_STREAMS {
                 self.blocked[stream as usize] = true;
+                self.refused[stream as usize] |=
+                    loss.reason == metten_engine::sources::Unavailable::Access;
             }
             if let Some(progress) = &self.progress {
                 progress.send_modify(|p| {
@@ -3083,7 +3141,18 @@ impl Coordinator {
         let mut stop = self.cancellation(provider);
         let base_charge = handle._base_charge.clone();
         self.spawn(provider, async move {
+            // Made by the task itself: a start that a stop refuses has no end to log.
+            let mut end = ProviderEnd {
+                series: transport.series().ticker,
+                provider,
+                why: "cancelled or panicked".into(),
+                #[cfg(test)]
+                paper: paper.clone(),
+            };
             let _base_charge = base_charge;
+            // Failures in a row that the transport does not space out itself.
+            let mut failures = 0;
+            let mut late = false;
             let mut obsolete = None;
             let mut metadata_validated = false;
             let context_for = |view: &Arc<SourceView>| {
@@ -3127,7 +3196,7 @@ impl Coordinator {
                         }
                     };
                     if view.enabled[requirement.source as usize]
-                        && !view.blocked[stream as usize]
+                        && !view.refused[stream as usize]
                         && !streams.contains(&stream)
                     {
                         streams.push(stream)
@@ -3137,13 +3206,26 @@ impl Coordinator {
             };
             loop {
                 if !parent.current(parent.token()) || *stop.borrow() {
-                    return;
+                    return end.stopped(&parent, &stop);
                 }
                 let context = loop {
                     let context = match connection_view(&mut latest, &mut stop).await {
                         Ok(view) => context_for(&view),
-                        Err(_) => return,
+                        Err(Failure::Stopped) => return end.stopped(&parent, &stop),
+                        // The source worker is late, not gone: each try waits up to `SHUTDOWN`.
+                        Err(error) => {
+                            if !std::mem::replace(&mut late, true) {
+                                end.log(format_args!("waiting for a current view ({error:?})"));
+                            }
+                            if error != Failure::Deadline
+                                && pause(&parent, &mut stop, &mut failures).await.is_err()
+                            {
+                                return end.stopped(&parent, &stop);
+                            }
+                            continue;
+                        }
                     };
+                    late = false;
                     let stream = match provider {
                         Provider::Kalshi => metten_engine::sources::Stream::Book,
                         Provider::Coinbase => metten_engine::sources::Stream::Coinbase,
@@ -3152,13 +3234,11 @@ impl Coordinator {
                     if obsolete != Some(context.0[stream as usize]) {
                         break context;
                     }
-                    if bounded(&mut stop, Instant::now() + SHUTDOWN, async {
+                    let changed = bounded(&mut stop, Instant::now() + SHUTDOWN, async {
                         latest.changed().await.map_err(|_| Failure::Stopped)
-                    })
-                    .await
-                    .is_err()
-                    {
-                        return;
+                    });
+                    if changed.await == Err(Failure::Stopped) {
+                        return end.stopped(&parent, &stop);
                     }
                 };
                 let (tokens, _, streams, _) = context;
@@ -3171,11 +3251,11 @@ impl Coordinator {
                     .iter()
                     .any(|s| streams.contains(s))
                 {
-                    return;
+                    return end.because("none of its streams is wanted or allowed");
                 }
                 let session = match parent.session() {
                     Ok(session) => session,
-                    Err(_) => return,
+                    Err(_) => return end.stopped(&parent, &stop),
                 };
                 while controls.receiver.as_mut().unwrap().try_recv().is_ok() {}
                 let material = credential.as_ref().map(|(id, key)| (id.as_str(), key));
@@ -3200,21 +3280,35 @@ impl Coordinator {
                             },
                             None,
                         )));
-                        if matches!(error, Failure::Transport | Failure::Deadline)
-                            && parent.current(parent.token())
-                        {
-                            continue;
-                        } else {
-                            return;
+                        if !parent.current(parent.token()) {
+                            return end.stopped(&parent, &stop);
                         }
+                        if access_failure(error) {
+                            return end.because(format!("not retried: {error:?}"));
+                        }
+                        if !matches!(error, Failure::Transport | Failure::Deadline)
+                            && pause(&parent, &mut stop, &mut failures).await.is_err()
+                        {
+                            return end.stopped(&parent, &stop);
+                        }
+                        continue;
                     }
                 };
-                let fresh = connection_view(&mut latest, &mut stop)
-                    .await
-                    .ok()
-                    .map(|view| context_for(&view));
-                let Some((fresh_tokens, tickers, streams, epoch_utc_ms)) = fresh else {
-                    return;
+                let fresh = connection_view(&mut latest, &mut stop).await;
+                let (fresh_tokens, tickers, streams, epoch_utc_ms) = match fresh {
+                    Ok(view) => context_for(&view),
+                    Err(Failure::Stopped) => return end.stopped(&parent, &stop),
+                    Err(error) => {
+                        end.log(format_args!(
+                            "no current view for it ({error:?}); reconnecting"
+                        ));
+                        drop(connection);
+                        obsolete = None;
+                        if pause(&parent, &mut stop, &mut failures).await.is_err() {
+                            return end.stopped(&parent, &stop);
+                        }
+                        continue;
+                    }
                 };
                 if provider_streams(provider)
                     .iter()
@@ -3269,24 +3363,23 @@ impl Coordinator {
                     Provider::Kraken if streams.contains(&connection_stream) => {
                         commands.push(Control::Kraken { subscribe: true })
                     }
-                    _ => return,
+                    _ => (),
                 }
                 if commands.is_empty() {
-                    return;
+                    return end.because("nothing to subscribe to");
                 }
                 notice.send_replace(Some((
                     tokens[connection_stream as usize],
                     metten_engine::sources::Connection::Open,
                     Some(session.clone()),
                 )));
-                for command in commands {
-                    if outbound.try_send(command).is_err() {
-                        if let Ok(mut paper) = paper.lock() {
-                            paper.lose_provider(provider, "subscribing", Failure::Capacity);
-                        }
-                        session.fail(Failure::Capacity);
-                        return;
+                let opened = Instant::now();
+                if commands.into_iter().any(|c| outbound.try_send(c).is_err()) {
+                    if let Ok(mut paper) = paper.lock() {
+                        paper.lose_provider(provider, "subscribing", Failure::Capacity);
                     }
+                    // Ends the service below at once, with this cause.
+                    session.fail(Failure::Capacity);
                 }
                 let service = transport.serve_tracked(
                     connection,
@@ -3325,20 +3418,100 @@ impl Coordinator {
                     .lock()
                     .ok()
                     .and_then(|cause| *cause)
-                    .or(result.err());
-                if !matches!(reason, Some(Failure::Transport | Failure::Deadline))
-                    || !parent.current(parent.token())
-                {
-                    return;
+                    .or(result.err())
+                    .unwrap_or(Failure::Stopped);
+                if !parent.current(parent.token()) || *stop.borrow() {
+                    return end.stopped(&parent, &stop);
                 }
                 obsolete = Some(tokens[connection_stream as usize]);
                 notice.send_replace(Some((
                     tokens[connection_stream as usize],
-                    metten_engine::sources::Connection::Disconnected,
+                    if reason == Failure::Denied {
+                        metten_engine::sources::Connection::AccessRefused
+                    } else {
+                        metten_engine::sources::Connection::Disconnected
+                    },
                     None,
                 )));
+                if access_failure(reason) {
+                    return end.because(format!("not retried: {reason:?}"));
+                }
+                if opened.elapsed() >= Duration::from_secs(60) {
+                    failures = 0;
+                }
+                if !matches!(reason, Failure::Transport | Failure::Deadline) {
+                    end.log(format_args!("ended ({reason:?}); reconnecting"));
+                    if pause(&parent, &mut stop, &mut failures).await.is_err() {
+                        return end.stopped(&parent, &stop);
+                    }
+                }
             }
         })
+    }
+}
+
+/// Logs why a provider task ended, however it ends; a cancelled or panicked task says so.
+struct ProviderEnd {
+    series: &'static str,
+    provider: Provider,
+    why: std::borrow::Cow<'static, str>,
+    #[cfg(test)]
+    paper: Arc<std::sync::Mutex<Paper>>,
+}
+impl ProviderEnd {
+    fn because(&mut self, why: impl Into<std::borrow::Cow<'static, str>>) {
+        self.why = why.into();
+    }
+    /// Everything that interrupts the task looks the same to it; say which one it was.
+    fn stopped(&mut self, parent: &Fence, stop: &watch::Receiver<bool>) {
+        self.because(if *stop.borrow() || parent.stopped.load(Ordering::SeqCst) {
+            "stop requested"
+        } else if stop.has_changed().is_err() {
+            "its owner is gone"
+        } else {
+            "its source worker ended without a stop request"
+        });
+    }
+    fn log(&self, what: std::fmt::Arguments) {
+        use std::io::Write;
+        let at = utc_now_ms().map_or_else(|_| "an unknown time".into(), utc_text);
+        let (series, provider) = (self.series, self.provider);
+        #[cfg(test)]
+        if let Ok(mut paper) = self.paper.lock() {
+            paper.logged.push(what.to_string());
+        }
+        let _ = writeln!(
+            std::io::stderr(),
+            "{series} {provider:?} connection at {at}: {what}"
+        );
+    }
+}
+impl Drop for ProviderEnd {
+    fn drop(&mut self) {
+        self.log(format_args!("task ended: {}", self.why));
+    }
+}
+/// A failure only a person can clear: asking again with the same key would only repeat it.
+fn access_failure(error: Failure) -> bool {
+    matches!(
+        error,
+        Failure::Denied | Failure::Missing | Failure::InvalidCredential | Failure::Signing
+    )
+}
+/// Waits before the next try: 5 s, doubling to 60 s with each failure in a row. Only a stop is an
+/// error.
+async fn pause(
+    parent: &Fence,
+    stop: &mut watch::Receiver<bool>,
+    failures: &mut u32,
+) -> Result<(), Failure> {
+    let delay = Duration::from_secs((5 << (*failures).min(4)).min(60));
+    *failures += 1;
+    let deadline = Instant::now() + delay + SHUTDOWN;
+    match parent.run(deadline, wait(stop, deadline, delay)).await {
+        Err(Failure::Stopped) => Err(Failure::Stopped),
+        // Past the deadline the process was frozen, not stopped, and the wait is over.
+        _ => Ok(()),
     }
 }
 
@@ -3608,18 +3781,14 @@ async fn run_metadata(
                             | Failure::Stopped),
                         ) => Some(error),
                         Err(error) => {
-                            use metten_engine::sources::Unavailable;
-                            view.schedule_loss(ScheduleLoss {
-                                epoch: None,
-                                reason: match error {
-                                    Failure::Denied => Unavailable::Access,
-                                    Failure::Capacity => Unavailable::Overflow,
-                                    _ => Unavailable::InvalidValue,
-                                },
-                                terminal: true,
-                            });
-                            // Market data has stopped for good; closed holdings still need
-                            // their results, read over HTTP.
+                            // The next session checks the exchange and series again in full.
+                            *metadata_validated = false;
+                            view.stop_market_data(error);
+                            let mut refused = error == Failure::Denied;
+                            let mut pace = Duration::from_secs(5);
+                            let mut probe_at = Instant::now() + pace;
+                            // Market data is stopped on this connection. Closed holdings still need
+                            // their results, read over HTTP, and any other stream stays up.
                             loop {
                                 let view = latest.borrow().clone();
                                 if let Some(view) = view {
@@ -3631,6 +3800,40 @@ async fn run_metadata(
                                     Duration::from_secs(1),
                                 )
                                 .await?;
+                                if refused || Instant::now() < probe_at {
+                                    continue;
+                                }
+                                let view = latest.borrow().clone();
+                                let Some(view) = view else { continue };
+                                let token = view
+                                    .snapshot
+                                    .streams
+                                    .iter()
+                                    .find(|(s, _, _)| *s == Stream::Metadata)
+                                    .unwrap()
+                                    .2;
+                                let now = utc_now_ms()?;
+                                let at = i64::try_from(source_clock.0.elapsed().as_millis())
+                                    .map_err(|_| Failure::Unavailable)?;
+                                let epoch = now.checked_sub(at).ok_or(Failure::Unavailable)?;
+                                match discovery::pair(
+                                    transport, &mut stop, &fence, now, epoch, true, &command, token,
+                                )
+                                .await
+                                {
+                                    // A valid answer, even that no market is open: a new connection
+                                    // starts market data again.
+                                    Ok(_) | Err(Failure::Unavailable) => {
+                                        return Err(Failure::Unavailable);
+                                    }
+                                    Err(Failure::Denied) => {
+                                        refused = true;
+                                        view.stop_market_data(Failure::Denied);
+                                    }
+                                    Err(_) => (),
+                                }
+                                pace = (pace * 2).min(Duration::from_secs(60));
+                                probe_at = Instant::now() + pace;
                             }
                         }
                     };
@@ -5493,5 +5696,382 @@ mod tests {
         assert!(loss.terminal);
         assert_eq!(loss.reason, Unavailable::Access);
         assert_eq!(loss.epoch, Some(123));
+    }
+}
+
+/// Which stopped market streams come back after a drop, and which must not (issue #163).
+#[cfg(test)]
+mod stopped_stream_tests {
+    use super::*;
+    use metten_engine::sources::Stream;
+    use std::sync::Mutex;
+
+    /// Kalshi for one series: its REST reads and its socket, with two markets listed.
+    struct Kalshi {
+        /// The status line every REST read gets; only "200 OK" has a body.
+        rest: Arc<Mutex<&'static str>>,
+        reads: Arc<Mutex<u32>>,
+        /// Each subscribe: (connection, channel).
+        subscribed: Arc<Mutex<Vec<(u32, String)>>>,
+        /// Changing it drops the open connection.
+        drops: watch::Sender<u32>,
+        owner: Coordinator,
+        handle: SourceHandle,
+        peer: tokio::task::JoinHandle<()>,
+    }
+    fn iso(ms: i64) -> String {
+        format!("{}Z", &utc_text(ms)[..19])
+    }
+    fn body(path: &str, start: i64) -> String {
+        let row = |n: i64| {
+            let status = if n == 0 { "active" } else { "initialized" };
+            format!(
+                r#"{{"ticker":"KXBTC15M-{n}","event_ticker":"KXBTC15M-E{n}","open_time":"{}","close_time":"{}","status":"{status}","floor_strike":97000.5}}"#,
+                iso(start + n * 900_000),
+                iso(start + (n + 1) * 900_000)
+            )
+        };
+        if path.ends_with("/exchange/status") {
+            r#"{"exchange_active":true}"#.into()
+        } else if path.contains("/series/") {
+            r#"{"series":{"ticker":"KXBTC15M"}}"#.into()
+        } else if path.contains("/markets?") {
+            format!(r#"{{"markets":[{},{}]}}"#, row(0), row(1))
+        } else {
+            let n = path.rsplit('-').next().unwrap().parse().unwrap();
+            format!(r#"{{"market":{}}}"#, row(n))
+        }
+    }
+    impl Kalshi {
+        /// `first_book` answers the first book subscribe; `ID` in it is that command's id.
+        async fn start(rest: &'static str, brti: bool, first_book: Option<&'static str>) -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let transport = Arc::new(transport::Transport::controlled(
+                listener.local_addr().unwrap(),
+            ));
+            let rest = Arc::new(Mutex::new(rest));
+            let reads = Arc::new(Mutex::new(0));
+            let subscribed = Arc::new(Mutex::new(Vec::new()));
+            let (drops, dropped) = watch::channel(0);
+            let now = utc_now_ms().unwrap();
+            let start = now - now % 1000 - 60_000;
+            let peer = {
+                let (rest, reads, subscribed) = (rest.clone(), reads.clone(), subscribed.clone());
+                tokio::spawn(async move {
+                    let mut connection = 0;
+                    loop {
+                        let (mut socket, _) = listener.accept().await.unwrap();
+                        let mut peek = [0; 4096];
+                        let n = socket.peek(&mut peek).await.unwrap();
+                        let text = String::from_utf8_lossy(&peek[..n]).into_owned();
+                        let path = text.split_whitespace().nth(1).unwrap_or_default();
+                        if path == "/trade-api/ws/v2" {
+                            connection += 1;
+                            let first_book = first_book.filter(|_| connection == 1);
+                            tokio::spawn(serve(
+                                socket,
+                                connection,
+                                first_book,
+                                subscribed.clone(),
+                                dropped.clone(),
+                            ));
+                            continue;
+                        }
+                        let _ = socket.read(&mut peek).await;
+                        *reads.lock().unwrap() += 1;
+                        let status = *rest.lock().unwrap();
+                        let body = if status == "200 OK" {
+                            body(path, start)
+                        } else {
+                            String::new()
+                        };
+                        let reply = format!(
+                            "HTTP/1.1 {status}\r\nLocation: /elsewhere\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(reply.as_bytes()).await;
+                    }
+                })
+            };
+            let mut worker =
+                SourceWorker::prepare_display(transport.memory().clone(), Default::default())
+                    .unwrap();
+            // Market times carry no milliseconds.
+            worker.epoch_utc_ms -= worker.epoch_utc_ms % 1000;
+            let mut owner = Coordinator::new();
+            let mut handle = owner.start_sources(worker).unwrap();
+            handle.enable(0, true).unwrap();
+            if brti {
+                handle.enable(1, true).unwrap();
+            }
+            let key = signing::Key::parse(&super::super::tests::ed_pem()).unwrap();
+            owner
+                .start_provider(
+                    Provider::Kalshi,
+                    transport,
+                    &mut handle,
+                    Some(("synthetic".into(), key)),
+                )
+                .unwrap();
+            Self {
+                rest,
+                reads,
+                subscribed,
+                drops,
+                owner,
+                handle,
+                peer,
+            }
+        }
+        fn drop_connection(&self) {
+            self.drops.send_modify(|n| *n += 1);
+        }
+        fn logged(&self, text: &str) -> bool {
+            self.handle.logged().iter().any(|line| line.contains(text))
+        }
+        /// The last connection that subscribed anything, and whether that included `channel`.
+        fn last(&self, channel: &str) -> (u32, bool) {
+            let subscribed = self.subscribed.lock().unwrap();
+            let last = subscribed.last().map_or(0, |(n, _)| *n);
+            let found = subscribed.iter().any(|(n, c)| *n == last && c == channel);
+            (last, found)
+        }
+        /// The current market is verified and its order book is live.
+        fn book(&self) -> bool {
+            self.handle.latest.borrow().as_ref().is_some_and(|view| {
+                view.stream_current(Stream::Book)
+                    && view.snapshot().is_ok_and(|s| {
+                        s.current_market.as_deref() == Some("KXBTC15M-0")
+                            && s.markets.iter().any(|m| m.verified)
+                            && s.bindings
+                                .iter()
+                                .any(|b| b.requirement.field == "bid" && b.initialized)
+                    })
+            })
+        }
+        async fn until(&self, what: &str, seconds: u64, done: impl Fn(&Self) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(seconds);
+            while !done(self) {
+                assert!(
+                    Instant::now() < deadline,
+                    "{what}: not within {seconds} s; subscribed {:?}, logged {:#?}",
+                    self.subscribed.lock().unwrap(),
+                    self.handle.logged()
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        async fn stop(mut self) {
+            self.owner
+                .shutdown(Instant::now() + SHUTDOWN)
+                .await
+                .unwrap();
+            self.peer.abort();
+        }
+    }
+    async fn serve(
+        socket: tokio::net::TcpStream,
+        connection: u32,
+        mut first_book: Option<&'static str>,
+        subscribed: Arc<Mutex<Vec<(u32, String)>>>,
+        mut dropped: watch::Receiver<u32>,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        dropped.borrow_and_update();
+        let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let mut seq = [0_u64; 5];
+        let mut live = [false; 5];
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            let mut frames = Vec::new();
+            let mut next = |sid: usize| {
+                seq[sid] += 1;
+                seq[sid]
+            };
+            tokio::select! {
+                _ = dropped.changed() => return,
+                _ = tick.tick() => {
+                    if live[4] {
+                        frames.push(format!(r#"{{"type":"event_finalized","sid":4,"seq":{},"msg":{{"event_ticker":"KXOTHER-1","finalized_ts":1}}}}"#, next(4)));
+                    }
+                    if live[3] {
+                        let at = utc_now_ms().unwrap();
+                        frames.push(format!(r#"{{"type":"cfbenchmarks_value","sid":3,"seq":{},"msg":{{"index_id":"BRTI","data":"{{\"id\":\"BRTI\",\"time\":{at},\"value\":\"68000.12\"}}"}}}}"#, next(3)));
+                    }
+                }
+                message = socket.next() => {
+                    let Some(Ok(message)) = message else { return };
+                    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&message.into_data()) else { continue };
+                    let params = &value["params"];
+                    let mut books = params["market_tickers"].clone();
+                    if value["cmd"] == "subscribe" {
+                        let channel = params["channels"][0].as_str().unwrap().to_owned();
+                        let sid = match channel.as_str() {
+                            "orderbook_delta" => 1,
+                            "trade" => 2,
+                            "cfbenchmarks_value" => 3,
+                            _ => 4,
+                        };
+                        subscribed.lock().unwrap().push((connection, channel.clone()));
+                        let refusal = first_book.filter(|_| sid == 1);
+                        if let Some(reply) = refusal {
+                            first_book = None;
+                            if reply.contains("ID") {
+                                let reply = reply.replace("ID", &value["id"].to_string());
+                                let _ = socket.send(Message::Text(reply.into())).await;
+                                continue;
+                            }
+                        }
+                        frames.push(format!(r#"{{"type":"subscribed","msg":{{"sid":{sid},"channel":"{channel}"}}}}"#));
+                        if let Some(reply) = refusal {
+                            frames.push(reply.to_owned());
+                            books = serde_json::Value::Null;
+                        }
+                        if sid != 1 {
+                            books = serde_json::Value::Null;
+                        }
+                        live[sid] = sid != 3;
+                    } else if params["action"] == "indexlist" {
+                        frames.push(format!(r#"{{"type":"cfbenchmarks_value_indexlist","sid":3,"seq":{},"msg":{{"index_ids":["BRTI"]}}}}"#, next(3)));
+                        live[3] = true;
+                    } else if params["sid"] != 1 || params["action"] == "delete_markets" || value["cmd"] == "unsubscribe" {
+                        books = serde_json::Value::Null;
+                    }
+                    for ticker in books.as_array().into_iter().flatten() {
+                        frames.push(format!(r#"{{"type":"orderbook_snapshot","sid":1,"seq":{},"msg":{{"market_ticker":{ticker},"yes_dollars_fp":[["0.36","1"]],"no_dollars_fp":[["0.63","1"]]}}}}"#, next(1)));
+                    }
+                }
+            }
+            for frame in frames {
+                if socket.send(Message::Text(frame.into())).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// A 404 or redirect from REST after a drop, and one more drop while REST is still wrong.
+    async fn unexpected_reply(rest: &'static str, brti: bool) {
+        let what = format!("{rest}, BRTI {brti}");
+        let feed = Kalshi::start("200 OK", brti, None).await;
+        feed.until(&format!("{what}: first book"), 15, Kalshi::book)
+            .await;
+        let healthy = *feed.reads.lock().unwrap();
+        *feed.rest.lock().unwrap() = rest;
+        feed.drop_connection();
+        feed.until(&format!("{what}: a wrong reply"), 15, |f| {
+            *f.reads.lock().unwrap() > healthy
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        feed.drop_connection();
+        feed.until(&format!("{what}: third connection"), 30, |f| {
+            f.last("").0 == 3
+        })
+        .await;
+        // Long enough for a retry that is not paced to show.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let reads = *feed.reads.lock().unwrap();
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(*feed.reads.lock().unwrap() - reads <= 2, "{what}");
+        assert!(!feed.book(), "{what}");
+        *feed.rest.lock().unwrap() = "200 OK";
+        feed.until(&format!("{what}: book again"), 45, Kalshi::book)
+            .await;
+        assert!(feed.last("orderbook_delta").1, "{what}");
+        // BRTI's subscribe follows the book's, so it may still be on its way.
+        feed.until(&format!("{what}: BRTI"), 5, |f| {
+            f.last("cfbenchmarks_value").1 == brti
+        })
+        .await;
+        assert!(feed.last("").0 <= 5, "{what}");
+        assert!(!feed.logged("task ended"), "{what}");
+        assert!(
+            feed.logged("Kalshi market data stopped: invalid_value"),
+            "{what}: the stop was not logged"
+        );
+        feed.stop().await;
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_unexpected_rest_reply_without_brti_does_not_end_market_data() {
+        tokio::join!(
+            unexpected_reply("404 Not Found", false),
+            unexpected_reply("302 Found", false)
+        );
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_unexpected_rest_reply_with_brti_does_not_end_market_data() {
+        tokio::join!(
+            unexpected_reply("404 Not Found", true),
+            unexpected_reply("302 Found", true)
+        );
+    }
+
+    /// Access REST refuses stays refused: no more reads, and no new task or connection for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn refused_rest_access_stays_stopped_after_a_drop() {
+        let mut feed = Kalshi::start("401 Unauthorized", false, None).await;
+        feed.until("stop logged", 15, |f| {
+            f.logged("Kalshi market data stopped: access_refused")
+        })
+        .await;
+        *feed.rest.lock().unwrap() = "200 OK";
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert_eq!(*feed.reads.lock().unwrap(), 1);
+        feed.drop_connection();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while feed.owner.active(Provider::Kalshi) {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(feed.logged("task ended: none of its streams is wanted or allowed"));
+        assert_eq!(feed.last("").0, 1);
+        feed.owner
+            .shutdown(Instant::now() + SHUTDOWN)
+            .await
+            .unwrap();
+        feed.peer.abort();
+    }
+
+    /// The order book alone is stopped on the first connection. Only refused access (code 9)
+    /// keeps it stopped on the next one; each way it stops is logged.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stopped_book_returns_on_the_next_connection_unless_access_was_refused() {
+        async fn case(reply: &'static str, line: &'static str, returns: bool) {
+            let feed = Kalshi::start("200 OK", true, Some(reply)).await;
+            feed.until(line, 15, |f| f.logged(line)).await;
+            // The rest of the connection stays up, and nothing asks for the book again on it.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            assert_eq!(feed.last("trade"), (1, true), "{line}");
+            feed.drop_connection();
+            feed.until(line, 20, |f| f.last("trade") == (2, true)).await;
+            if returns {
+                feed.until(line, 15, Kalshi::book).await;
+            } else {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                assert!(!feed.last("orderbook_delta").1, "{line}");
+            }
+            assert!(!feed.logged("task ended"), "{line}");
+            feed.stop().await;
+        }
+        tokio::join!(
+            case(
+                r#"{"type":"error","id":ID,"msg":{"code":9,"msg":"Authentication required"}}"#,
+                "Kalshi Book subscription refused (code 9)",
+                false
+            ),
+            case(
+                r#"{"type":"error","id":ID,"msg":{"code":5,"msg":"Unknown command"}}"#,
+                "Kalshi Book subscription refused (code 5)",
+                true
+            ),
+            case(
+                r#"{"type":"orderbook_snapshot","sid":1,"seq":1,"msg":{"market_ticker":"KXBTC15M-0","yes_dollars_fp":[["nonsense","1"]]}}"#,
+                "Kalshi Book stream failed: Protocol",
+                true
+            ),
+        );
     }
 }

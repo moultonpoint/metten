@@ -2,7 +2,7 @@ use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::pkcs8::EncodePrivateKey;
 use rsa::pkcs8::LineEnding;
-fn ed_pem() -> String {
+pub(super) fn ed_pem() -> String {
     ed25519_dalek::SigningKey::from_bytes(&[7; 32])
         .to_pkcs8_pem(LineEnding::LF)
         .unwrap()
@@ -4786,4 +4786,342 @@ fn a_new_market_added_before_its_book_request_keeps_the_connection_reading() {
 }
 fn received_messages(transport: &transport::Transport) -> u64 {
     transport.counters(Provider::Kalshi).unwrap()[4]
+}
+
+/// A provider task and its source worker over a controlled peer, reading only BRTI: no market is
+/// current, as while every strategy waits. The test passes each frame on to the worker itself.
+struct Dropping {
+    owner: Coordinator,
+    handle: SourceHandle,
+    transport: Arc<transport::Transport>,
+    frames: mpsc::Receiver<Intake>,
+    worker: mpsc::Sender<Intake>,
+    drop_first: Option<tokio::sync::oneshot::Sender<()>>,
+    peer: tokio::task::JoinHandle<()>,
+}
+impl Dropping {
+    /// The first connection ends when `drop_first` is sent; later ones stay up.
+    async fn start() -> Self {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let transport = Arc::new(transport::Transport::controlled(
+            listener.local_addr().unwrap(),
+        ));
+        let (drop_first, dropped) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let mut dropped = Some(dropped);
+            let mut held = Vec::new();
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+                // The BRTI subscribe, then the index list the worker asks for once it is accepted.
+                for reply in [
+                    r#"{"type":"subscribed","msg":{"sid":3,"channel":"cfbenchmarks_value"}}"#
+                        .to_owned(),
+                    brti_index_list(1, true),
+                ] {
+                    socket.next().await.unwrap().unwrap();
+                    socket.send(Message::Text(reply.into())).await.unwrap();
+                }
+                match dropped.take() {
+                    Some(dropped) => dropped.await.unwrap(),
+                    None => held.push(socket),
+                }
+            }
+        });
+        let worker =
+            SourceWorker::prepare_display(transport.memory().clone(), Default::default()).unwrap();
+        let mut owner = Coordinator::new();
+        let mut handle = owner.start_sources(worker).unwrap();
+        handle.enable(1, true).unwrap();
+        let (tap, frames) = intake();
+        let worker = std::mem::replace(&mut handle.intake, tap);
+        owner
+            .start_provider(
+                Provider::Kalshi,
+                transport.clone(),
+                &mut handle,
+                Some(("synthetic".into(), signing::Key::parse(&ed_pem()).unwrap())),
+            )
+            .unwrap();
+        Self {
+            owner,
+            handle,
+            transport,
+            frames,
+            worker,
+            drop_first: Some(drop_first),
+            peer,
+        }
+    }
+    async fn frame(&mut self) -> Intake {
+        tokio::time::timeout(Duration::from_secs(20), self.frames.recv())
+            .await
+            .expect("no Kalshi connection: the provider task gave up without a word")
+            .unwrap()
+    }
+    /// Drops the first connection while the worker is part-way through its last frame. The worker
+    /// finishes that frame `stall` after the drop; with `first`, before the provider task has
+    /// looked at why its session ended.
+    async fn drop_mid_frame(&mut self, stall: Duration, first: bool) {
+        let accepted = self.frame().await;
+        self.worker.send(accepted).await.unwrap();
+        let item = self.frame().await;
+        let progress = item.progress.clone().unwrap();
+        let retry = item.retry.clone().unwrap();
+        let fence = item.fence.clone();
+        let (worker, drop_first) = (self.worker.clone(), self.drop_first.take().unwrap());
+        tokio::task::spawn_blocking(move || {
+            // Let the provider task go back to waiting on its socket.
+            std::thread::sleep(Duration::from_millis(100));
+            // The worker takes `progress` after it finds the frame current and before it decodes.
+            let decoding = progress.borrow();
+            // The provider task takes `retry` after it revokes the session and before it reads
+            // the session's cause.
+            let ending = first.then(|| retry.lock().unwrap());
+            assert!(worker.try_send(item).is_ok());
+            std::thread::sleep(Duration::from_millis(100));
+            drop_first.send(()).unwrap();
+            let deadline = std::time::Instant::now() + SHUTDOWN;
+            while fence.current(fence.token()) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the drop was not seen"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(stall);
+            drop(decoding);
+            std::thread::sleep(Duration::from_millis(200));
+            drop(ending);
+        })
+        .await
+        .unwrap();
+    }
+    /// The second connection is up, its frames are taken, and the task still answers a stop.
+    async fn reconnects_and_stops(mut self) {
+        for _ in 0..2 {
+            let item = self.frame().await;
+            self.worker.send(item).await.unwrap();
+        }
+        tokio::time::timeout(SHUTDOWN, async {
+            loop {
+                let view = self.handle.latest.borrow_and_update().clone().unwrap();
+                if view.wire_snapshot(0)["sources"][1]["connection"] == "open" {
+                    break;
+                }
+                self.handle.latest.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("the new connection was not published as open");
+        assert!(self.owner.active(Provider::Kalshi));
+        assert_eq!(self.transport.attempts(Provider::Kalshi).unwrap()[1], 2);
+        let asked = Instant::now();
+        self.owner
+            .shutdown(Instant::now() + SHUTDOWN)
+            .await
+            .unwrap();
+        assert!(asked.elapsed() < Duration::from_secs(1));
+        self.peer.abort();
+    }
+}
+
+/// Issue #163: a connection dropped while the worker decoded its last frame. The worker's
+/// "stopped" for that frame is not a stop request and must not end the provider task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drop_during_a_frame_reconnects() {
+    let mut feed = Dropping::start().await;
+    feed.drop_mid_frame(Duration::ZERO, true).await;
+    feed.reconnects_and_stops().await;
+}
+
+/// Issue #163: no newer view for longer than `SHUTDOWN` after a drop must not end the task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drop_reconnects_after_the_worker_is_late_with_a_new_view() {
+    let mut feed = Dropping::start().await;
+    feed.drop_mid_frame(SHUTDOWN + Duration::from_secs(2), false)
+        .await;
+    feed.reconnects_and_stops().await;
+}
+
+/// A peer that answers every handshake with `status`, and one series' Kalshi task over it.
+async fn refusing(
+    status: &'static str,
+    credential: Option<(String, signing::Key)>,
+) -> (Coordinator, SourceHandle, Arc<transport::Transport>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let transport = Arc::new(transport::Transport::controlled(
+        listener.local_addr().unwrap(),
+    ));
+    drop(tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 4096]).await;
+            let reply =
+                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    }));
+    let worker =
+        SourceWorker::prepare_display(transport.memory().clone(), Default::default()).unwrap();
+    let mut owner = Coordinator::new();
+    let mut handle = owner.start_sources(worker).unwrap();
+    handle.enable(1, true).unwrap();
+    owner
+        .start_provider(Provider::Kalshi, transport.clone(), &mut handle, credential)
+        .unwrap();
+    (owner, handle, transport)
+}
+
+/// Refused access and missing or bad credentials end the task after one try and stay ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_access_and_bad_credentials_end_the_task_without_a_retry() {
+    let key = || signing::Key::parse(&ed_pem()).unwrap();
+    for (credential, attempts, shown, why) in [
+        (
+            Some(("synthetic".to_owned(), key())),
+            1,
+            "access_refused",
+            "Denied",
+        ),
+        (
+            Some(("bad id\n".to_owned(), key())),
+            0,
+            "disconnected",
+            "InvalidCredential",
+        ),
+        (None, 0, "missing_credentials", "Missing"),
+    ] {
+        let (mut owner, handle, transport) = refusing("401 Unauthorized", credential).await;
+        // Longer than the first retry's wait.
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        assert!(!owner.active(Provider::Kalshi), "{shown}");
+        assert_eq!(
+            handle.logged(),
+            [format!("task ended: not retried: {why}")],
+            "{shown}"
+        );
+        assert_eq!(
+            transport.attempts(Provider::Kalshi).unwrap()[1],
+            attempts,
+            "{shown}"
+        );
+        let view = handle.latest.borrow().clone().unwrap();
+        assert_eq!(view.wire_snapshot(0)["sources"][1]["connection"], shown);
+        owner.shutdown(Instant::now() + SHUTDOWN).await.unwrap();
+    }
+}
+
+/// A handshake that fails for another reason is tried again, spaced out: never a tight loop. A
+/// stop ends that wait at once and leaves another series' connection alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unexpected_handshake_failure_is_retried_slowly_and_stops_promptly() {
+    let credential = Some(("synthetic".into(), signing::Key::parse(&ed_pem()).unwrap()));
+    let mut other = Dropping::start().await;
+    for _ in 0..2 {
+        let item = other.frame().await;
+        other.worker.send(item).await.unwrap();
+    }
+    let (mut owner, _handle, transport) = refusing("400 Bad Request", credential).await;
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert!(
+        owner.active(Provider::Kalshi),
+        "one odd reply ended the task"
+    );
+    // At 0 s and 5 s; the next is due at 15 s.
+    assert_eq!(transport.attempts(Provider::Kalshi).unwrap()[1], 2);
+    let asked = Instant::now();
+    owner
+        .stop_provider(Provider::Kalshi, Instant::now() + SHUTDOWN)
+        .await
+        .unwrap();
+    assert!(asked.elapsed() < Duration::from_secs(1));
+    owner.shutdown(Instant::now() + SHUTDOWN).await.unwrap();
+    assert!(other.owner.active(Provider::Kalshi));
+    other
+        .owner
+        .shutdown(Instant::now() + SHUTDOWN)
+        .await
+        .unwrap();
+    other.peer.abort();
+}
+
+/// A process frozen well past the end of a retry wait (`SIGSTOP`, a starved host) has not been
+/// asked to stop: the task tries again. This runtime has one thread, so blocking it is the freeze.
+#[tokio::test]
+async fn a_freeze_during_the_retry_wait_does_not_end_the_task() {
+    let credential = Some(("synthetic".into(), signing::Key::parse(&ed_pem()).unwrap()));
+    let (mut owner, handle, transport) = refusing("400 Bad Request", credential).await;
+    let attempts = || transport.attempts(Provider::Kalshi).unwrap()[1];
+    while attempts() == 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The first wait is 5 s.
+    std::thread::sleep(Duration::from_secs(14));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(handle.logged(), Vec::<String>::new());
+    assert!(owner.active(Provider::Kalshi));
+    assert_eq!(attempts(), 2);
+    owner.shutdown(Instant::now() + SHUTDOWN).await.unwrap();
+    assert_eq!(handle.logged(), ["task ended: stop requested"]);
+}
+
+/// A provider task that ends because its series' source worker is gone says so. Every kind of
+/// requested stop is logged as one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dead_source_worker_is_not_logged_as_a_requested_stop() {
+    #[derive(Debug, PartialEq)]
+    enum End {
+        WorkerDies,
+        StopProvider,
+        Shutdown,
+        Revocation,
+    }
+    for end in [
+        End::WorkerDies,
+        End::StopProvider,
+        End::Shutdown,
+        End::Revocation,
+    ] {
+        let mut feed = Dropping::start().await;
+        for _ in 0..2 {
+            let item = feed.frame().await;
+            feed.worker.send(item).await.unwrap();
+        }
+        let deadline = Instant::now() + SHUTDOWN;
+        match end {
+            // An epoch no clock can have ends the worker thread with an error.
+            End::WorkerDies => drop(feed.handle.schedule.send_replace(Some(ScheduleLoss {
+                epoch: Some(i64::MIN),
+                reason: metten_engine::sources::Unavailable::MetadataChanged,
+                terminal: false,
+            }))),
+            End::StopProvider => feed
+                .owner
+                .stop_provider(Provider::Kalshi, deadline)
+                .await
+                .unwrap(),
+            End::Shutdown => feed.owner.shutdown(deadline).await.unwrap(),
+            End::Revocation => feed.owner.revocation().revoke(),
+        }
+        while feed.owner.active(Provider::Kalshi) {
+            assert!(Instant::now() < deadline, "{end:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let why = if end == End::WorkerDies {
+            "task ended: its source worker ended without a stop request"
+        } else {
+            "task ended: stop requested"
+        };
+        assert_eq!(feed.handle.logged().last().unwrap(), why, "{end:?}");
+        feed.owner
+            .shutdown(Instant::now() + SHUTDOWN)
+            .await
+            .unwrap();
+        feed.peer.abort();
+    }
 }

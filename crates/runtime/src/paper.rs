@@ -2614,9 +2614,9 @@ pub fn paper_run_with_stop(
 /// Asks for stopped run `run_id`'s pending results as the window's Check remaining outcomes does,
 /// until `run` (its summary) holds none, `limit` passes or the `interrupt` file appears; then,
 /// what it was waiting on.
-/// Results are read by Kalshi's source task, which ends for good on a failure other than a
-/// dropped connection; while Kalshi is down the wait connects it again, as the window's Connect
-/// does (that restarts only a task that has ended).
+/// Results are read by Kalshi's source task, which reconnects by itself but ends for good when
+/// access is refused; while Kalshi is down the wait connects it again, as the window's Connect does
+/// (that restarts only a task that has ended).
 fn settle(
     run_id: i64,
     run: &mut Value,

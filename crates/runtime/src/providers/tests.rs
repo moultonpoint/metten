@@ -2,7 +2,7 @@ use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::pkcs8::EncodePrivateKey;
 use rsa::pkcs8::LineEnding;
-fn ed_pem() -> String {
+pub(super) fn ed_pem() -> String {
     ed25519_dalek::SigningKey::from_bytes(&[7; 32])
         .to_pkcs8_pem(LineEnding::LF)
         .unwrap()
@@ -4980,15 +4980,30 @@ async fn refusing(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refused_access_and_bad_credentials_end_the_task_without_a_retry() {
     let key = || signing::Key::parse(&ed_pem()).unwrap();
-    for (credential, attempts, shown) in [
-        (Some(("synthetic".to_owned(), key())), 1, "access_refused"),
-        (Some(("bad id\n".to_owned(), key())), 0, "disconnected"),
-        (None, 0, "missing_credentials"),
+    for (credential, attempts, shown, why) in [
+        (
+            Some(("synthetic".to_owned(), key())),
+            1,
+            "access_refused",
+            "Denied",
+        ),
+        (
+            Some(("bad id\n".to_owned(), key())),
+            0,
+            "disconnected",
+            "InvalidCredential",
+        ),
+        (None, 0, "missing_credentials", "Missing"),
     ] {
         let (mut owner, handle, transport) = refusing("401 Unauthorized", credential).await;
         // Longer than the first retry's wait.
         tokio::time::sleep(Duration::from_secs(7)).await;
         assert!(!owner.active(Provider::Kalshi), "{shown}");
+        assert_eq!(
+            handle.logged(),
+            [format!("task ended: not retried: {why}")],
+            "{shown}"
+        );
         assert_eq!(
             transport.attempts(Provider::Kalshi).unwrap()[1],
             attempts,
@@ -5032,4 +5047,81 @@ async fn an_unexpected_handshake_failure_is_retried_slowly_and_stops_promptly() 
         .await
         .unwrap();
     other.peer.abort();
+}
+
+/// A process frozen well past the end of a retry wait (`SIGSTOP`, a starved host) has not been
+/// asked to stop: the task tries again. This runtime has one thread, so blocking it is the freeze.
+#[tokio::test]
+async fn a_freeze_during_the_retry_wait_does_not_end_the_task() {
+    let credential = Some(("synthetic".into(), signing::Key::parse(&ed_pem()).unwrap()));
+    let (mut owner, handle, transport) = refusing("400 Bad Request", credential).await;
+    let attempts = || transport.attempts(Provider::Kalshi).unwrap()[1];
+    while attempts() == 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The first wait is 5 s.
+    std::thread::sleep(Duration::from_secs(14));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(handle.logged(), Vec::<String>::new());
+    assert!(owner.active(Provider::Kalshi));
+    assert_eq!(attempts(), 2);
+    owner.shutdown(Instant::now() + SHUTDOWN).await.unwrap();
+    assert_eq!(handle.logged(), ["task ended: stop requested"]);
+}
+
+/// A provider task that ends because its series' source worker is gone says so. Every kind of
+/// requested stop is logged as one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dead_source_worker_is_not_logged_as_a_requested_stop() {
+    #[derive(Debug, PartialEq)]
+    enum End {
+        WorkerDies,
+        StopProvider,
+        Shutdown,
+        Revocation,
+    }
+    for end in [
+        End::WorkerDies,
+        End::StopProvider,
+        End::Shutdown,
+        End::Revocation,
+    ] {
+        let mut feed = Dropping::start().await;
+        for _ in 0..2 {
+            let item = feed.frame().await;
+            feed.worker.send(item).await.unwrap();
+        }
+        let deadline = Instant::now() + SHUTDOWN;
+        match end {
+            // An epoch no clock can have ends the worker thread with an error.
+            End::WorkerDies => drop(feed.handle.schedule.send_replace(Some(ScheduleLoss {
+                epoch: Some(i64::MIN),
+                reason: metten_engine::sources::Unavailable::MetadataChanged,
+                terminal: false,
+            }))),
+            End::StopProvider => feed
+                .owner
+                .stop_provider(Provider::Kalshi, deadline)
+                .await
+                .unwrap(),
+            End::Shutdown => feed.owner.shutdown(deadline).await.unwrap(),
+            End::Revocation => feed.owner.revocation().revoke(),
+        }
+        while feed.owner.active(Provider::Kalshi) {
+            assert!(Instant::now() < deadline, "{end:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let why = if end == End::WorkerDies {
+            "task ended: its source worker ended without a stop request"
+        } else {
+            "task ended: stop requested"
+        };
+        assert_eq!(feed.handle.logged().last().unwrap(), why, "{end:?}");
+        feed.owner
+            .shutdown(Instant::now() + SHUTDOWN)
+            .await
+            .unwrap();
+        feed.peer.abort();
+    }
 }

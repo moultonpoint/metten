@@ -2,7 +2,7 @@ use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::pkcs8::EncodePrivateKey;
 use rsa::pkcs8::LineEnding;
-pub(super) fn ed_pem() -> String {
+pub(crate) fn ed_pem() -> String {
     ed25519_dalek::SigningKey::from_bytes(&[7; 32])
         .to_pkcs8_pem(LineEnding::LF)
         .unwrap()

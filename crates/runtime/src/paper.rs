@@ -1920,7 +1920,9 @@ impl Driver {
         self.summary = reply.summary;
         self.virtual_ms = at;
         #[cfg(test)]
-        self.log.push(input);
+        if !crate::bench::decided(&input) {
+            self.log.push(input);
+        }
         Ok(())
     }
     /// Calls the engine, waiting out a briefly busy paper owner (another job in flight).

@@ -9,7 +9,7 @@ pub mod memory;
 pub mod signing;
 mod source;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 pub mod transport;
 #[cfg(test)]
 pub use source::PAPER_BOOK_CHANGES;

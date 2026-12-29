@@ -3,6 +3,8 @@
 
 pub mod arena;
 pub mod backup;
+#[cfg(test)]
+mod bench;
 pub mod http;
 pub mod ledger;
 pub mod paper;

@@ -12,8 +12,88 @@ pub(crate) struct Recorder {
     /// deferred, cleared once none remains, so most inputs skip the scan for them.
     deferred: std::cell::Cell<bool>,
     journal: Option<Journal>,
+    reads: Reads,
     #[cfg(test)]
     pub(crate) fail_next_paper_latest: std::cell::Cell<bool>,
+}
+
+type Unconfirmed = Vec<(i64, Leg, i64, String)>;
+type Objective = (u64, Option<crate::strategy::Side>, bool, bool);
+type Unsettled = Vec<(String, String, i64)>;
+/// What every paper input asks the workspace, kept until a row changes: most inputs change none,
+/// and asking SQLite again took most of the arena's CPU (issue #162).
+#[derive(Default)]
+struct Reads {
+    input: Read<i64, InputRow>,
+    latest: Read<(), Option<i64>>,
+    summary: Read<i64, SavedSummary>,
+    completion: Read<i64, Option<String>>,
+    unconfirmed: Read<Option<i64>, Unconfirmed>,
+    objective: Read<(i64, String), Objective>,
+    unsettled: Read<(i64, Option<String>), Unsettled>,
+}
+/// One query's last answer, with its key and the workspace's `Changes` when it was read.
+struct Read<K, T>(std::cell::RefCell<Option<(Changes, K, T)>>);
+/// The rows this connection has written and, for the debug check below only, SQLite's count of
+/// other connections' commits: some tests edit a running workspace, which nothing else does.
+type Changes = (u64, i64);
+impl<K, T> Default for Read<K, T> {
+    fn default() -> Self {
+        Self(std::cell::RefCell::new(None))
+    }
+}
+impl<K: PartialEq, T: Clone + PartialEq + std::fmt::Debug> Read<K, T> {
+    /// The answer to `key`, asked again unless no row changed since and it is still `current`.
+    fn get(
+        &self,
+        changes: Option<Changes>,
+        key: K,
+        current: impl FnOnce(&T) -> bool,
+        ask: impl FnOnce(&K) -> Result<T, crate::paper::Failure>,
+    ) -> Result<T, crate::paper::Failure> {
+        let mut kept = self.0.borrow_mut();
+        if let Some((read_at, old, answer)) = &*kept
+            && changes.is_some_and(|now| now.0 == read_at.0)
+            && *old == key
+            && current(answer)
+        {
+            // Every debug build and test asks again: a kept answer must be what SQLite says now.
+            #[cfg(debug_assertions)]
+            if changes == Some(*read_at)
+                && let Ok(now) = ask(&key)
+            {
+                assert_eq!(*answer, now, "a kept workspace read went stale");
+            }
+            return Ok(answer.clone());
+        }
+        let answer = ask(&key)?;
+        *kept = changes.map(|changes| (changes, key, answer.clone()));
+        Ok(answer)
+    }
+}
+/// The saved row a new input is checked against.
+#[derive(Clone, Debug, PartialEq)]
+struct InputRow {
+    state: String,
+    completed: i64,
+    receipt: Option<String>,
+    pending: Option<i64>,
+    frontier: i64,
+    evaluated: i64,
+}
+/// A run's summary as saved, and the UTC times it answers for without a row changing: its day's
+/// result and its open market's risk block also depend on the clock.
+#[derive(Clone, Debug)]
+struct SavedSummary {
+    summary: crate::paper::RunSummary,
+    risk_block: Option<String>,
+    utc: std::ops::Range<i64>,
+}
+impl PartialEq for SavedSummary {
+    /// The same answer, whenever it was read.
+    fn eq(&self, other: &Self) -> bool {
+        (&self.summary, &self.risk_block) == (&other.summary, &other.risk_block)
+    }
 }
 
 /// A paper run's input record, held in memory between writes (issue #99 decision 2): the
@@ -114,6 +194,25 @@ pub(crate) fn copy_database(from: &Path, to: &Path) -> Result<(), String> {
 }
 
 impl Recorder {
+    /// Counts every row this connection wrote, also in a write later undone. Nothing else writes
+    /// what `Reads` keeps while this recorder holds the workspace; one that does not hold it
+    /// (a read-only view of a running workspace) keeps nothing, nor does one inside a write.
+    fn changes(&self) -> Option<Changes> {
+        ((self._lock.is_some() || self.ephemeral) && self.connection.is_autocommit())
+            .then(|| (self.connection.total_changes(), self.others()))
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn others(&self) -> i64 {
+        0
+    }
+    #[cfg(debug_assertions)]
+    fn others(&self) -> i64 {
+        (self.connection)
+            .query_row_cached("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap_or(-1)
+    }
+
     pub(crate) fn open(path: &Path) -> Result<(Self, WriterSettings), String> {
         let lock = WorkspaceLock::acquire(path)?;
         let connection = Connection::open(path).map_err(|e| e.to_string())?;
@@ -170,6 +269,7 @@ impl Recorder {
                 ephemeral: false,
                 deferred: std::cell::Cell::new(true),
                 journal: None,
+                reads: Reads::default(),
                 #[cfg(test)]
                 fail_next_paper_latest: std::cell::Cell::new(false),
             },
@@ -224,6 +324,7 @@ impl Recorder {
                 ephemeral: true,
                 deferred: std::cell::Cell::new(true),
                 journal: None,
+                reads: Reads::default(),
                 #[cfg(test)]
                 fail_next_paper_latest: std::cell::Cell::new(false),
             },
@@ -261,6 +362,7 @@ impl Recorder {
             ephemeral: false,
             deferred: std::cell::Cell::new(false),
             journal: None,
+            reads: Reads::default(),
             #[cfg(test)]
             fail_next_paper_latest: std::cell::Cell::new(false),
         })
@@ -1118,31 +1220,61 @@ impl Recorder {
         &self,
         run_id: i64,
     ) -> Result<crate::paper::RunSummary, crate::paper::Failure> {
-        self.connection.query_row_cached("SELECT run_id,strategy_version_id,revision,control_state,cash,reserved,virtual_frontier_ms,last_evaluated_through_ms,completed_ordinal,pending_ordinal,error_code,quantity,minimum_price,maximum_price,starting_balance,fee_model,simulation_model,scenario_revision,go_utc_ms,(SELECT coalesce(sum(evidence_revision),0) FROM paper_markets m WHERE m.run_id=paper_runs.run_id)+(SELECT count(*) FROM paper_attempts a WHERE a.run_id=paper_runs.run_id)+(SELECT count(*) FROM paper_exits x WHERE x.run_id=paper_runs.run_id)+(SELECT count(*) FROM paper_settlements s WHERE s.run_id=paper_runs.run_id),start_uuid,EXISTS(SELECT 1 FROM paper_attempts a LEFT JOIN paper_settlements s USING(run_id,paper_market_id) WHERE a.run_id=paper_runs.run_id AND a.state IN ('full','partial') AND s.settlement_id IS NULL AND NOT EXISTS(SELECT 1 FROM paper_exits x WHERE x.paper_market_id=a.paper_market_id AND x.state='full')),auto_transition,(SELECT source_market_id FROM paper_markets WHERE paper_market_id=transition_market_id) FROM paper_runs WHERE run_id=?1",[run_id],|r|Ok(crate::paper::RunSummary {
-            run_id:r.get::<_,i64>(0)?.to_string(),strategy_version_id:r.get::<_,i64>(1)?.to_string(),revision:r.get::<_,i64>(2)?.to_string(),control_state:r.get(3)?,cash:r.get::<_,i64>(4)?.to_string(),reserved:r.get::<_,i64>(5)?.to_string(),virtual_frontier_ms:r.get::<_,i64>(6)?.to_string(),last_evaluated_through_ms:r.get::<_,i64>(7)?.to_string(),completed_ordinal:r.get::<_,i64>(8)?.to_string(),pending_ordinal:r.get::<_,Option<i64>>(9)?.map(|n|n.to_string()),error_code:r.get(10)?,quantity:r.get::<_,i64>(11)?.to_string(),minimum_price:crate::paper::contract_cents(r.get::<_,i64>(12)?),maximum_price:crate::paper::contract_cents(r.get::<_,i64>(13)?),starting_balance:r.get::<_,i64>(14)?.to_string(),fee_model:r.get(15)?,simulation_model:r.get(16)?,scenario_revision:r.get(17)?,go_utc_ms:r.get::<_,i64>(18)?.to_string(),history_revision:r.get::<_,i64>(19)?.to_string(),start_uuid:r.get(20)?,pending_holdings:r.get(21)?,recovery:None,daily_risk:None,current_risk_block:None,auto_transition:r.get(22)?,transition_market:r.get(23)?
-        })).map_err(paper_storage).and_then(|mut summary| {
-            summary.recovery = self.paper_recovery(run_id, None)?;
-            if let Some(j) = self.journal.as_ref().filter(|j| j.run == run_id) {
-                summary.completed_ordinal = j.ordinal.to_string();
-                summary.pending_ordinal = j.pending.as_ref().map(|p| p.0.to_string());
-                summary.last_evaluated_through_ms = j.evaluated.to_string();
-                if summary.virtual_frontier_ms.parse::<i64>().is_ok_and(|db| db < j.frontier) {
-                    summary.virtual_frontier_ms = j.frontier.to_string();
-                }
-            }
-            let utc = summary.go_utc_ms.parse::<i64>().ok().zip(summary.virtual_frontier_ms.parse::<i64>().ok())
+        let journal = self.journal.as_ref().filter(|j| j.run == run_id);
+        let utc = |summary: &crate::paper::RunSummary| {
+            let saved = summary.virtual_frontier_ms.parse::<i64>().ok();
+            let at = journal.map_or(saved, |j| saved.map(|db| db.max(j.frontier)));
+            (summary.go_utc_ms.parse::<i64>().ok())
+                .zip(at)
                 .and_then(|(go, at)| go.checked_add(at))
-                .ok_or_else(|| crate::paper::Failure::new("range"))?;
-            if summary.control_state == "active" {
-                summary.current_risk_block = self.connection.query_row_cached(
-                "SELECT json_extract(summary,'$.current_risk_block') FROM paper_markets
-                 WHERE run_id=?1 AND participated=1 AND open_utc_ms<=?2 AND close_utc_ms>?2",
-                params![run_id, utc], |row| row.get::<_,Option<String>>(0),
+        };
+        let kept = self.reads.summary.get(
+            self.changes(),
+            run_id,
+            |kept| utc(&kept.summary).is_some_and(|utc| kept.utc.contains(&utc)),
+            |&run| {
+                let mut summary = self.connection.query_row_cached("SELECT run_id,strategy_version_id,revision,control_state,cash,reserved,virtual_frontier_ms,last_evaluated_through_ms,completed_ordinal,pending_ordinal,error_code,quantity,minimum_price,maximum_price,starting_balance,fee_model,simulation_model,scenario_revision,go_utc_ms,(SELECT coalesce(sum(evidence_revision),0) FROM paper_markets m WHERE m.run_id=paper_runs.run_id)+(SELECT count(*) FROM paper_attempts a WHERE a.run_id=paper_runs.run_id)+(SELECT count(*) FROM paper_exits x WHERE x.run_id=paper_runs.run_id)+(SELECT count(*) FROM paper_settlements s WHERE s.run_id=paper_runs.run_id),start_uuid,EXISTS(SELECT 1 FROM paper_attempts a LEFT JOIN paper_settlements s USING(run_id,paper_market_id) WHERE a.run_id=paper_runs.run_id AND a.state IN ('full','partial') AND s.settlement_id IS NULL AND NOT EXISTS(SELECT 1 FROM paper_exits x WHERE x.paper_market_id=a.paper_market_id AND x.state='full')),auto_transition,(SELECT source_market_id FROM paper_markets WHERE paper_market_id=transition_market_id) FROM paper_runs WHERE run_id=?1",[run],|r|Ok(crate::paper::RunSummary {
+            run_id:r.get::<_,i64>(0)?.to_string(),strategy_version_id:r.get::<_,i64>(1)?.to_string(),revision:r.get::<_,i64>(2)?.to_string(),control_state:r.get(3)?,cash:r.get::<_,i64>(4)?.to_string(),reserved:r.get::<_,i64>(5)?.to_string(),virtual_frontier_ms:r.get::<_,i64>(6)?.to_string(),last_evaluated_through_ms:r.get::<_,i64>(7)?.to_string(),completed_ordinal:r.get::<_,i64>(8)?.to_string(),pending_ordinal:r.get::<_,Option<i64>>(9)?.map(|n|n.to_string()),error_code:r.get(10)?,quantity:r.get::<_,i64>(11)?.to_string(),minimum_price:crate::paper::contract_cents(r.get::<_,i64>(12)?),maximum_price:crate::paper::contract_cents(r.get::<_,i64>(13)?),starting_balance:r.get::<_,i64>(14)?.to_string(),fee_model:r.get(15)?,simulation_model:r.get(16)?,scenario_revision:r.get(17)?,go_utc_ms:r.get::<_,i64>(18)?.to_string(),history_revision:r.get::<_,i64>(19)?.to_string(),start_uuid:r.get(20)?,pending_holdings:r.get(21)?,recovery:None,daily_risk:None,current_risk_block:None,auto_transition:r.get(22)?,transition_market:r.get(23)?
+        })).map_err(paper_storage)?;
+                summary.recovery = self.paper_recovery(run, None)?;
+                let utc = utc(&summary).ok_or_else(|| crate::paper::Failure::new("range"))?;
+                let risk_block = self.connection.query_row_cached(
+                    "SELECT json_extract(summary,'$.current_risk_block') FROM paper_markets
+                     WHERE run_id=?1 AND participated=1 AND open_utc_ms<=?2 AND close_utc_ms>?2",
+                    params![run, utc], |row| row.get::<_,Option<String>>(0),
                 ).optional().map_err(paper_storage)?.flatten();
+                let next: Option<i64> = self.connection.query_row_cached(
+                    "SELECT min(CASE WHEN open_utc_ms>?2 THEN open_utc_ms ELSE close_utc_ms END)
+                     FROM paper_markets WHERE run_id=?1 AND close_utc_ms>?2",
+                    params![run, utc], |row| row.get(0),
+                ).map_err(paper_storage)?;
+                let day = utc.div_euclid(86_400_000);
+                summary.daily_risk = self.daily_risk(run, day)?;
+                let tomorrow = (day + 1).saturating_mul(86_400_000);
+                Ok(SavedSummary {
+                    summary,
+                    risk_block,
+                    utc: utc..next.map_or(tomorrow, |next| next.min(tomorrow)),
+                })
+            },
+        )?;
+        let mut summary = kept.summary;
+        if summary.control_state == "active" {
+            summary.current_risk_block = kept.risk_block;
+        }
+        if let Some(j) = journal {
+            summary.completed_ordinal = j.ordinal.to_string();
+            summary.pending_ordinal = j.pending.as_ref().map(|p| p.0.to_string());
+            summary.last_evaluated_through_ms = j.evaluated.to_string();
+            if summary
+                .virtual_frontier_ms
+                .parse::<i64>()
+                .is_ok_and(|db| db < j.frontier)
+            {
+                summary.virtual_frontier_ms = j.frontier.to_string();
             }
-            summary.daily_risk = self.daily_risk(run_id, utc.div_euclid(86_400_000))?;
-            Ok(summary)
-        })
+        }
+        Ok(summary)
     }
 
     /// The latest interrupted or unconfirmed attempt of a run (or one market): what is being
@@ -1297,6 +1429,14 @@ impl Recorder {
         tx.commit().map_err(paper_storage)
     }
 
+    fn input_row(&self, run: i64) -> Result<InputRow, crate::paper::Failure> {
+        self.reads.input.get(self.changes(), run, |_| true, |run| {
+            self.connection.query_row_cached("SELECT control_state,completed_ordinal,completed_receipt,pending_ordinal,virtual_frontier_ms,last_evaluated_through_ms FROM paper_runs WHERE run_id=?1",[run],|r|Ok(InputRow {
+                state:r.get(0)?,completed:r.get(1)?,receipt:r.get(2)?,pending:r.get(3)?,frontier:r.get(4)?,evaluated:r.get(5)?
+            })).map_err(paper_storage)
+        })
+    }
+
     /// Opens an input's receipt; `Ok(true)` means the identical input already completed. A
     /// journaled (paper) input is checked against the record in memory and writes nothing.
     pub(crate) fn paper_begin_input(
@@ -1311,8 +1451,14 @@ impl Recorder {
         if ordinal <= 0 || receipt.len() > 65536 {
             return Err(Failure::new("range"));
         }
-        let tx = self.connection.transaction().map_err(paper_storage)?;
-        let (state,mut last,saved,pending,mut frontier,evaluated):(String,i64,Option<String>,Option<i64>,i64,i64)=tx.query_row_cached("SELECT control_state,completed_ordinal,completed_receipt,pending_ordinal,virtual_frontier_ms,last_evaluated_through_ms FROM paper_runs WHERE run_id=?1",[run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).map_err(paper_storage)?;
+        let InputRow {
+            state,
+            completed: mut last,
+            receipt: saved,
+            pending,
+            mut frontier,
+            evaluated,
+        } = self.input_row(run)?;
         let mut busy = pending.is_some();
         let journal = self.journal.as_ref().filter(|j| journaled && j.run == run);
         if let Some(j) = journal {
@@ -1344,6 +1490,7 @@ impl Recorder {
             None
         };
         if let Some(code) = fence {
+            let tx = self.connection.transaction().map_err(paper_storage)?;
             if let Some(j) = journal {
                 write_journal(&tx, j)?;
             }
@@ -1358,7 +1505,6 @@ impl Recorder {
             return Err(Failure::new("range"));
         }
         if journaled {
-            drop(tx);
             if journal.is_none() {
                 self.journal = Some(Journal {
                     run,
@@ -1376,6 +1522,7 @@ impl Recorder {
             }
             return Ok(false);
         }
+        let tx = self.connection.transaction().map_err(paper_storage)?;
         tx.execute_cached("UPDATE paper_runs SET pending_ordinal=?2,pending_receipt=?3,revision=revision+1 WHERE run_id=?1",params![run,ordinal,receipt]).map_err(paper_storage)?;
         tx.commit().map_err(paper_storage)?;
         Ok(false)
@@ -1410,22 +1557,15 @@ impl Recorder {
                         && evaluated <= frontier
                 })
                 .ok_or_else(|| crate::paper::Failure::new("unconfirmed"))?;
+            let due = j.state != state || frontier >= j.written_ms.saturating_add(CHECKPOINT_MS);
             (j.ordinal, j.receipt) = (ordinal, j.pending.take().map(|(_, r)| r));
             (j.frontier, j.evaluated) = (frontier, evaluated);
-            if j.state == state
+            if !due
                 && transition_market.is_none()
-                && frontier < j.written_ms.saturating_add(CHECKPOINT_MS)
                 // An event committed this input as pending: write its completion too, so a
                 // finished input never reads as interrupted. Read from disk, so a rolled-back
                 // write leaves nothing to complete.
-                && !self
-                    .connection
-                    .query_row_cached(
-                        "SELECT pending_ordinal IS ?2 FROM paper_runs WHERE run_id=?1",
-                        params![run, ordinal],
-                        |r| r.get::<_, bool>(0),
-                    )
-                    .map_err(paper_storage)?
+                && self.input_row(run)?.pending != Some(ordinal)
             {
                 return Ok(());
             }
@@ -1853,15 +1993,17 @@ impl Recorder {
         &self,
         run: Option<i64>,
     ) -> Result<Vec<(i64, Leg, i64, String)>, crate::paper::Failure> {
-        let mut statement = self.connection.prepare_cached("SELECT run_id,exit,attempt_id,state FROM paper_unconfirmed WHERE ?1 IS NULL OR run_id=?1 ORDER BY exit,attempt_id").map_err(paper_storage)?;
-        statement
-            .query_map([run], |r| {
-                let leg = if r.get(1)? { Leg::Exit } else { Leg::Entry };
-                Ok((r.get(0)?, leg, r.get(2)?, r.get(3)?))
-            })
-            .map_err(paper_storage)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(paper_storage)
+        self.reads.unconfirmed.get(self.changes(), run, |_| true, |run| {
+            let mut statement = self.connection.prepare_cached("SELECT run_id,exit,attempt_id,state FROM paper_unconfirmed WHERE ?1 IS NULL OR run_id=?1 ORDER BY exit,attempt_id").map_err(paper_storage)?;
+            statement
+                .query_map([run], |r| {
+                    let leg = if r.get(1)? { Leg::Exit } else { Leg::Entry };
+                    Ok((r.get(0)?, leg, r.get(2)?, r.get(3)?))
+                })
+                .map_err(paper_storage)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(paper_storage)
+        })
     }
 
     /// Records once why an attempt's outcome is being checked; its market reports the check.
@@ -2533,6 +2675,8 @@ impl Recorder {
         run: i64,
         source: &str,
     ) -> Result<(u64, Option<crate::strategy::Side>, bool, bool), crate::paper::Failure> {
+        let key = (run, source.to_owned());
+        self.reads.objective.get(self.changes(), key, |_| true, |_| {
         let (confirmed,low,high,attempted,unresolved):(i64,Option<String>,Option<String>,bool,bool)=self.connection.query_row_cached("SELECT coalesce(sum(a.filled_quantity) FILTER (WHERE a.state IN ('full','partial')),0),min(a.side) FILTER (WHERE a.state IN ('full','partial')),max(a.side) FILTER (WHERE a.state IN ('full','partial')),count(a.attempt_id)>0,EXISTS(SELECT 1 FROM paper_unconfirmed x WHERE x.run_id=?1) FROM paper_markets m LEFT JOIN paper_attempts a USING(run_id,paper_market_id) WHERE m.run_id=?1 AND m.source_market_id=?2",params![run,source],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).map_err(paper_storage)?;
         if low != high {
             return Err(paper_storage(rusqlite::Error::InvalidQuery));
@@ -2548,6 +2692,7 @@ impl Recorder {
             attempted,
             unresolved,
         ))
+        })
     }
 
     /// Up to 64 markets of `run` with a confirmed holding and no settlement that closed by
@@ -2559,35 +2704,40 @@ impl Recorder {
         through_ms: i64,
         after: Option<&str>,
     ) -> Result<Vec<(String, String, u64)>, crate::paper::Failure> {
-        let mut statement = self
-            .connection
-            .prepare_cached(
-                "SELECT m.source_market_id,m.source_contract_id,m.close_utc_ms-r.go_utc_ms
+        let key = (run, after.map(str::to_owned));
+        let held = self.reads.unsettled.get(self.changes(), key, |_| true, |_| {
+            let mut statement = self
+                .connection
+                .prepare_cached(
+                    "SELECT m.source_market_id,m.source_contract_id,m.close_utc_ms-r.go_utc_ms
                  FROM paper_markets m JOIN paper_runs r USING(run_id)
-                 WHERE m.run_id=?1 AND m.close_utc_ms-r.go_utc_ms<=?2
+                 WHERE m.run_id=?1
                    AND m.paper_market_id>coalesce((SELECT max(paper_market_id) FROM paper_markets
-                                                   WHERE run_id=?1 AND source_market_id=?3),0)
+                                                   WHERE run_id=?1 AND source_market_id=?2),0)
                    AND EXISTS(SELECT 1 FROM paper_attempts a WHERE a.paper_market_id=m.paper_market_id
                               AND a.state IN ('full','partial') AND a.filled_quantity>0)
                    AND NOT EXISTS(SELECT 1 FROM paper_exits x WHERE x.paper_market_id=m.paper_market_id
                                   AND x.state='full')
                    AND NOT EXISTS(SELECT 1 FROM paper_settlements s
                                   WHERE s.run_id=m.run_id AND s.paper_market_id=m.paper_market_id)
-                 ORDER BY m.paper_market_id LIMIT 64",
-            )
-            .map_err(paper_storage)?;
-        statement
-            .query_map(params![run, through_ms, after], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)?))
-            })
-            .map_err(paper_storage)?
-            .map(|row| {
-                let (market, contract, close) = row.map_err(paper_storage)?;
-                Ok((
-                    market,
-                    contract,
-                    u64::try_from(close).map_err(|_| crate::paper::Failure::new("range"))?,
-                ))
+                 ORDER BY m.paper_market_id",
+                )
+                .map_err(paper_storage)?;
+            statement
+                .query_map(params![run, after], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .map_err(paper_storage)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(paper_storage)
+        })?;
+        held.into_iter()
+            .filter(|(_, _, close)| *close <= through_ms)
+            .take(64)
+            .map(|(market, contract, close)| {
+                let close =
+                    u64::try_from(close).map_err(|_| crate::paper::Failure::new("range"))?;
+                Ok((market, contract, close))
             })
             .collect()
     }
@@ -2671,14 +2821,21 @@ impl Recorder {
         &self,
         run: i64,
     ) -> Result<Option<String>, crate::paper::Failure> {
-        self.connection
-            .query_row_cached(
-                "SELECT completed_revision FROM paper_runs WHERE run_id=?1",
-                [run],
-                |r| r.get::<_, Option<i64>>(0),
-            )
-            .map(|n| n.map(|n| n.to_string()))
-            .map_err(paper_storage)
+        self.reads.completion.get(
+            self.changes(),
+            run,
+            |_| true,
+            |run| {
+                self.connection
+                    .query_row_cached(
+                        "SELECT completed_revision FROM paper_runs WHERE run_id=?1",
+                        [run],
+                        |r| r.get::<_, Option<i64>>(0),
+                    )
+                    .map(|n| n.map(|n| n.to_string()))
+                    .map_err(paper_storage)
+            },
+        )
     }
 }
 
@@ -2690,10 +2847,16 @@ impl Recorder {
         if self.fail_next_paper_latest.replace(false) {
             return Err(crate::paper::Failure::new("storage"));
         }
-        let id: Option<i64> = self
-            .connection
-            .query_row_cached("SELECT max(run_id) FROM paper_runs", [], |r| r.get(0))
-            .map_err(paper_storage)?;
+        let id = self.reads.latest.get(
+            self.changes(),
+            (),
+            |_| true,
+            |_| {
+                self.connection
+                    .query_row_cached("SELECT max(run_id) FROM paper_runs", [], |r| r.get(0))
+                    .map_err(paper_storage)
+            },
+        )?;
         id.map(|id| self.paper_summary(id)).transpose()
     }
     pub(crate) fn paper_history(
@@ -2965,6 +3128,115 @@ mod paper_transaction_tests {
         assert!(frames(0) >= 1200);
         // The first synced commit checkpoints them all, so the second starts the log again.
         assert!(frames(2) <= 2);
+    }
+
+    /// What a paper input reads is remembered between writes (issue #162). The clock alone can
+    /// change a summary, so each boundary must still be seen, as must a write that was undone.
+    #[test]
+    fn remembered_reads_follow_the_clock_every_write_and_a_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("paper.sqlite");
+        let (mut recorder, _) = Recorder::open(&path).unwrap();
+        let rules =
+            crate::ValidatedStrategy::parse(include_str!("../../../examples/learning.json"));
+        let version = recorder.save_strategy(&rules.unwrap()).unwrap();
+        let scenario = Scenario::parse(include_str!(
+            "../../../examples/paper-learning-scenario.json"
+        ))
+        .unwrap();
+        // One minute before a UTC midnight, so the run's day changes during its first market.
+        const DAY: i64 = 86_400_000;
+        let go = 20_776 * DAY - 60_000;
+        let mut start = scenario
+            .start(
+                "00000000-0000-4000-8000-000000000001".into(),
+                version.id.parse().unwrap(),
+                Settings {
+                    quantity: 10,
+                    minimum_price: Decimal::parse("0").unwrap(),
+                    maximum_price: Decimal::parse("100").unwrap(),
+                    starting_balance: 100 * DOLLAR,
+                    limits: Some(crate::paper::DailyLimits {
+                        maximum_loss: 50 * DOLLAR,
+                        profit_target: None,
+                        resume_next_day: true,
+                    }),
+                },
+                go,
+            )
+            .unwrap();
+        start.settlement_manifest.clear();
+        recorder.paper_start(&start, 1, false).unwrap();
+        recorder
+            .connection
+            .execute(
+                "UPDATE paper_runs SET control_state='active' WHERE run_id=1",
+                [],
+            )
+            .unwrap();
+        recorder
+            .connection
+            .execute("UPDATE paper_markets SET participated=1,summary=json_object('current_risk_block',source_market_id)", [])
+            .unwrap();
+        let mut edges = vec![60_000];
+        for market in &start.markets {
+            edges.extend([market.open_ms, market.close_ms]);
+        }
+        let mut times: Vec<i64> = edges.iter().flat_map(|t| [t - 1, *t, t + 1]).collect();
+        times.retain(|t| *t >= 0);
+        times.sort_unstable();
+        times.dedup();
+        let (mut blocks, mut days) = (vec![], vec![]);
+        for (n, at) in times.iter().enumerate() {
+            // Only the record in memory moves: no row changes, so nothing else asks again.
+            recorder.journal = Some(Journal {
+                run: 1,
+                ordinal: n as i64,
+                receipt: None,
+                pending: None,
+                frontier: *at,
+                evaluated: 0,
+                state: "active".into(),
+                written_ms: *at,
+            });
+            let kept = recorder.paper_summary(1).unwrap();
+            recorder.reads = Reads::default();
+            assert_eq!(kept, recorder.paper_summary(1).unwrap(), "at {at} ms");
+            let open = (start.markets.iter()).find(|m| m.open_ms <= *at && *at < m.close_ms);
+            assert_eq!(
+                kept.current_risk_block.as_ref(),
+                open.map(|m| &m.market_id),
+                "at {at} ms"
+            );
+            blocks.push(kept.current_risk_block);
+            days.push(kept.daily_risk.unwrap().utc_day);
+        }
+        blocks.dedup();
+        days.dedup();
+        assert!(blocks.len() > 1 && days.len() == 2, "{blocks:?} {days:?}");
+
+        // A write that was undone counts as a change; what it wrote is never kept.
+        let cash = |recorder: &Recorder| recorder.paper_summary(1).unwrap().cash;
+        let before = cash(&recorder);
+        let spend = "UPDATE paper_runs SET cash=cash-1 WHERE run_id=1";
+        recorder.connection.execute_batch("BEGIN").unwrap();
+        recorder.connection.execute(spend, []).unwrap();
+        assert_ne!(cash(&recorder), before);
+        recorder.connection.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(cash(&recorder), before);
+        recorder.connection.execute(spend, []).unwrap();
+        let after = cash(&recorder);
+        assert_ne!(after, before);
+
+        // A read-only view cannot see this connection's changes counted, so it asks each time.
+        let view = Recorder::open_readonly(&path).unwrap();
+        assert_eq!(cash(&view), after);
+        recorder.connection.execute(spend, []).unwrap();
+        assert_eq!(cash(&view), cash(&recorder));
+        assert_ne!(cash(&view), after);
+        let last = cash(&recorder);
+        drop((view, recorder));
+        assert_eq!(cash(&Recorder::open(&path).unwrap().0), last);
     }
 
     #[test]

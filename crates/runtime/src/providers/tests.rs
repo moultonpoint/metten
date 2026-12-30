@@ -3244,7 +3244,8 @@ async fn a_start_that_reads_the_index_waits_while_kalshi_is_down() {
 }
 
 /// One series' Kalshi whose book, index, trades and lifecycle stay live. The first `refusals`
-/// subscribes to `channel` are refused with `code`, on whichever connection.
+/// subscribes to `channel` are refused with `code`, on whichever connection. For the channels
+/// `INDEX_LIST` and `TRADE_UPDATE`, that update of a running subscription is refused instead.
 struct Refusing {
     owner: Coordinator,
     handle: SourceHandle,
@@ -3257,6 +3258,10 @@ struct Refusing {
     /// When each subscribe to `channel` arrived.
     asked: Arc<std::sync::Mutex<Vec<Instant>>>,
 }
+/// The index list, asked for once the index subscription is accepted.
+const INDEX_LIST: &str = "indexlist";
+/// Markets added to the trades subscription, asked for after a gap in it as at a market change.
+const TRADE_UPDATE: &str = "add_markets";
 /// As a status, a reply that is no answer to any market read.
 const UNREADABLE: &str = "unreadable";
 /// What REST answers now: the status line, and one market's final result as (ticker, close).
@@ -3314,6 +3319,14 @@ impl Refusing {
                     };
                     let mut tick = tokio::time::interval(Duration::from_millis(300));
                     let mut live = [false; 5];
+                    let mut trades = 0;
+                    let refuse = |wanted: &str| {
+                        wanted == channel && {
+                            let mut asked = asked.lock().unwrap();
+                            asked.push(Instant::now());
+                            asked.len() <= refusals as usize
+                        }
+                    };
                     let mut seq = [0_u64; 5];
                     loop {
                         let mut frames = Vec::new();
@@ -3328,6 +3341,11 @@ impl Refusing {
                                     frames.push(format!(r#"{{"type":"orderbook_delta","sid":1,"seq":{},"msg":{{"market_ticker":"KXBTC15M-0","side":"yes","price_dollars":"0.10","delta_fp":"1"}}}}"#, next(1)));
                                 }
                                 if live[2] {
+                                    trades += 1;
+                                    if channel == TRADE_UPDATE && trades == 5 {
+                                        // One message lost: the trades have a gap.
+                                        next(2);
+                                    }
                                     let n = next(2);
                                     frames.push(format!(r#"{{"type":"trade","sid":2,"seq":{n},"msg":{{"market_ticker":"KXBTC15M-0","trade_id":"t{n}","ts_ms":1,"yes_price_dollars":"0.40","no_price_dollars":"0.60"}}}}"#));
                                 }
@@ -3350,11 +3368,7 @@ impl Refusing {
                                         "cfbenchmarks_value" => 3,
                                         _ => 4,
                                     };
-                                    let refuses = wanted == channel && {
-                                        let mut asked = asked.lock().unwrap();
-                                        asked.push(Instant::now());
-                                        asked.len() <= refusals as usize
-                                    };
+                                    let refuses = refuse(wanted);
                                     if refuses {
                                         // The socket stays open: only the refusal can end it.
                                         frames.push(format!(r#"{{"type":"error","id":{},"msg":{{"code":{code},"msg":"refused"}}}}"#, value["id"]));
@@ -3367,7 +3381,12 @@ impl Refusing {
                                             }
                                         }
                                     }
-                                } else if value["params"]["action"] == "indexlist" {
+                                } else if value["params"]["action"] == channel && refuse(channel) {
+                                    frames.push(format!(r#"{{"type":"error","id":{},"msg":{{"code":{code},"msg":"refused"}}}}"#, value["id"]));
+                                } else if value["params"]["action"] == TRADE_UPDATE {
+                                    let sid = value["params"]["sid"].as_u64().unwrap() as usize;
+                                    frames.push(format!(r#"{{"type":"ok","id":{},"sid":{sid},"seq":{},"msg":{{}}}}"#, value["id"], next(sid)));
+                                } else if value["params"]["action"] == INDEX_LIST {
                                     frames.push(brti_index_list(next(3), true));
                                     live[3] = true;
                                 }
@@ -3450,7 +3469,7 @@ impl Refusing {
     }
     fn input(channel: &str) -> Option<serde_json::Value> {
         match channel {
-            "cfbenchmarks_value" => Some(
+            "cfbenchmarks_value" | INDEX_LIST => Some(
                 serde_json::json!({"id":"index","source":"brti","instrument":"btc_usd","field":"index_value","unit":"usd_per_btc"}),
             ),
             "trade" => Some(
@@ -3507,6 +3526,43 @@ async fn a_start_waits_out_too_many_trades_requests() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_start_waits_out_too_many_book_requests() {
     a_brief_refusal("orderbook_delta", 27).await;
+}
+
+/// The index is subscribed, but its list is refused once: only the list is asked for again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_waits_out_a_refused_index_list() {
+    a_brief_refusal(INDEX_LIST, 27).await;
+}
+/// Trades are live when an update of their subscription is refused, as at a market change. It is
+/// asked for again on the same connection: trades return and the book never stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_update_of_live_trades_is_asked_again_beside_a_live_book() {
+    use metten_engine::sources::Stream;
+    let feed = Refusing::start(TRADE_UPDATE, 18, 1).await;
+    feed.logged("Kalshi Trades subscription refused (code 18)")
+        .await;
+    let refused = wall_ms();
+    let observe = feed.observe();
+    let heard = |stream: Stream| observe(None).and_then(|f| f.heard_utc[stream as usize]);
+    let mut book_gap = 0;
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while heard(Stream::Trades).is_none_or(|at| at < refused + 1000) {
+            book_gap = book_gap.max(wall_ms() - heard(Stream::Book).unwrap());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("trades never came back");
+    assert!(wall_ms() - refused >= 4_000, "asked again at once");
+    assert!(book_gap < 2_000, "no book for {book_gap} ms");
+    assert_eq!((feed.asked(), feed.connections()), (2, 1));
+    feed.stop().await;
+}
+fn wall_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
 }
 
 /// Runs `strategy` on `observe`, and tells it to stop `time` after it started.

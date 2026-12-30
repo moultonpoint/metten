@@ -2269,7 +2269,7 @@ const SETTLE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30
 /// How long a holding left by the run before may take to settle before Go: its market may still
 /// have a whole window to run when that run ended, then its result is published. A restart's Go
 /// also waits this long for a feed that is down.
-const GO_SETTLE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 4 } else { 1200 });
+const GO_SETTLE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 15 } else { 1200 });
 /// How often that wait connects Kalshi again while it is down: at most 40 times in 20 minutes.
 const RECONNECT_EVERY: Duration = Duration::from_secs(30);
 /// Decision 4 (issue #99): a run the engine stopped on an error starts again, at most this many

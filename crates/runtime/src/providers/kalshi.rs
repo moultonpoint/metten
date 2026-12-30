@@ -531,8 +531,6 @@ impl Kalshi {
             let Some(book) = self.books.get_mut(ticker) else {
                 return Ok(());
             };
-            let before_yes = book.yes.last_key_value().map(|(&p, &q)| (p, q));
-            let before_no = book.no.last_key_value().map(|(&p, &q)| (p, q));
             let levels = match d.side {
                 Some("yes") => &mut book.yes,
                 Some("no") => &mut book.no,
@@ -560,21 +558,6 @@ impl Kalshi {
             }
             let after_yes = book.yes.last_key_value().map(|(&p, &q)| (p, q));
             let after_no = book.no.last_key_value().map(|(&p, &q)| (p, q));
-            if before_yes == after_yes
-                && before_no == after_no
-                && let (Some((yp, yq)), Some((np, nq))) = (after_yes, after_no)
-            {
-                return emit(Event::QuietBook(QuietBook {
-                    market: ticker.into(),
-                    sid: m.sid.unwrap(),
-                    sequence: m.seq.unwrap(),
-                    sending_ts_ms: m.sending_ts_ms,
-                    clock: d.clock,
-                    time: d.ts_ms.map(|t| t.to_string()),
-                    yes: (scaled(yp)?, scaled(yq)?),
-                    no: (scaled(np)?, scaled(nq)?),
-                }));
-            }
             let yes = after_yes.map(|(p, _)| p);
             let no = after_no.map(|(p, _)| p);
             let yes_qty = after_yes.map(|(_, q)| scaled(q)).transpose()?;
@@ -1220,7 +1203,7 @@ mod tests {
             .unwrap();
         assert!(saw_snapshot);
 
-        // Quiet deltas below top-of-book emit QuietBook while updating deeper levels.
+        // Quiet deltas below top-of-book keep top-of-book unchanged while updating deeper levels.
         let mut quiet_seqs = Vec::new();
         for (seq, side, price, delta) in [
             (2, "yes", "0.35", "7"),
@@ -1233,16 +1216,31 @@ mod tests {
             adapter
                 .decode(msg.as_bytes(), &tickers, |event| {
                     match event {
-                        Event::QuietBook(q) => {
-                            assert_eq!(q.market, "KXBTC15M-M");
-                            assert_eq!(q.yes.0.millionths(), 40_000_000);
-                            assert_eq!(q.yes.1.millionths(), 5_000_000);
-                            assert_eq!(q.no.0.millionths(), 58_000_000);
-                            assert_eq!(q.no.1.millionths(), 4_000_000);
-                            assert_eq!(q.clock, Some(seq));
-                            quiet_seqs.push(q.sequence);
+                        Event::Prices(p) => {
+                            assert_eq!(p.market.as_deref(), Some("KXBTC15M-M"));
+                            assert_eq!(
+                                p.readings[0].value.map(|v| v.millionths()),
+                                Some(40_000_000)
+                            );
+                            assert_eq!(
+                                p.readings[1].value.map(|v| v.millionths()),
+                                Some(58_000_000)
+                            );
+                            let Some(Details::Book {
+                                clock,
+                                sequence,
+                                quantities,
+                                ..
+                            }) = p.details
+                            else {
+                                panic!("expected Book details");
+                            };
+                            assert_eq!(quantities[0].map(|v| v.millionths()), Some(5_000_000));
+                            assert_eq!(quantities[1].map(|v| v.millionths()), Some(4_000_000));
+                            assert_eq!(clock, Some(seq));
+                            quiet_seqs.push(sequence);
                         }
-                        _ => panic!("expected QuietBook for below-top delta seq {seq}"),
+                        _ => panic!("expected Prices for below-top delta seq {seq}"),
                     }
                     Ok(())
                 })

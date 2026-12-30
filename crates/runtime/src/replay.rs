@@ -594,10 +594,28 @@ struct SegmentWriter {
     failed_utc: Option<i64>,
 }
 
+/// Counts compressed bytes written to the underlying file without per-frame `fstat` syscalls.
+struct CountingWriter {
+    file: File,
+    bytes: u64,
+}
+
+impl Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.file.write(buf)?;
+        self.bytes = self.bytes.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
 /// The segment being written. It starts from nothing, so it reads without any other.
 struct Segment {
     path: PathBuf,
-    writer: GzEncoder<File>,
+    writer: GzEncoder<CountingWriter>,
     encoder: Encoder,
     /// Compressed bytes on disk.
     bytes: u64,
@@ -651,7 +669,7 @@ impl SegmentWriter {
             .open(&path)?;
         Ok(Segment {
             path,
-            writer: GzEncoder::new(file, Compression::default()),
+            writer: GzEncoder::new(CountingWriter { file, bytes: 0 }, Compression::default()),
             encoder: Encoder::default(),
             bytes: 0,
             frames: 0,
@@ -701,7 +719,16 @@ impl SegmentWriter {
     /// Counts what a write did. After a failed one the segment ends there, and the next frame
     /// starts a new one: later lines would build on a line that is not on disk.
     fn count(&self, segment: &mut Segment, frames: u64, written: std::io::Result<()>) -> bool {
-        let bytes = segment.writer.get_ref().metadata().map_or(0, |m| m.len());
+        let bytes = if written.is_ok() {
+            segment.writer.get_ref().bytes
+        } else {
+            segment
+                .writer
+                .get_ref()
+                .file
+                .metadata()
+                .map_or(segment.writer.get_ref().bytes, |m| m.len())
+        };
         self.counters
             .bytes_written
             .fetch_add(bytes.saturating_sub(segment.bytes), Ordering::Relaxed);
@@ -729,8 +756,8 @@ impl SegmentWriter {
 
 impl Segment {
     fn write(&mut self, frame: &Frame) -> std::io::Result<()> {
-        let line = (self.encoder.line(frame.clone_payload())).map_err(std::io::Error::other)?;
-        self.writer.write_all(&line)
+        let line = self.encoder.line(frame).map_err(std::io::Error::other)?;
+        self.writer.write_all(line)
     }
 }
 
@@ -1291,6 +1318,66 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         assert_eq!(write(1_999), (0, 2));
         assert_eq!(write(2_000), (1, 2));
+    }
+
+    #[test]
+    fn segment_writer_enforces_size_caps_after_restart_and_failed_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_writer = |max_segment_bytes, max_total_bytes| {
+            let counters = Arc::new(RecorderCounters {
+                frames_written: AtomicU64::new(0),
+                frames_dropped: AtomicU64::new(0),
+                bytes_written: AtomicU64::new(0),
+                segments_pruned: AtomicU64::new(0),
+            });
+            let config = RecorderConfig {
+                dir: dir.path().to_path_buf(),
+                max_segment_bytes,
+                max_total_bytes,
+                max_age: Duration::from_secs(3600),
+                queue_capacity: 16,
+            };
+            (SegmentWriter::new(config, counters.clone()), counters)
+        };
+        let (mut writer, counters) = make_writer(256, 768);
+        for i in 0..40_i64 {
+            writer.write_frame(&Frame {
+                now_utc: 1_700_000_000_000 + i * 2_000,
+                read_utc: 1_700_000_000_000 + i * 2_000,
+                ..Default::default()
+            });
+        }
+        // Before any failed write, `CountingWriter` must have counted compressed bytes and rotated
+        // at least one segment under `max_segment_bytes = 256`.
+        assert!(
+            counters.bytes_written.load(Ordering::Relaxed) > 0,
+            "CountingWriter must count bytes on normal writes"
+        );
+        assert!(
+            list_segment_files(dir.path()).len() >= 2,
+            "CountingWriter must trigger segment rotation at max_segment_bytes"
+        );
+        // Simulate a failed write on the active segment and confirm empty/failed tracking holds.
+        if let Some(mut seg) = writer.active.take() {
+            assert!(!writer.count(&mut seg, 1, Err(std::io::Error::other("disk full"))));
+        }
+        writer.close();
+        // Restarting a fresh SegmentWriter on the same directory must enforce `max_total_bytes`.
+        let (mut restarted, _) = make_writer(256, 512);
+        restarted.write_frame(&Frame {
+            now_utc: 1_700_000_200_000,
+            read_utc: 1_700_000_200_000,
+            ..Default::default()
+        });
+        restarted.close();
+        let total_on_disk: u64 = list_segment_files(dir.path())
+            .into_iter()
+            .map(|p| fs::metadata(p).map_or(0, |m| m.len()))
+            .sum();
+        assert!(
+            total_on_disk <= 512,
+            "restarted SegmentWriter exceeded max_total_bytes: {total_on_disk} > 512"
+        );
     }
 
     #[test]

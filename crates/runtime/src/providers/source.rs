@@ -686,114 +686,9 @@ impl SourceWorker {
         let mut accepted = None;
         // Kalshi ended or refused a wanted stream with a transient code (issue #99).
         let mut dropped = false;
-        let mut emit = |mut event| {
+        let mut emit = |event| {
             if !item.fence.current(item.generation) {
                 return Err(Failure::Stopped);
-            }
-            if let wire::Event::QuietBook(q) = event {
-                if schedule.borrow().is_some() {
-                    return Ok(());
-                }
-                let book = metten_engine::sources::Stream::Book as usize;
-                if tokens[book] != state.token(metten_engine::sources::Stream::Book) {
-                    return Err(Failure::Stopped);
-                }
-                let identity: Arc<str> = format!("{}:{}", q.sid, q.sequence).into();
-                let time: Option<Arc<str>> = q.time.as_deref().map(Into::into);
-                let next_number = number.checked_add(1).ok_or(Failure::Capacity)?;
-                let fast_confirmed = if lease.is_none() {
-                    state
-                        .confirm_book_receipt(
-                            &q.market,
-                            tokens[book],
-                            clock,
-                            next_number,
-                            Some(Arc::clone(&identity)),
-                            time,
-                        )
-                        .map_err(|_| Failure::Protocol)?
-                } else {
-                    false
-                };
-                if !fast_confirmed {
-                    event = wire::Event::Prices(q.into_prices()?);
-                } else {
-                    *number = next_number;
-                    if !market_details.contains_key(&q.market) && market_details.len() == 2 {
-                        return Err(Failure::Capacity);
-                    }
-                    let slot = &mut Arc::make_mut(market_details)
-                        .entry(q.market.clone())
-                        .or_insert_with(|| [None, None])[0];
-                    if let Some(wire::Details::Book {
-                        sending_ts_ms,
-                        clock,
-                        sid,
-                        sequence,
-                        ..
-                    }) = slot
-                    {
-                        *sending_ts_ms = q.sending_ts_ms;
-                        *clock = q.clock;
-                        *sid = q.sid;
-                        *sequence = q.sequence;
-                    } else {
-                        *slot = Some(wire::Details::Book {
-                            sending_ts_ms: q.sending_ts_ms,
-                            clock: q.clock,
-                            sid: q.sid,
-                            sequence: q.sequence,
-                            quantities: [Some(q.yes.1), Some(q.no.1), Some(q.no.1), Some(q.yes.1)],
-                        });
-                    }
-                    accepted = Some(Instant::now()).or(accepted);
-                    if let Some(progress) = &item.progress {
-                        transport::Progress::update(progress, |p| {
-                            p.received(
-                                metten_engine::sources::Stream::Book,
-                                Some(q.market.as_str()),
-                            );
-                        });
-                    }
-                    if let Ok(mut paper) = paper.lock() {
-                        paper.heard[book] = Some(receipt);
-                        // Refresh receipt timestamp, identity, and market order in `paper.values`
-                        // to match `main`'s retain+push semantics without reallocating values.
-                        let mut moved = Vec::with_capacity(4);
-                        let mut idx = 0;
-                        while idx < paper.values.len() {
-                            if paper.values[idx].1 == book
-                                && paper.values[idx].2.market.as_deref() == Some(q.market.as_str())
-                            {
-                                let mut entry = paper.values.remove(idx);
-                                entry.0 = receipt;
-                                entry.2.identity = Arc::clone(&identity);
-                                moved.push(entry);
-                            } else {
-                                idx += 1;
-                            }
-                        }
-                        if !moved.is_empty() {
-                            paper.values.extend(moved);
-                            paper.confirm_quiet_book(receipt);
-                        } else {
-                            // Clock rebase clears `paper.values` without clearing `kalshi.books`;
-                            // repopulate `paper.values` and emit the change as usual.
-                            let prices = q.into_prices()?;
-                            if let Some((stream, values)) =
-                                paper_change(&wire::Event::Prices(prices))
-                            {
-                                for value in &values {
-                                    paper.values.push((receipt, stream, value.clone()));
-                                }
-                                if paper.claim(stream) {
-                                    paper.changes.push((receipt, stream, values));
-                                }
-                            }
-                        }
-                    }
-                    return Ok(());
-                }
             }
             if let wire::Event::Prices(p) = &event
                 && MARKET_STREAMS.contains(&p.stream)
@@ -2391,7 +2286,6 @@ fn apply_source_event(
         )
         .map(|()| None),
         wire::Event::Gap(..)
-        | wire::Event::QuietBook(..)
         | wire::Event::ControlRejected(..)
         | wire::Event::SubscriptionEnded(..)
         | wire::Event::Unsubscribed(..) => Err(Failure::InvalidRequest),
@@ -2590,6 +2484,12 @@ impl Coordinator {
         let gates = source.gates.clone();
         let fixtures = std::array::from_fn(|_| watch::channel(None).0);
         let (command, mut command_rx) = mpsc::channel(1);
+        #[cfg(test)]
+        let (tx, mut rx) = match self.test_intake_capacity {
+            Some(cap) => mpsc::channel(cap),
+            None => intake(),
+        };
+        #[cfg(not(test))]
         let (tx, mut rx) = intake();
         let (publish, latest) = watch::channel(None);
         let stop = self.stop.subscribe();
@@ -6491,6 +6391,157 @@ mod stopped_stream_tests {
             worker.paper.lock().unwrap().heard[Stream::Book as usize],
             heard_before,
             "quiet delta during pending schedule loss must be ignored"
+        );
+    }
+
+    /// With >64 messages already queued before the burst begins, the 64-message burst cap must
+    /// publish a snapshot after at most 64 messages rather than draining the entire queue first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn saturated_intake_still_publishes_snapshots_at_burst_limit() {
+        use metten_engine::sources::Connection;
+        use std::io::Write as _;
+        let mut coordinator = Coordinator::new();
+        coordinator.test_intake_capacity = Some(130);
+        let worker = super::tests::paper_worker();
+        let k_token = worker.tokens()[metten_engine::sources::Stream::Book as usize];
+        let handle = coordinator.start_sources(worker).unwrap();
+        let kalshi_fence = Fence::new();
+        handle.notices[Provider::Kalshi.index()].send_replace(Some((
+            k_token,
+            Connection::Open,
+            Some(kalshi_fence.clone()),
+        )));
+        let mut latest = handle.latest.clone();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if latest.borrow().as_ref().is_some_and(|v| {
+                v.snapshot.sources.iter().any(|(s, c)| {
+                    *s == metten_engine::strategy::Source::Kalshi && *c == Connection::Open
+                })
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Kalshi did not open");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let tokens = {
+            let v = latest.borrow().clone().unwrap();
+            metten_engine::sources::STREAMS.map(|stream| {
+                v.snapshot
+                    .streams
+                    .iter()
+                    .find(|(s, ..)| *s == stream)
+                    .map(|(_, _, t)| *t)
+                    .unwrap()
+            })
+        };
+        // Subscribe and seed an initial book snapshot, waiting for completion so `rev0` is exact.
+        for msg in [
+            r#"{"type":"subscribed","msg":{"sid":1,"channel":"orderbook_delta"}}"#,
+            r#"{"type":"orderbook_snapshot","sid":1,"seq":1,"msg":{"market_ticker":"KXBTC15M-0","yes_dollars_fp":[["0.35","10"],["0.40","5"]],"no_dollars_fp":[["0.55","8"],["0.58","4"]]}}"#,
+        ] {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut item = Intake::new(
+                Provider::Kalshi,
+                &kalshi_fence,
+                handle.memory.copy(msg.as_bytes()).unwrap(),
+                Instant::now(),
+            );
+            item.source_tokens = Some(tokens);
+            item.completion = Some(tx);
+            handle.intake.send(item).await.unwrap();
+            rx.await.unwrap().unwrap();
+        }
+
+        // Build a 2,000-level snapshot suffix for items 65..=128 so burst #2 takes hundreds of ms,
+        // giving `latest.changed()` plenty of room to observe snapshot #1 (at `seq == 65`) even
+        // under heavy CPU load before burst #2 completes. Without `burst >= 64`, all 128
+        // pre-queued items drain in one burst and the very first published snapshot has `seq == 129`.
+        let mut yes_levels = String::with_capacity(40_000);
+        for lvl in 101..=2100_u32 {
+            if lvl > 101 {
+                yes_levels.push(',');
+            }
+            use std::fmt::Write as _;
+            let _ = write!(yes_levels, r#"["0.{lvl:04}","10"]"#);
+        }
+        let snap_suffix = format!(
+            r#","msg":{{"market_ticker":"KXBTC15M-0","yes_dollars_fp":[{yes_levels}],"no_dollars_fp":[["0.49","10"]]}}}}"#
+        );
+
+        // Hold `handle.paper` so the worker cannot finish a snapshot or process messages while we
+        // pre-queue all 128 items (#1..=#64 small deltas, #65..=#128 2,000-level snapshots).
+        let hold = handle.paper.lock().unwrap();
+        let mut seq = 1_u64;
+        for _ in 1..=64 {
+            seq += 1;
+            let msg = format!(
+                r#"{{"type":"orderbook_delta","sid":1,"seq":{seq},"msg":{{"market_ticker":"KXBTC15M-0","side":"yes","price_dollars":"0.35","delta_fp":"1"}}}}"#
+            );
+            let mut item = Intake::new(
+                Provider::Kalshi,
+                &kalshi_fence,
+                handle.memory.copy(msg.as_bytes()).unwrap(),
+                Instant::now(),
+            );
+            item.source_tokens = Some(tokens);
+            handle.intake.try_send(item).unwrap();
+        }
+        let mut buf = Vec::with_capacity(snap_suffix.len() + 64);
+        for _ in 65..=128 {
+            seq += 1;
+            buf.clear();
+            let _ = write!(buf, r#"{{"type":"orderbook_snapshot","sid":1,"seq":{seq}"#);
+            buf.extend_from_slice(snap_suffix.as_bytes());
+            let mut item = Intake::new(
+                Provider::Kalshi,
+                &kalshi_fence,
+                handle.memory.copy(&buf).unwrap(),
+                Instant::now(),
+            );
+            item.source_tokens = Some(tokens);
+            handle.intake.try_send(item).unwrap();
+        }
+        latest.borrow_and_update();
+        drop(hold);
+
+        // Skip at most one pre-burst idle snapshot (`seq == 1`) if `hold` caught the worker inside
+        // `source.snapshot(at)` before it polled `rx`.
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        let seq1 = loop {
+            let remaining = wait_deadline.saturating_duration_since(Instant::now());
+            tokio::time::timeout(remaining, latest.changed())
+                .await
+                .expect("timed out waiting for post-burst snapshot")
+                .unwrap();
+            let s = match latest
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .market_details
+                .get("KXBTC15M-0")
+                .and_then(|slots| slots[0].as_ref())
+            {
+                Some(wire::Details::Book { sequence, .. }) => *sequence,
+                other => panic!(
+                    "expected Book details on published snapshot, got {:?}",
+                    other.is_some()
+                ),
+            };
+            if s > 1 {
+                break s;
+            }
+        };
+        coordinator
+            .shutdown(Instant::now() + SHUTDOWN)
+            .await
+            .unwrap();
+        // Initial snapshot was seq=1; items #1..=#64 are seq=2..=65. With `burst >= 64`, the first
+        // published snapshot must occur at seq=65 (at most 64 messages processed). Without the cap,
+        // all 128 pre-queued items drain first and seq1 is 129.
+        assert!(
+            (2..=65).contains(&seq1),
+            "expected first published snapshot after at most 64 messages (seq <= 65), got seq={seq1}"
         );
     }
 

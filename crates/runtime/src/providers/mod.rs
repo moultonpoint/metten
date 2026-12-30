@@ -331,6 +331,8 @@ pub struct Coordinator {
     tasks: Vec<(Provider, JoinHandle<()>)>,
     worker: Option<std::thread::JoinHandle<()>>,
     stopping: bool,
+    #[cfg(test)]
+    pub(super) test_intake_capacity: Option<usize>,
 }
 impl Default for Coordinator {
     fn default() -> Self {
@@ -379,6 +381,8 @@ impl Coordinator {
             tasks: Vec::new(),
             worker: None,
             stopping: false,
+            #[cfg(test)]
+            test_intake_capacity: None,
         }
     }
     pub fn fence(&self, provider: Provider) -> Fence {

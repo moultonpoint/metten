@@ -804,17 +804,23 @@ impl Engine {
     /// On failure the engine stays stopped and this operation may be retried.
     pub fn stop_and_save(&self) -> Result<(), String> {
         self.fence_paper_quit();
-        let has_worker = self.control_worker.lock().is_ok_and(|w| w.is_some());
-        if has_worker {
-            let (reply, result) = mpsc::channel();
-            self.enqueue(Operation::Stop, Some(reply))?;
-            return result.recv().map_err(|_| {
-                "Quit canceled: recorder unavailable. Reopen Metten after checking the workspace."
-                    .to_string()
-            })?;
-        }
-        // Direct stop when no async control worker was ever spawned (paper-run / arena path).
+        // Hold `control_worker` while checking whether a worker exists and (if not) setting
+        // `stop_requested = true`, so a concurrent `Engine::request` cannot spawn a worker and
+        // enqueue a control row after `stop_and_save` has chosen the direct path.
         let generation = {
+            let worker = self
+                .control_worker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if worker.is_some() {
+                drop(worker);
+                let (reply, result) = mpsc::channel();
+                self.enqueue(Operation::Stop, Some(reply))?;
+                return result.recv().map_err(|_| {
+                    "Quit canceled: recorder unavailable. Reopen Metten after checking the workspace."
+                        .to_string()
+                })?;
+            }
             let mut state = self
                 .shared
                 .lock()
@@ -906,7 +912,7 @@ impl Engine {
     }
 
     pub fn fence_paper_quit(&self) {
-        let mut fence = self.paper_fence.lock().unwrap();
+        let mut fence = self.paper_fence.lock().unwrap_or_else(|e| e.into_inner());
         fence.quit = true;
         fence.paused = true;
         fence.generation = fence.generation.saturating_add(1);
@@ -915,7 +921,7 @@ impl Engine {
     /// Pauses purchases now and in every later run, with or without a run open. Releasing the
     /// hold leaves an open run paused: it still needs its own Resume, which a hold outranks.
     pub fn hold_paper(&self, held: bool) {
-        let mut fence = self.paper_fence.lock().unwrap();
+        let mut fence = self.paper_fence.lock().unwrap_or_else(|e| e.into_inner());
         fence.held = held;
         if held {
             fence.paused = true;
@@ -923,7 +929,10 @@ impl Engine {
         }
     }
     pub fn paper_held(&self) -> bool {
-        self.paper_fence.lock().unwrap().held
+        self.paper_fence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .held
     }
 
     pub fn paper_start(&self, start: paper::Start) -> Result<paper::Reply, paper::Failure> {
@@ -979,11 +988,14 @@ impl Engine {
         control: paper::Control,
     ) -> Result<u64, paper::Failure> {
         {
-            let state = self.shared.lock().unwrap();
+            let state = self
+                .shared
+                .lock()
+                .map_err(|_| paper::Failure::new("unconfirmed"))?;
             if state.paper_run_id != Some(run) {
                 return Err(paper::Failure::new("stale_run"));
             }
-            let mut fence = self.paper_fence.lock().unwrap();
+            let mut fence = self.paper_fence.lock().unwrap_or_else(|e| e.into_inner());
             match control {
                 paper::Control::Pause => {
                     fence.paused = true;
@@ -1037,7 +1049,7 @@ impl Engine {
             .paper_summary(run)
     }
     pub fn paper_effective(&self) -> (bool, bool, u64) {
-        let fence = self.paper_fence.lock().unwrap();
+        let fence = self.paper_fence.lock().unwrap_or_else(|e| e.into_inner());
         (
             fence.purchases_blocked() || fence.quit,
             fence.stop_after_market,
@@ -3149,7 +3161,7 @@ mod tests {
                         let res = e_input.paper_input(paper::Input {
                             context: driver.context,
                             ordinal: driver.ordinal + step,
-                            virtual_ms: 1000 + step as u64 * 100,
+                            virtual_ms: 61_000 + step as u64 * 100,
                             payload: Payload::Advance,
                         });
                         if res.is_err() {
@@ -3430,6 +3442,109 @@ mod tests {
                 res_stop
                     .expect("stop_and_save must not unwind on poisoned recorder")
                     .is_err()
+            );
+        }
+
+        // Case C: Panic while `stop_and_save` is already waiting on `paper_idle` must wake the
+        // waiting stop (never hang) and make it return `Err`.
+        {
+            struct PanicOnSubmit(Box<dyn paper::Venue>);
+            impl paper::Venue for PanicOnSubmit {
+                fn submit(&mut self, _order: &paper::Order) -> Option<paper::Fill> {
+                    panic!("panic while stop_and_save is waiting");
+                }
+                fn sell(&mut self, order: &paper::Order) -> Option<paper::Fill> {
+                    self.0.sell(order)
+                }
+                fn lookup(&mut self, client_order_id: &str) -> Option<(paper::Order, paper::Fill)> {
+                    self.0.lookup(client_order_id)
+                }
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let engine = Arc::new(
+                Engine::open_with_venue(dir.path().join("wake_on_panic.sqlite"), |v| {
+                    Box::new(PanicOnSubmit(v))
+                })
+                .unwrap(),
+            );
+            let mut driver = Driver::start(&engine);
+            driver.prepare();
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (proceed_tx, proceed_rx) = mpsc::channel();
+            engine.shared.lock().unwrap().paper_admission_barrier = Some((entered_tx, proceed_rx));
+            let trigger = paper::Input {
+                context: driver.context,
+                ordinal: driver.ordinal + 1,
+                virtual_ms: 61_000,
+                payload: Payload::Book(driver.book(100_000_000)),
+            };
+            let e_in = engine.clone();
+            let t_in = thread::spawn(move || e_in.paper_input(trigger));
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let e_stop = engine.clone();
+            let (stop_done_tx, stop_done_rx) = mpsc::channel();
+            let t_stop = thread::spawn(move || {
+                let res = e_stop.stop_and_save();
+                let _ = stop_done_tx.send(res);
+            });
+            thread::sleep(Duration::from_millis(30));
+            proceed_tx.send(()).unwrap();
+            assert_eq!(t_in.join().unwrap().unwrap_err().code, "unconfirmed");
+            let stop_res = stop_done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("stop_and_save hung instead of waking on panic");
+            assert!(stop_res.is_err());
+            t_stop.join().unwrap();
+        }
+
+        // Case D: Poisoned `paper_fence` or `shared` returns `unconfirmed` at admission and
+        // never unwinds `hold_paper`, `paper_effective`, or `fence_paper_control`.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = Arc::new(Engine::open(dir.path().join("poison_fence.sqlite")).unwrap());
+            let mut driver = Driver::start(&engine);
+            driver.prepare();
+            let e_poison = engine.clone();
+            let _ = thread::spawn(move || {
+                let _g = e_poison.paper_fence.lock().unwrap();
+                panic!("poison paper_fence");
+            })
+            .join();
+            engine.hold_paper(true);
+            assert!(engine.paper_held());
+            assert!(engine.paper_effective().0);
+            let input = paper::Input {
+                context: driver.context,
+                ordinal: driver.ordinal + 1,
+                virtual_ms: 61_100,
+                payload: Payload::Advance,
+            };
+            assert_eq!(engine.paper_input(input).unwrap_err().code, "unconfirmed");
+        }
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = Arc::new(Engine::open(dir.path().join("poison_shared.sqlite")).unwrap());
+            let mut driver = Driver::start(&engine);
+            driver.prepare();
+            let e_poison = engine.clone();
+            let _ = thread::spawn(move || {
+                let _g = e_poison.shared.lock().unwrap();
+                panic!("poison shared");
+            })
+            .join();
+            let input = paper::Input {
+                context: driver.context,
+                ordinal: driver.ordinal + 1,
+                virtual_ms: 61_100,
+                payload: Payload::Advance,
+            };
+            assert_eq!(engine.paper_input(input).unwrap_err().code, "unconfirmed");
+            assert_eq!(
+                engine
+                    .fence_paper_control(driver.context.run_id, Control::Pause)
+                    .unwrap_err()
+                    .code,
+                "unconfirmed"
             );
         }
     }

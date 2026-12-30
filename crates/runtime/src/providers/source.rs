@@ -822,15 +822,22 @@ impl SourceWorker {
                 if blocked[stream as usize] {
                     return Ok(());
                 }
-                if code == 10 {
+                // Kalshi's codes for a channel error, a command timeout and too many requests pass
+                // by themselves: a new connection subscribes again.
+                if matches!(code, 10 | 18 | 27) {
                     if let Ok(mut paper) = paper.lock() {
                         paper.lose(
                             provider_streams(Provider::Kalshi),
-                            format_args!("Kalshi {stream:?} subscription refused (code 10)"),
+                            format_args!("Kalshi {stream:?} subscription refused (code {code})"),
                         );
                     }
-                    dropped = true;
-                    return Err(Failure::Transport);
+                    if code == 10 {
+                        dropped = true;
+                        return Err(Failure::Transport);
+                    }
+                    // Retried 5 to 60 s apart: at a fixed pace, repeats would keep cutting off the
+                    // streams that work, and add to too many requests.
+                    return Err(Failure::Unavailable);
                 }
                 let scopes = if stream == metten_engine::sources::Stream::Metadata {
                     &MARKET_STREAMS[..]

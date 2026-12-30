@@ -3052,15 +3052,18 @@ async fn a_market_read_refused_or_unreadable_reconnects_or_shows_refused_access(
             tokio::time::sleep(Duration::from_secs(8)).await;
             assert_eq!(transport.attempts(Provider::Kalshi).unwrap()[1], 1);
             hang_up.send(true).unwrap();
-            tokio::time::timeout(Duration::from_secs(15), async {
-                while owner.active(Provider::Kalshi) {
+            // The index still needs a connection. The market streams stay refused on it.
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while transport.attempts(Provider::Kalshi).unwrap()[1] < 2 {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             })
             .await
             .unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
             assert!(refusal().unwrap().starts_with("kalshi access refused"));
-            assert_eq!(transport.attempts(Provider::Kalshi).unwrap()[1], 1);
+            let view = handle.latest.borrow().clone().unwrap();
+            assert!(!view.stream_current(Stream::Book));
             owner.shutdown(Instant::now() + SHUTDOWN).await.unwrap();
             peer.abort();
             continue;

@@ -657,21 +657,17 @@ mod tests {
 
     #[test]
     fn two_worker_tokio_runtime_does_not_delay_other_series_while_one_is_busy_or_reconnecting() {
-        // With 2 Tokio worker threads, a CPU-busy or repeatedly reconnecting task for one coin
-        // must not starve or delay async I/O for the other coin.
+        // Occupy one Tokio worker thread without yielding (simulating a synchronous stall on one
+        // coin) and verify another coin's async work still completes promptly on the second worker.
+        // With `worker_threads(1)`, this test fails because the second task waits 300 ms.
         let rt = runtime();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_busy = stop.clone();
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let busy_coin = rt.spawn(async move {
-            let _ = started_tx.send(());
-            // Occupy one worker thread continuously with tight work + reconnect-like yields.
-            while !stop_busy.load(Ordering::Relaxed) {
-                std::hint::spin_loop();
-                tokio::task::yield_now().await;
-            }
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocked_coin = rt.spawn(async move {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(std::time::Duration::from_millis(300));
         });
-        started_rx
+        entered_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
 
@@ -691,13 +687,13 @@ mod tests {
             sum
         });
         let elapsed = t0.elapsed();
-        stop.store(true, Ordering::Relaxed);
-        let _ = rt.block_on(busy_coin);
+        let _ = release_tx.send(());
+        let _ = rt.block_on(blocked_coin);
 
         assert_eq!(received, 120);
         assert!(
-            elapsed < std::time::Duration::from_millis(200),
-            "second coin was delayed by {elapsed:?} while first coin was busy"
+            elapsed < std::time::Duration::from_millis(100),
+            "second coin was delayed by {elapsed:?} while one worker thread was occupied"
         );
     }
 }

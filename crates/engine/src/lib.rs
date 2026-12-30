@@ -281,6 +281,8 @@ struct Shared {
     paper_publication_barrier: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     #[cfg(test)]
     paper_admission_barrier: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    #[cfg(test)]
+    stop_control_barrier: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Operation {
@@ -577,6 +579,8 @@ impl Engine {
             paper_publication_barrier: None,
             #[cfg(test)]
             paper_admission_barrier: None,
+            #[cfg(test)]
+            stop_control_barrier: None,
         }));
         let paper_runtime = Arc::new(Mutex::new(PaperRuntime {
             owner: paper::Owner::new(),
@@ -820,6 +824,18 @@ impl Engine {
                     "Quit canceled: recorder unavailable. Reopen Metten after checking the workspace."
                         .to_string()
                 })?;
+            }
+            #[cfg(test)]
+            {
+                let barrier = self
+                    .shared
+                    .lock()
+                    .ok()
+                    .and_then(|mut s| s.stop_control_barrier.take());
+                if let Some((entered, proceed)) = barrier {
+                    let _ = entered.send(());
+                    let _ = proceed.recv_timeout(std::time::Duration::from_secs(5));
+                }
             }
             let mut state = self
                 .shared
@@ -3560,5 +3576,55 @@ mod tests {
                 "unconfirmed"
             );
         }
+    }
+
+    #[test]
+    fn stop_and_save_blocks_concurrent_control_request_from_saving_late_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stop_control_race.sqlite");
+        let engine = Arc::new(Engine::open(&path).unwrap());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (proceed_tx, proceed_rx) = mpsc::channel();
+        engine.shared.lock().unwrap().stop_control_barrier = Some((entered_tx, proceed_rx));
+
+        let e_stop = engine.clone();
+        let t_stop = thread::spawn(move || e_stop.stop_and_save());
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // While `stop_and_save` holds `control_worker` before setting `stop_requested`, a
+        // concurrent `Engine::request(Action::Start)` must block on `control_worker` rather than
+        // spawning a worker and writing a control row after the clean stop.
+        let (req_done_tx, req_done_rx) = mpsc::channel();
+        let e_req = engine.clone();
+        let t_req = thread::spawn(move || {
+            let res = e_req.request(Action::Start);
+            let _ = req_done_tx.send(res);
+        });
+        assert!(
+            req_done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "Engine::request bypassed stop_and_save's control_worker lock"
+        );
+        proceed_tx.send(()).unwrap();
+        t_stop.join().unwrap().unwrap();
+        let req_res = req_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Engine::request did not finish");
+        t_req.join().unwrap();
+        assert!(
+            req_res.is_err(),
+            "concurrent Engine::request must be refused after stop_and_save: {req_res:?}"
+        );
+        // Reopen and verify no Start control row was saved after the clean stop.
+        drop(engine);
+        let reopened = Engine::open(&path).unwrap();
+        assert!(!reopened.snapshot().running);
+        assert!(
+            !reopened
+                .snapshot()
+                .history
+                .iter()
+                .any(|entry| entry.status == Status::Running),
+            "no late Start row may be saved after stop_and_save"
+        );
     }
 }

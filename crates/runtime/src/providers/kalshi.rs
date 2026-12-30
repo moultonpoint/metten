@@ -25,17 +25,6 @@ pub(super) struct Message<'a> {
     msg: Option<&'a RawValue>,
 }
 #[derive(Deserialize)]
-struct OrderbookDelta<'a> {
-    market_ticker: Option<&'a str>,
-    clock: Option<u64>,
-    #[serde(borrow)]
-    price_dollars: Option<&'a RawValue>,
-    #[serde(borrow)]
-    delta_fp: Option<&'a RawValue>,
-    side: Option<&'a str>,
-    ts_ms: Option<u64>,
-}
-#[derive(Deserialize)]
 struct Payload<'a> {
     market_ticker: Option<&'a str>,
     clock: Option<u64>,
@@ -44,6 +33,11 @@ struct Payload<'a> {
     yes_dollars_fp: Option<&'a RawValue>,
     #[serde(borrow)]
     no_dollars_fp: Option<&'a RawValue>,
+    #[serde(borrow)]
+    price_dollars: Option<&'a RawValue>,
+    #[serde(borrow)]
+    delta_fp: Option<&'a RawValue>,
+    side: Option<&'a str>,
     trade_id: Option<&'a str>,
     #[serde(borrow)]
     yes_price_dollars: Option<&'a RawValue>,
@@ -525,9 +519,10 @@ impl Kalshi {
             return emit(Event::Heartbeat);
         }
         if m.kind == "orderbook_delta" {
-            // Outer `Message` already passed `wire::decode` bounds; decode only the delta fields.
+            // Outer `Message` already passed `wire::decode` bounds; decode full `Payload` so all
+            // field type/duplicate checks match `main` identically.
             let raw = m.msg.ok_or(Failure::Protocol)?.get();
-            let d: OrderbookDelta<'_> = serde_json::from_str(raw).map_err(|_| Failure::Protocol)?;
+            let d: Payload<'_> = serde_json::from_str(raw).map_err(|_| Failure::Protocol)?;
             let ticker = d.market_ticker.ok_or(Failure::Protocol)?;
             identity(ticker)?;
             if !tickers.iter().any(|t| t == ticker) {
@@ -1304,5 +1299,37 @@ mod tests {
             saw_gap,
             "sequence gap inside quiet deltas must emit Event::Gap"
         );
+    }
+
+    #[test]
+    fn malformed_fields_in_orderbook_delta_still_fail_closed() {
+        let tickers = vec!["KXBTC15M-M".into()];
+        let malformed = [
+            r#"{"type":"orderbook_delta","sid":1,"seq":2,"msg":{"market_ticker":"KXBTC15M-M","side":"yes","price_dollars":"0.35","delta_fp":"1","trade_id":7}}"#,
+            r#"{"type":"orderbook_delta","sid":1,"seq":2,"msg":{"market_ticker":"KXBTC15M-M","side":"yes","price_dollars":"0.35","delta_fp":"1","is_block_trade":"no"}}"#,
+            r#"{"type":"orderbook_delta","sid":1,"seq":2,"msg":{"market_ticker":"KXBTC15M-M","side":"yes","price_dollars":"0.35","delta_fp":"1","trade_id":"a","trade_id":"b"}}"#,
+        ];
+        for bad in malformed {
+            let mut adapter = Kalshi::new(Memory::default(), <&MarketSeries>::default().asset);
+            adapter
+                .decode(
+                    br#"{"type":"subscribed","msg":{"sid":1,"channel":"orderbook_delta"}}"#,
+                    &tickers,
+                    |_| Ok(()),
+                )
+                .unwrap();
+            adapter
+                .decode(
+                    br#"{"type":"orderbook_snapshot","sid":1,"seq":1,"msg":{"market_ticker":"KXBTC15M-M","yes_dollars_fp":[["0.35","10"],["0.40","5"]],"no_dollars_fp":[["0.55","8"],["0.58","4"]]}}"#,
+                    &tickers,
+                    |_| Ok(()),
+                )
+                .unwrap();
+            assert_eq!(
+                adapter.decode(bad.as_bytes(), &tickers, |_| Ok(())),
+                Err(Failure::Protocol),
+                "malformed orderbook_delta must fail closed: {bad}"
+            );
+        }
     }
 }

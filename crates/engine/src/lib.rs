@@ -580,6 +580,7 @@ impl Engine {
                             matches!(&job, paper::Job::Start(..) | paper::Job::Reopen(..));
                         let resuming =
                             matches!(&job, paper::Job::Control(_, paper::Control::Resume));
+                        let is_input = matches!(&job, paper::Job::Input(..));
                         let mut result =
                             paper_owner.handle(job, &writer, venue.as_mut(), &worker_fence);
                         #[cfg(test)]
@@ -607,21 +608,38 @@ impl Engine {
                                 }
                             }
                         }
-                        let mut confirmed = writer
-                            .lock()
-                            .expect("recorder poisoned")
-                            .paper_latest()
-                            .ok()
-                            .flatten()
-                            // An open-context reply already contains committed current-run state.
-                            // A historical reply cannot replace the current admission context.
-                            .or_else(|| {
-                                result
-                                    .as_ref()
+                        let mut confirmed = if is_input
+                            && let Ok(reply) = &result
+                            && reply.context.is_some()
+                        {
+                            #[cfg(debug_assertions)]
+                            {
+                                let latest = writer
+                                    .lock()
+                                    .expect("recorder poisoned")
+                                    .paper_latest()
                                     .ok()
-                                    .filter(|reply| reply.context.is_some())
-                                    .map(|reply| reply.summary.clone())
-                            });
+                                    .flatten();
+                                assert_eq!(latest.as_ref(), Some(&reply.summary));
+                            }
+                            Some(reply.summary.clone())
+                        } else {
+                            writer
+                                .lock()
+                                .expect("recorder poisoned")
+                                .paper_latest()
+                                .ok()
+                                .flatten()
+                                // An open-context reply already contains committed current-run state.
+                                // A historical reply cannot replace the current admission context.
+                                .or_else(|| {
+                                    result
+                                        .as_ref()
+                                        .ok()
+                                        .filter(|reply| reply.context.is_some())
+                                        .map(|reply| reply.summary.clone())
+                                })
+                        };
                         let mut revocation_recorded = false;
                         // Admission and idle publication share this lock so a Busy revocation cannot be missed.
                         loop {
@@ -898,10 +916,7 @@ impl Engine {
     }
 
     pub fn paper_input(&self, input: paper::Input) -> Result<paper::Reply, paper::Failure> {
-        self.paper_job(
-            paper::Job::Input(Box::new(input), false, String::new()),
-            None,
-        )
+        self.paper_job(paper::Job::Input(Arc::new(input), false, None), None)
     }
     pub fn paper_context(&self, run: i64) -> Result<paper::InputContext, paper::Failure> {
         self.paper_job(paper::Job::Context(run), None)?
@@ -1078,7 +1093,7 @@ impl Engine {
                 return Err(paper::Failure::new("busy"));
             }
             if let paper::Job::Input(input, _, canonical) = &mut job {
-                *canonical = input.canonical()?;
+                *canonical = input.validate_canonical()?;
                 input.resent(&state.paper_observations)?;
             }
             if let paper::Job::Start(start, _) = &job {

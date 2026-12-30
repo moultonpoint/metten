@@ -898,7 +898,10 @@ impl Engine {
     }
 
     pub fn paper_input(&self, input: paper::Input) -> Result<paper::Reply, paper::Failure> {
-        self.paper_job(paper::Job::Input(Box::new(input), false), None)
+        self.paper_job(
+            paper::Job::Input(Box::new(input), false, String::new()),
+            None,
+        )
     }
     pub fn paper_context(&self, run: i64) -> Result<paper::InputContext, paper::Failure> {
         self.paper_job(paper::Job::Context(run), None)?
@@ -1060,9 +1063,9 @@ impl Engine {
             if state.stop_requested || self.paper_fence.lock().unwrap().quit {
                 return Err(paper::Failure::new("stopped_context"));
             }
-            let revocation = matches!(&job, paper::Job::Input(input, _)
+            let revocation = matches!(&job, paper::Job::Input(input, ..)
                 if state.paper_context.as_ref().is_some_and(|current| input.revokes(current, &state.paper_retired)));
-            if let paper::Job::Input(_, loss) = &mut job {
+            if let paper::Job::Input(_, loss, _) = &mut job {
                 *loss = revocation;
             }
             if revocation {
@@ -1074,8 +1077,8 @@ impl Engine {
             if state.paper_busy {
                 return Err(paper::Failure::new("busy"));
             }
-            if let paper::Job::Input(input, _) = &job {
-                input.canonical()?;
+            if let paper::Job::Input(input, _, canonical) = &mut job {
+                *canonical = input.canonical()?;
                 input.resent(&state.paper_observations)?;
             }
             if let paper::Job::Start(start, _) = &job {

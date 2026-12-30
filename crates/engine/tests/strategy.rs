@@ -3507,7 +3507,7 @@ fn paper_witness_cap_retains_primary_and_maximum_grammar_fits_serialized_bound()
     assert_eq!(e.snapshot().witnesses.len(), 21);
     assert!(e.snapshot().more_evidence);
     for w in &e.snapshot().witnesses {
-        assert!(serde_json::to_vec(w).unwrap().len() <= 2048);
+        assert!(serde_json::to_vec(&**w).unwrap().len() <= 2048);
     }
     let id = "x".repeat(64);
     let mut condition = json!({"type":"compare","left":{"reference":id},"comparison":"less_than","right":{"value":"999999999999.999999","unit":"contract_cents"}});
@@ -3532,7 +3532,7 @@ fn paper_witness_cap_retains_primary_and_maximum_grammar_fits_serialized_bound()
     ]);
     let d = finish(&mut e, batch(1, 1, changes), Some(objective()));
     for w in &d.witnesses {
-        let bytes = serde_json::to_vec(w).unwrap().len();
+        let bytes = serde_json::to_vec(&**w).unwrap().len();
         assert!(bytes <= 2048, "{bytes}: {w:?}");
     }
 }

@@ -774,12 +774,12 @@ pub struct FrameValue {
     pub source: strategy::Source,
     pub field: &'static str,
     pub side: Option<strategy::Side>,
-    pub market: Option<String>,
+    pub market: Option<Arc<str>>,
     /// Missing liquidity expires only this scoped field at its receipt time.
     pub value: Option<strategy::Decimal>,
     /// Contracts shown at a book price.
     pub quantity: Option<strategy::Decimal>,
-    pub identity: String,
+    pub identity: Arc<str>,
 }
 /// Decision 7: a price is usable while its feed is connected, in sequence and was heard from
 /// within the last 10 seconds.
@@ -824,7 +824,7 @@ struct Sent {
     stream: usize,
     value: strategy::Decimal,
     quantity: Option<strategy::Decimal>,
-    identity: String,
+    identity: Arc<str>,
     /// When the value was initialized: coverage starts no earlier (the binding's recovery).
     since: u64,
     lease: u64,
@@ -1370,7 +1370,7 @@ impl Observed {
                     stream: METADATA,
                     value,
                     quantity: None,
-                    identity: String::new(),
+                    identity: "".into(),
                     since: at,
                     lease: close,
                     book: None,
@@ -1735,20 +1735,21 @@ impl Observed {
         for value in values {
             if value
                 .market
-                .as_ref()
-                .is_some_and(|m| !self.verified.contains(m))
+                .as_deref()
+                .is_some_and(|m| !self.verified.iter().any(|v| v == m))
             {
                 continue;
             }
             for binding in &self.catalog {
-                let Some(requirement) = self.requirement(binding.binding_id).cloned() else {
+                let named = |r: &&strategy::SourceRequirement| r.input_id == binding.input_id;
+                let Some(requirement) = self.requirements.iter().find(named) else {
                     continue;
                 };
                 let scoped = match &binding.scope {
                     strategy::BindingScope::Underlying => value.market.is_none(),
                     strategy::BindingScope::Contract {
                         market_id, side, ..
-                    } => value.market.as_ref() == Some(market_id) && value.side == Some(*side),
+                    } => value.market.as_deref() == Some(market_id) && value.side == Some(*side),
                     strategy::BindingScope::Market { .. } => false,
                 };
                 if requirement.source != value.source || requirement.field != value.field || !scoped
@@ -1831,7 +1832,7 @@ impl Observed {
                     ) = (value.side, &value.market, value.quantity, &binding.scope)
                     {
                         Some(Book {
-                            source_market_id: market.clone(),
+                            source_market_id: market.to_string(),
                             source_contract_id: contract_id.clone(),
                             side,
                             binding_id: binding.binding_id,
@@ -1936,7 +1937,9 @@ impl Driver {
         self.summary = reply.summary;
         self.virtual_ms = at;
         #[cfg(test)]
-        self.log.push(input);
+        if !crate::bench::decided(&input) {
+            self.log.push(input);
+        }
         Ok(())
     }
     /// Calls the engine, waiting out a briefly busy paper owner (another job in flight).
@@ -2626,9 +2629,9 @@ pub fn paper_run_with_stop(
 /// until `run` (its summary) holds none, `limit` passes or `interrupt` asks it to end; then, what
 /// it was waiting on. A wait that can be interrupted does not count time Kalshi is down against
 /// `limit`, unless Kalshi `refused` access.
-/// Results are read by Kalshi's source task, which ends for good on a failure other than a
-/// dropped connection; while Kalshi is down the wait connects it again, as the window's Connect
-/// does (that restarts only a task that has ended).
+/// Results are read by Kalshi's source task, which reconnects by itself but ends for good when
+/// access is refused; while Kalshi is down the wait connects it again, as the window's Connect does
+/// (that restarts only a task that has ended).
 fn settle(
     run_id: i64,
     run: &mut Value,

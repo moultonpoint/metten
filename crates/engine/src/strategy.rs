@@ -432,20 +432,23 @@ impl Decimal {
     pub fn millionths(self) -> i128 {
         self.0
     }
+    /// `None` outside what `parse` reads: at most twelve whole digits.
+    pub fn from_millionths(value: i128) -> Option<Self> {
+        (value.unsigned_abs() < 10_u128.pow(18)).then_some(Self(value))
+    }
 }
 impl std::fmt::Display for Decimal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let n = self.0.abs();
-        let fraction = format!("{:06}", n % SCALE);
-        let fraction = fraction.trim_end_matches('0');
-        write!(
-            f,
-            "{}{}{}{}",
-            if self.0 < 0 { "-" } else { "" },
-            n / SCALE,
-            if fraction.is_empty() { "" } else { "." },
-            fraction
-        )
+        let sign = if self.0 < 0 { "-" } else { "" };
+        let (mut fraction, mut places) = (n % SCALE, 6);
+        if fraction == 0 {
+            return write!(f, "{sign}{}", n / SCALE);
+        }
+        while fraction % 10 == 0 {
+            (fraction, places) = (fraction / 10, places - 1);
+        }
+        write!(f, "{sign}{}.{fraction:0places$}", n / SCALE)
     }
 }
 pub(crate) fn divide_even(a: i128, b: i128) -> Option<i128> {
@@ -2169,7 +2172,7 @@ pub struct Decision {
     pub candidate: Option<Box<Candidate>>,
     pub reasons: Vec<RuleError>,
     pub repeated_waits: u64,
-    pub witnesses: Vec<RuleWitness>,
+    pub witnesses: Vec<std::sync::Arc<RuleWitness>>,
     pub more_evidence: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2211,7 +2214,7 @@ struct Temporal {
 struct RawState {
     dependencies: u32,
     selected: bool,
-    descriptor: BindingDescriptor,
+    descriptor: std::sync::Arc<BindingDescriptor>,
     value: Option<i128>,
     number: u64,
     valid_until: u64,
@@ -5854,7 +5857,7 @@ fn add_binding_to(
         REGISTRATION_PROBES.with(|n| n.set(n.get() + 1));
         r.descriptor.binding_id == b.binding_id
     }) {
-        return if old.descriptor == b {
+        return if *old.descriptor == b {
             Ok(())
         } else {
             Err(evidence("unregistered_binding"))
@@ -5895,7 +5898,7 @@ fn add_binding_to(
             .get(&b.input_id)
             .map_or(0, |i| i.dependencies),
         selected: strategy.numeric_selected(&b.input_id),
-        descriptor: b.clone(),
+        descriptor: b.clone().into(),
         value: None,
         number: 0,
         valid_until: 0,
@@ -9382,6 +9385,7 @@ impl Evaluator {
         vector_growth(&out.result.witnesses);
         vector_growth(&out.publication.witnesses);
         vector_copy_work(witness.heap_bytes());
+        let witness = std::sync::Arc::new(witness);
         out.publication.witnesses.push(witness.clone());
         out.result.witnesses.push(witness);
     }

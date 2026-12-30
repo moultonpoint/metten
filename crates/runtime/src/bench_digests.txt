@@ -1,0 +1,16 @@
+tape of 19630 frames: 1829a23b2c8f2e4d
+learning: 1025 frames, 1847 inputs, active, cash 10000000000: 404e5c00404aa29b da977e75cce883c9 e7c758080933da65
+learning: 4811 frames, 9000 inputs, active, cash 10071310000: 5d7b5edb9b2ccce3 122195e4a584a557 2b77c80e61af8ce1
+learning: 9590 frames, 18010 inputs, waiting, cash 10143130000: d5a1702966e30087 520e0aafd8b737dc 964790b151f5254a
+learning-tight-cap: 1025 frames, 1847 inputs, active, cash 10000000000: dc74c729e26a4ed7 59f9d4df49ef6a13 ab986ebf7c1fea3d
+learning-tight-cap: 4811 frames, 8999 inputs, active, cash 10000000000: 6add20dbac1fc2d3 038387b568e03e5e 5de62bbbf24e40c0
+learning-tight-cap: 9590 frames, 18008 inputs, waiting, cash 10000000000: 6ef6e09212c8e2a9 69e7d42092f364db 8e9b1ca0fbed660b
+reversal-2tick: 1025 frames, 1847 inputs, active, cash 9947450000: 9f3c0ec6642ce4c1 cace891dfdde0530 84f69db7135cc288
+reversal-2tick: 4811 frames, 9001 inputs, active, cash 9947450000: c37c5b3e7072e96a 59486ec8bda8f10b 1df1fdf03da0bdb8
+reversal-2tick: 9590 frames, 18012 inputs, waiting, cash 9895300000: 469da800840800e7 a359edad0b96454a ee97da9b2d0eeb69
+eth15m-reversal-2tick: 1156 frames, 2082 inputs, active, cash 10000000000: f6ecc7968ae67305 18867386f41a8a5e 9907d8c617e926d3
+eth15m-reversal-2tick: 5004 frames, 9424 inputs, active, cash 9948150000: 6fa0b7cf90533fc5 087d37d3525dced7 621f41c34cea08fd
+eth15m-reversal-2tick: 10040 frames, 18903 inputs, active, cash 9896300000: d8343105e93104f5 2157c18ed9b831a5 ed53b1f9b6a1c92b
+reversal-2tick-exits: 1025 frames, 1847 inputs, active, cash 9947450000: 80a26b42d08afd8e f04082e4d8ad2d66 2d20f815e7a9a39a
+reversal-2tick-exits: 4811 frames, 9000 inputs, active, cash 10016800000: 3f599d923a805ff7 bcb28184503fde54 7cb491be04836748
+reversal-2tick-exits: 9590 frames, 18011 inputs, waiting, cash 10033790000: 6ae2192331e2b184 3c9d0347ab40328b c47e935cb5e5134a

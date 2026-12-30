@@ -1058,6 +1058,16 @@ impl Progress {
             .position(|pending| *pending == Some(id))
             .map(|i| metten_engine::sources::STREAMS[i])
     }
+    /// Changes `progress` and wakes the connection's tasks only when what they wait for moved: the
+    /// receive deadline or a pending recovery. Every message lands here, and most move neither.
+    pub fn update(progress: &watch::Sender<Self>, change: impl FnOnce(&mut Self)) {
+        progress.send_if_modified(|p| {
+            let awaited = |p: &Self| (p.deadline(), p.recovery.each_ref().map(Option::is_some));
+            let before = awaited(p);
+            change(p);
+            awaited(p) != before
+        });
+    }
     pub fn unsubscribed(&mut self, sid: u32) {
         for slot in &mut self.unsubscribe_ids {
             if let Some((id, subscriptions)) = slot {
@@ -1142,6 +1152,36 @@ impl Progress {
 #[cfg(test)]
 mod failure_tests {
     use super::*;
+    /// Every message updates the progress its connection's two tasks watch; one that moves
+    /// neither a deadline nor a recovery must not wake them (issue #162), and one that does must.
+    #[test]
+    fn progress_wakes_its_tasks_only_for_a_deadline_or_a_recovery() {
+        use metten_engine::sources::Stream;
+        let (progress, mut watching) = watch::channel(Progress::new());
+        let mut woken = |change: &dyn Fn(&mut Progress)| {
+            Progress::update(&progress, change);
+            let woken = watching.has_changed().unwrap();
+            watching.borrow_and_update();
+            woken
+        };
+        let id = 4;
+        assert!(woken(
+            &|p| p.requested[Stream::Book as usize] = Some(Instant::now())
+        ));
+        assert!(woken(&|p| p.received(Stream::Book, Some("M"))));
+        assert!(!woken(&|p| p.received(Stream::Book, Some("M"))));
+        assert!(!woken(&|p| p.disable(Stream::Trades)));
+        assert!(woken(&|p| p.recover(Control::KalshiIndexes {
+            id,
+            sid: 1,
+            token: None
+        })));
+        assert!(woken(&|p| p.disable(Stream::Brti)));
+        assert!(!woken(&|p| p.disable(Stream::Brti)));
+        // What it does not announce is still there for the next look.
+        assert!(!woken(&|p| p.pending_ids[0] = Some(id)));
+        assert_eq!(progress.borrow().pending_ids[0], Some(id));
+    }
     #[test]
     fn socket_loss_is_transient_but_invalid_frames_are_not() {
         use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};

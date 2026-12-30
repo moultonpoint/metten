@@ -608,6 +608,7 @@ impl SourceWorker {
         if let Some(stream) = wire_stream
             && (self.blocked[stream as usize]
                 || tokens[stream as usize] != self.state.token(stream))
+            && !self.late_index_list(stream, item.bytes.as_slice())
         {
             self.kalshi.skip_obsolete(item.bytes.as_slice())?;
             if stream == metten_engine::sources::Stream::Book
@@ -3054,6 +3055,23 @@ impl SourceWorker {
         }
         self.tickers = tickers;
         Ok(())
+    }
+    /// Whether this is the index list asked for again after a refusal. Its answer can reach a
+    /// receive begun before that request, under an old token. It holds no price, and no index value
+    /// is read without it: skipped, the index would stay silent until its deadline ended the
+    /// connection, and the book with it.
+    fn late_index_list(&self, stream: metten_engine::sources::Stream, bytes: &[u8]) -> bool {
+        #[derive(serde::Deserialize)]
+        struct Kind<'a> {
+            #[serde(rename = "type", borrow)]
+            kind: &'a str,
+        }
+        let i = stream as usize;
+        stream == metten_engine::sources::Stream::Brti
+            && !self.blocked[i]
+            && self.again[i].refusals > 0
+            && serde_json::from_slice::<Kind<'_>>(bytes)
+                .is_ok_and(|m| m.kind == "cfbenchmarks_value_indexlist")
     }
     /// Asks again for each stream whose passing refusal has waited long enough. What it cannot send
     /// now stays due.

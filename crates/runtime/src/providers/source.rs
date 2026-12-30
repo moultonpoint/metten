@@ -686,114 +686,9 @@ impl SourceWorker {
         let mut accepted = None;
         // Kalshi ended or refused a wanted stream with a transient code (issue #99).
         let mut dropped = false;
-        let mut emit = |mut event| {
+        let mut emit = |event| {
             if !item.fence.current(item.generation) {
                 return Err(Failure::Stopped);
-            }
-            if let wire::Event::QuietBook(q) = event {
-                if schedule.borrow().is_some() {
-                    return Ok(());
-                }
-                let book = metten_engine::sources::Stream::Book as usize;
-                if tokens[book] != state.token(metten_engine::sources::Stream::Book) {
-                    return Err(Failure::Stopped);
-                }
-                let identity: Arc<str> = format!("{}:{}", q.sid, q.sequence).into();
-                let time: Option<Arc<str>> = q.time.as_deref().map(Into::into);
-                let next_number = number.checked_add(1).ok_or(Failure::Capacity)?;
-                let fast_confirmed = if lease.is_none() {
-                    state
-                        .confirm_book_receipt(
-                            &q.market,
-                            tokens[book],
-                            clock,
-                            next_number,
-                            Some(Arc::clone(&identity)),
-                            time,
-                        )
-                        .map_err(|_| Failure::Protocol)?
-                } else {
-                    false
-                };
-                if !fast_confirmed {
-                    event = wire::Event::Prices(q.into_prices()?);
-                } else {
-                    *number = next_number;
-                    if !market_details.contains_key(&q.market) && market_details.len() == 2 {
-                        return Err(Failure::Capacity);
-                    }
-                    let slot = &mut Arc::make_mut(market_details)
-                        .entry(q.market.clone())
-                        .or_insert_with(|| [None, None])[0];
-                    if let Some(wire::Details::Book {
-                        sending_ts_ms,
-                        clock,
-                        sid,
-                        sequence,
-                        ..
-                    }) = slot
-                    {
-                        *sending_ts_ms = q.sending_ts_ms;
-                        *clock = q.clock;
-                        *sid = q.sid;
-                        *sequence = q.sequence;
-                    } else {
-                        *slot = Some(wire::Details::Book {
-                            sending_ts_ms: q.sending_ts_ms,
-                            clock: q.clock,
-                            sid: q.sid,
-                            sequence: q.sequence,
-                            quantities: [Some(q.yes.1), Some(q.no.1), Some(q.no.1), Some(q.yes.1)],
-                        });
-                    }
-                    accepted = Some(Instant::now()).or(accepted);
-                    if let Some(progress) = &item.progress {
-                        transport::Progress::update(progress, |p| {
-                            p.received(
-                                metten_engine::sources::Stream::Book,
-                                Some(q.market.as_str()),
-                            );
-                        });
-                    }
-                    if let Ok(mut paper) = paper.lock() {
-                        paper.heard[book] = Some(receipt);
-                        // Refresh receipt timestamp, identity, and market order in `paper.values`
-                        // to match `main`'s retain+push semantics without reallocating values.
-                        let mut moved = Vec::with_capacity(4);
-                        let mut idx = 0;
-                        while idx < paper.values.len() {
-                            if paper.values[idx].1 == book
-                                && paper.values[idx].2.market.as_deref() == Some(q.market.as_str())
-                            {
-                                let mut entry = paper.values.remove(idx);
-                                entry.0 = receipt;
-                                entry.2.identity = Arc::clone(&identity);
-                                moved.push(entry);
-                            } else {
-                                idx += 1;
-                            }
-                        }
-                        if !moved.is_empty() {
-                            paper.values.extend(moved);
-                            paper.confirm_quiet_book(receipt);
-                        } else {
-                            // Clock rebase clears `paper.values` without clearing `kalshi.books`;
-                            // repopulate `paper.values` and emit the change as usual.
-                            let prices = q.into_prices()?;
-                            if let Some((stream, values)) =
-                                paper_change(&wire::Event::Prices(prices))
-                            {
-                                for value in &values {
-                                    paper.values.push((receipt, stream, value.clone()));
-                                }
-                                if paper.claim(stream) {
-                                    paper.changes.push((receipt, stream, values));
-                                }
-                            }
-                        }
-                    }
-                    return Ok(());
-                }
             }
             if let wire::Event::Prices(p) = &event
                 && MARKET_STREAMS.contains(&p.stream)
@@ -2391,7 +2286,6 @@ fn apply_source_event(
         )
         .map(|()| None),
         wire::Event::Gap(..)
-        | wire::Event::QuietBook(..)
         | wire::Event::ControlRejected(..)
         | wire::Event::SubscriptionEnded(..)
         | wire::Event::Unsubscribed(..) => Err(Failure::InvalidRequest),
@@ -6367,131 +6261,103 @@ mod stopped_stream_tests {
         );
     }
 
-    #[test]
-    fn quiet_book_delta_checks_token_schedule_and_clock_rebase_fallback() {
-        use metten_engine::sources::{Connection, Stream};
-        let mut worker = super::tests::paper_worker();
-        let fence = Fence::new();
-        let book_token = worker.tokens()[Stream::Book as usize];
-        worker
-            .connection(Provider::Kalshi, book_token, Connection::Open, 0)
-            .unwrap();
-        let _listening = worker.snapshot(0).unwrap().paper_frame(Some(&[])).unwrap();
-        let make_item = |worker: &SourceWorker, fence: &Fence, msg: &str, at: u64, tokens| {
+    /// Under a permanently saturated intake queue, the 64-message burst cap must break out and
+    /// publish snapshots rather than starving snapshot publication indefinitely.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn saturated_intake_still_publishes_snapshots_at_burst_limit() {
+        use metten_engine::sources::Connection;
+        let mut coordinator = Coordinator::new();
+        let worker = super::tests::paper_worker();
+        let k_token = worker.tokens()[metten_engine::sources::Stream::Book as usize];
+        let handle = coordinator.start_sources(worker).unwrap();
+        let kalshi_fence = Fence::new();
+        handle.notices[Provider::Kalshi.index()].send_replace(Some((
+            k_token,
+            Connection::Open,
+            Some(kalshi_fence.clone()),
+        )));
+        let mut latest = handle.latest.clone();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if latest.borrow().as_ref().is_some_and(|v| {
+                v.snapshot.sources.iter().any(|(s, c)| {
+                    *s == metten_engine::strategy::Source::Kalshi && *c == Connection::Open
+                })
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Kalshi did not open");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let tokens = {
+            let v = latest.borrow().clone().unwrap();
+            metten_engine::sources::STREAMS.map(|stream| {
+                v.snapshot
+                    .streams
+                    .iter()
+                    .find(|(s, ..)| *s == stream)
+                    .map(|(_, _, t)| *t)
+                    .unwrap()
+            })
+        };
+        for msg in [
+            r#"{"type":"subscribed","msg":{"sid":1,"channel":"orderbook_delta"}}"#,
+            r#"{"type":"orderbook_snapshot","sid":1,"seq":1,"msg":{"market_ticker":"KXBTC15M-0","yes_dollars_fp":[["0.35","10"],["0.40","5"]],"no_dollars_fp":[["0.55","8"],["0.58","4"]]}}"#,
+        ] {
             let mut item = Intake::new(
                 Provider::Kalshi,
-                fence,
-                worker.memory.copy(msg.as_bytes()).unwrap(),
+                &kalshi_fence,
+                handle.memory.copy(msg.as_bytes()).unwrap(),
                 Instant::now(),
             );
             item.source_tokens = Some(tokens);
-            item.receipt_ms = Some(at);
-            item
-        };
-        let tokens = worker.tokens();
-        let item = make_item(
-            &worker,
-            &fence,
-            r#"{"type":"subscribed","msg":{"sid":1,"channel":"orderbook_delta"}}"#,
-            1,
-            tokens,
-        );
-        worker.process(item, 1, 0, |_| Ok(())).unwrap();
-        let item = make_item(
-            &worker,
-            &fence,
-            r#"{"type":"orderbook_snapshot","sid":1,"seq":1,"msg":{"market_ticker":"KXBTC15M-0","yes_dollars_fp":[["0.35","10"],["0.40","5"]],"no_dollars_fp":[["0.55","8"],["0.58","4"]]}}"#,
-            2,
-            tokens,
-        );
-        worker.process(item, 2, 0, |_| Ok(())).unwrap();
-
-        // 1. Stale StreamToken on a quiet delta must fail with Stopped.
-        let mut stale_tokens = worker.tokens();
-        stale_tokens[Stream::Book as usize] = stale_tokens[Stream::Trades as usize];
-        let item = make_item(
-            &worker,
-            &fence,
-            r#"{"type":"orderbook_delta","sid":1,"seq":2,"msg":{"market_ticker":"KXBTC15M-0","side":"yes","price_dollars":"0.35","delta_fp":"1"}}"#,
-            3,
-            stale_tokens,
-        );
-        assert_eq!(
-            worker.process(item, 3, 0, |_| Ok(())),
-            Err(Failure::Stopped)
-        );
-
-        // Fresh worker for clock rebase fallback and pending ScheduleLoss checks.
-        let mut worker = super::tests::paper_worker();
-        let fence2 = Fence::new();
-        let book_token = worker.tokens()[Stream::Book as usize];
-        worker
-            .connection(Provider::Kalshi, book_token, Connection::Open, 0)
+            handle.intake.send(item).await.unwrap();
+        }
+        // Continuously saturate `handle.intake` with zero gaps so `rx.try_recv()` never returns
+        // Empty; without the 64-message burst cap, `latest.changed()` would never fire.
+        let stop_flood = Arc::new(AtomicBool::new(false));
+        let flag = stop_flood.clone();
+        let tx = handle.intake.clone();
+        let mem = handle.memory.clone();
+        let fence = kalshi_fence.clone();
+        let flooder = tokio::spawn(async move {
+            let mut seq = 1_u64;
+            while !flag.load(Ordering::Relaxed) {
+                seq += 1;
+                let msg = format!(
+                    r#"{{"type":"orderbook_delta","sid":1,"seq":{seq},"msg":{{"market_ticker":"KXBTC15M-0","side":"yes","price_dollars":"0.35","delta_fp":"1"}}}}"#
+                );
+                if let Ok(bytes) = mem.copy(msg.as_bytes()) {
+                    let mut item = Intake::new(Provider::Kalshi, &fence, bytes, Instant::now());
+                    item.source_tokens = Some(tokens);
+                    if tx.send(item).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        latest.borrow_and_update();
+        let mut published = 0usize;
+        let check_deadline = Instant::now() + Duration::from_secs(2);
+        while published < 5 {
+            let remaining = check_deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "worker starved snapshot publication under saturated intake (published {published}/5)"
+            );
+            if tokio::time::timeout(remaining, latest.changed())
+                .await
+                .is_ok_and(|r| r.is_ok())
+            {
+                published += 1;
+            }
+        }
+        stop_flood.store(true, Ordering::Relaxed);
+        let _ = flooder.await;
+        coordinator
+            .shutdown(Instant::now() + SHUTDOWN)
+            .await
             .unwrap();
-        let _listening = worker.snapshot(0).unwrap().paper_frame(Some(&[])).unwrap();
-        let tokens = worker.tokens();
-        for (at, msg) in [
-            (
-                1,
-                r#"{"type":"subscribed","msg":{"sid":1,"channel":"orderbook_delta"}}"#,
-            ),
-            (
-                2,
-                r#"{"type":"orderbook_snapshot","sid":1,"seq":1,"msg":{"market_ticker":"KXBTC15M-0","yes_dollars_fp":[["0.35","10"],["0.40","5"]],"no_dollars_fp":[["0.55","8"],["0.58","4"]]}}"#,
-            ),
-        ] {
-            let item = make_item(&worker, &fence2, msg, at, tokens);
-            worker.process(item, at, 0, |_| Ok(())).unwrap();
-        }
-
-        // 2. Clock rebase fallback: clearing paper.values makes the next quiet delta repopulate it.
-        {
-            let mut paper = worker.paper.lock().unwrap();
-            paper.values.clear();
-            paper.changes.clear();
-        }
-        let item = make_item(
-            &worker,
-            &fence2,
-            r#"{"type":"orderbook_delta","sid":1,"seq":2,"msg":{"market_ticker":"KXBTC15M-0","side":"yes","price_dollars":"0.35","delta_fp":"1"}}"#,
-            5,
-            tokens,
-        );
-        worker.process(item, 5, 0, |_| Ok(())).unwrap();
-        {
-            let paper = worker.paper.lock().unwrap();
-            assert_eq!(
-                paper.values.len(),
-                4,
-                "quiet delta after clock rebase must repopulate paper.values"
-            );
-            assert_eq!(
-                paper.changes.len(),
-                1,
-                "quiet delta after clock rebase must emit a change"
-            );
-        }
-
-        // 3. Pending ScheduleLoss ignores quiet delta without updating paper.heard.
-        worker.schedule.send_replace(Some(ScheduleLoss {
-            epoch: None,
-            reason: metten_engine::sources::Unavailable::MetadataChanged,
-            terminal: false,
-        }));
-        let heard_before = worker.paper.lock().unwrap().heard[Stream::Book as usize];
-        let item = make_item(
-            &worker,
-            &fence2,
-            r#"{"type":"orderbook_delta","sid":1,"seq":3,"msg":{"market_ticker":"KXBTC15M-0","side":"yes","price_dollars":"0.35","delta_fp":"1"}}"#,
-            6,
-            tokens,
-        );
-        worker.process(item, 6, 0, |_| Ok(())).unwrap();
-        assert_eq!(
-            worker.paper.lock().unwrap().heard[Stream::Book as usize],
-            heard_before,
-            "quiet delta during pending schedule loss must be ignored"
-        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

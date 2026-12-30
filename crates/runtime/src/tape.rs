@@ -31,28 +31,16 @@ const MAX_VALUES: usize = 100_000;
 fn is_book(field: &str) -> bool {
     matches!(field, "bid" | "buyable_ask")
 }
+fn recorded_identity(v: &FrameValue) -> &str {
+    if is_book(v.field) { "" } else { &v.identity }
+}
 fn same_key(a: &FrameValue, b: &FrameValue) -> bool {
     a.source == b.source && a.field == b.field && a.side == b.side && a.market == b.market
 }
-fn same_value(a: &FrameValue, b: &FrameValue) -> bool {
-    a.value == b.value && a.quantity == b.quantity && a.identity == b.identity
-}
-/// Whether two frames give the same key line, without writing either.
-fn same_record(a: &Frame, b: &Frame) -> bool {
-    let same_values = |a: &[(i64, usize, Vec<FrameValue>)], b: &[(i64, usize, Vec<FrameValue>)]| {
-        a.len() == b.len()
-            && a.iter().zip(b).all(|(a, b)| {
-                (a.0, a.1, a.2.len()) == (b.0, b.1, b.2.len())
-                    && (a.2.iter().zip(&b.2)).all(|(a, b)| same_key(a, b) && same_value(a, b))
-            })
-    };
-    a.series == b.series
-        && (a.read_utc, a.now_utc, a.rotated) == (b.read_utc, b.now_utc, b.rotated)
-        && (a.open, a.heard_utc, a.epochs, a.lost) == (b.open, b.heard_utc, b.epochs, b.lost)
-        && (&a.markets, &a.metadata) == (&b.markets, &b.metadata)
-        && (&a.confirmations, &a.results) == (&b.confirmations, &b.results)
-        && same_values(&a.changes, &b.changes)
-        && same_values(&a.seeds, &b.seeds)
+fn same_value_recorded(known: &FrameValue, raw: &FrameValue) -> bool {
+    known.value == raw.value
+        && known.quantity == raw.quantity
+        && known.identity.as_ref() == recorded_identity(raw)
 }
 fn seeds(frame: &Frame) -> impl Iterator<Item = &FrameValue> {
     frame.seeds.iter().flat_map(|(_, _, values)| values)
@@ -205,12 +193,16 @@ impl Decoder {
             (frame.seeds.iter().map(|s| (true, s))).chain(frame.changes.iter().map(|c| (false, c)))
         {
             for value in list {
-                match values.iter_mut().find(|k| same_key(&k.value, value)) {
-                    Some(known) if !known.seeded => known.value = value.clone(),
+                let mut stored = value.clone();
+                if is_book(stored.field) {
+                    stored.identity = Default::default();
+                }
+                match values.iter_mut().find(|k| same_key(&k.value, &stored)) {
+                    Some(known) if !known.seeded => known.value = stored,
                     Some(_) => {}
                     None => values.push(Known {
                         stream: *stream,
-                        value: value.clone(),
+                        value: stored,
                         mirror: None,
                         seeded,
                     }),
@@ -385,6 +377,243 @@ impl Decoder {
         })
     }
 
+    /// Applies a deserialized `Delta` in-place and verifies every field against `frame` without
+    /// cloning `known.frame` or building temporary `Vec<FrameValue>` copies. Used by `Encoder` to
+    /// verify the actual serialized JSON bytes in release builds.
+    fn apply_and_verify(&mut self, delta: Delta, frame: &Frame) -> Result<bool, String> {
+        let bad = |what: &str| format!("invalid {what} in a recorded delta");
+        let ticker = match &delta.s {
+            Some(name) => {
+                MarketSeries::find(name)
+                    .ok_or_else(|| format!("unknown series '{name}'"))?
+                    .ticker
+            }
+            None => self.ticker,
+        };
+        if ticker != frame.series.ticker {
+            return Ok(false);
+        }
+        let known = (self.series.get_mut(ticker)).ok_or("a recorded delta without its key line")?;
+        let now = self.now_utc.saturating_add(delta.n);
+        if now != frame.now_utc {
+            return Ok(false);
+        }
+        let ago = |ms: i64| now.saturating_sub(ms);
+        let read = known.frame.read_utc.saturating_sub(known.frame.now_utc);
+        known.frame.now_utc = now;
+        known.frame.read_utc = now.saturating_add(delta.r.unwrap_or(read));
+        if known.frame.read_utc != frame.read_utc {
+            return Ok(false);
+        }
+        self.now_utc = now;
+        self.ticker = ticker;
+
+        for (stream, shape) in delta.k {
+            if stream >= 6 || shape.iter().any(|&i| i >= known.values.len()) {
+                return Err(bad("shape"));
+            }
+            known.shapes.push((stream, shape));
+        }
+        let size = |shape: &Vec<usize>| shape.len() + 1;
+        if known.shapes.iter().map(|(_, s)| size(s)).sum::<usize>() > MAX_VALUES {
+            return Err(bad("number of shapes"));
+        }
+        if delta.c.len() != frame.changes.len() {
+            return Ok(false);
+        }
+        let mut given = 0;
+        for ((age, shape, cells), (exp_utc, exp_stream, exp_values)) in
+            delta.c.into_iter().zip(&frame.changes)
+        {
+            let (stream, indexes) = known.shapes.get(shape).ok_or_else(|| bad("change"))?;
+            given += size(indexes);
+            if given > MAX_VALUES {
+                return Err(bad("number of values"));
+            }
+            let utc = ago(age);
+            if utc != *exp_utc || *stream != *exp_stream || indexes.len() != exp_values.len() {
+                return Ok(false);
+            }
+            let mut cells = cells.into_iter();
+            for (&index, exp_val) in indexes.iter().zip(exp_values) {
+                let (value, quantity) = expected(&known.values, index);
+                let mut number = |expected| match cells.next().flatten() {
+                    None => Ok(expected),
+                    Some(text) if text.is_empty() => Ok(None),
+                    Some(text) => parse_decimal_opt(Some(&text)),
+                };
+                let (value, quantity) = (number(value)?, number(quantity)?);
+                let entry = &mut known.values[index];
+                entry.value.value = value;
+                entry.value.quantity = quantity;
+                if let Some(identity) = cells.next().flatten() {
+                    entry.value.identity = identity.into();
+                }
+                entry.seeded = true;
+                if !same_key(&entry.value, exp_val) || !same_value_recorded(&entry.value, exp_val) {
+                    return Ok(false);
+                }
+                move_last(&mut known.order, index);
+            }
+            if *stream != Stream::Coinbase as usize {
+                known.heard[*stream] = known.heard[*stream].max(Some(utc));
+            }
+        }
+
+        for (stream, age) in delta.h {
+            *known.heard.get_mut(stream).ok_or_else(|| bad("stream"))? = age.map(ago);
+        }
+        match delta.q {
+            Some(list) => {
+                if list.iter().any(|(_, stream)| *stream >= 6) {
+                    return Err(bad("stream"));
+                }
+                if list.len() != frame.confirmations.len() {
+                    return Ok(false);
+                }
+                let mut new_heard = [None; 6];
+                for ((age, s), &(exp_utc, exp_s)) in list.into_iter().zip(&frame.confirmations) {
+                    let utc = ago(age);
+                    if utc != exp_utc || s != exp_s {
+                        return Ok(false);
+                    }
+                    new_heard[s] = new_heard[s].max(Some(utc));
+                }
+                known.heard = new_heard;
+            }
+            None => {
+                let mut ci = 0;
+                for (s, h) in known.heard.iter().enumerate() {
+                    if let Some(utc) = *h {
+                        if frame.confirmations.get(ci) != Some(&(utc, s)) {
+                            return Ok(false);
+                        }
+                        ci += 1;
+                    }
+                }
+                if ci != frame.confirmations.len() {
+                    return Ok(false);
+                }
+            }
+        }
+        known.frame.heard_utc = known.heard;
+        for (stream, age) in delta.y {
+            let heard = known.frame.heard_utc.get_mut(stream);
+            *heard.ok_or_else(|| bad("stream"))? = age.map(ago);
+        }
+        if known.frame.heard_utc != frame.heard_utc {
+            return Ok(false);
+        }
+
+        for index in delta.g {
+            let value = known.values.get_mut(index).ok_or_else(|| bad("seed"))?;
+            value.seeded = !value.shown();
+        }
+        for (index, value, quantity, identity) in delta.a {
+            let entry = known.values.get_mut(index).ok_or_else(|| bad("seed"))?;
+            entry.value.value = parse_decimal_opt(value.as_deref())?;
+            entry.value.quantity = parse_decimal_opt(quantity.as_deref())?;
+            entry.value.identity = identity.into();
+            entry.seeded = true;
+        }
+        for index in delta.o {
+            if index >= known.values.len() {
+                return Err(bad("seed"));
+            }
+            move_last(&mut known.order, index);
+        }
+        // Verify seeds grouped by stream in first-appearance order without cloning `FrameValue`s.
+        let mut group_streams: [Option<usize>; 6] = [None; 6];
+        let mut group_pos: [usize; 6] = [0; 6];
+        let mut num_groups = 0usize;
+        for &i in &known.order {
+            let entry = &known.values[i];
+            if !entry.shown() {
+                continue;
+            }
+            let g = match group_streams[..num_groups]
+                .iter()
+                .position(|&s| s == Some(entry.stream))
+            {
+                Some(g) => g,
+                None => {
+                    if num_groups >= frame.seeds.len() {
+                        return Ok(false);
+                    }
+                    let (exp_utc, exp_stream, _) = &frame.seeds[num_groups];
+                    if *exp_utc != now || *exp_stream != entry.stream {
+                        return Ok(false);
+                    }
+                    group_streams[num_groups] = Some(entry.stream);
+                    num_groups += 1;
+                    num_groups - 1
+                }
+            };
+            let pos = group_pos[g];
+            let Some(exp_val) = frame.seeds[g].2.get(pos) else {
+                return Ok(false);
+            };
+            if !same_key(&entry.value, exp_val) || !same_value_recorded(&entry.value, exp_val) {
+                return Ok(false);
+            }
+            group_pos[g] = pos + 1;
+        }
+        if num_groups != frame.seeds.len() {
+            return Ok(false);
+        }
+        for g in 0..num_groups {
+            if group_pos[g] != frame.seeds[g].2.len() {
+                return Ok(false);
+            }
+        }
+
+        if let Some(open) = delta.open {
+            known.frame.open = open;
+        }
+        if known.frame.open != frame.open {
+            return Ok(false);
+        }
+        if let Some(epochs) = delta.epochs {
+            known.frame.epochs = epochs;
+        }
+        if known.frame.epochs != frame.epochs {
+            return Ok(false);
+        }
+        if delta.lost.unwrap_or_default() != frame.lost {
+            return Ok(false);
+        }
+        if let Some(markets) = delta.markets {
+            known.frame.markets = (markets.into_iter())
+                .map(TryInto::try_into)
+                .collect::<Result<_, _>>()?;
+        }
+        if known.frame.markets != frame.markets {
+            return Ok(false);
+        }
+        if let Some(results) = delta.results {
+            known.frame.results = (results.into_iter())
+                .map(TryInto::try_into)
+                .collect::<Result<_, _>>()?;
+        }
+        if known.frame.results != frame.results {
+            return Ok(false);
+        }
+        known.frame.rotated ^= delta.rotated;
+        if known.frame.rotated != frame.rotated {
+            return Ok(false);
+        }
+        if delta.metadata.len() != frame.metadata.len() {
+            return Ok(false);
+        }
+        for (m, (exp_utc, exp_market)) in delta.metadata.into_iter().zip(&frame.metadata) {
+            let market: crate::paper::FrameMarket = m.market.try_into()?;
+            if m.utc != *exp_utc || market != *exp_market {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// `frame` as a delta on what this decoder has read, or `None` where a value is new.
     fn delta(&self, frame: &Frame) -> Option<Delta> {
         let known = self.series.get(frame.series.ticker)?;
@@ -410,42 +639,61 @@ impl Decoder {
             delta.r = Some(read);
         }
 
-        let mut values = known.values.clone();
+        let mut owned_values: Option<Vec<Known>> = None;
         let mut order = known.order.clone();
-        let mut shapes = known.shapes.clone();
         let mut heard = known.heard;
-        for (utc, stream, list) in &frame.changes {
-            let indexes = (list.iter())
-                .map(|v| values.iter().position(|k| same_key(&k.value, v)))
-                .collect::<Option<Vec<_>>>()?;
-            let shape = (*stream, indexes);
-            let number = shapes.iter().position(|s| *s == shape).unwrap_or_else(|| {
-                shapes.push(shape.clone());
-                delta.k.push(shape.clone());
-                shapes.len() - 1
-            });
-            let mut cells: Cells = vec![];
-            for (&index, value) in shape.1.iter().zip(list) {
-                let (price, quantity) = expected(&values, index);
-                let text = |new: Option<Decimal>, expected| {
-                    (new != expected).then(|| new.map(|d| d.to_string()).unwrap_or_default())
-                };
-                cells.push(text(value.value, price));
-                cells.push(text(value.quantity, quantity));
-                let same = value.identity == values[index].value.identity;
-                cells.push((!same).then(|| value.identity.to_string()));
-                values[index].value = value.clone();
-                values[index].seeded = true;
-                move_last(&mut order, index);
-            }
-            while cells.last() == Some(&None) {
-                cells.pop();
-            }
-            delta.c.push((now.saturating_sub(*utc), number, cells));
-            if *stream != Stream::Coinbase as usize {
-                heard[*stream] = heard[*stream].max(Some(*utc));
+        if !frame.changes.is_empty() {
+            let values = owned_values.insert(known.values.clone());
+            for (utc, stream, list) in &frame.changes {
+                let indexes = (list.iter())
+                    .map(|v| values.iter().position(|k| same_key(&k.value, v)))
+                    .collect::<Option<Vec<_>>>()?;
+                let shape = (*stream, indexes);
+                let number = known
+                    .shapes
+                    .iter()
+                    .position(|s| *s == shape)
+                    .or_else(|| {
+                        delta
+                            .k
+                            .iter()
+                            .position(|s| *s == shape)
+                            .map(|i| known.shapes.len() + i)
+                    })
+                    .unwrap_or_else(|| {
+                        let id = known.shapes.len() + delta.k.len();
+                        delta.k.push(shape.clone());
+                        id
+                    });
+                let mut cells: Cells = Vec::with_capacity(shape.1.len() * 3);
+                for (&index, value) in shape.1.iter().zip(list) {
+                    let (price, quantity) = expected(values, index);
+                    let text = |new: Option<Decimal>, expected| {
+                        (new != expected).then(|| new.map(|d| d.to_string()).unwrap_or_default())
+                    };
+                    cells.push(text(value.value, price));
+                    cells.push(text(value.quantity, quantity));
+                    let rec_id = recorded_identity(value);
+                    let same = rec_id == values[index].value.identity.as_ref();
+                    cells.push((!same).then(|| rec_id.to_owned()));
+                    values[index].value.value = value.value;
+                    values[index].value.quantity = value.quantity;
+                    if !same {
+                        values[index].value.identity = rec_id.into();
+                    }
+                    values[index].seeded = true;
+                    move_last(&mut order, index);
+                }
+                while cells.last() == Some(&None) {
+                    cells.pop();
+                }
+                delta.c.push((now.saturating_sub(*utc), number, cells));
+                if *stream != Stream::Coinbase as usize {
+                    heard[*stream] = heard[*stream].max(Some(*utc));
+                }
             }
         }
+        let values: &[Known] = owned_values.as_deref().unwrap_or(&known.values);
 
         let age = |utc: Option<i64>| utc.map(|utc| now.saturating_sub(utc));
         let confirmed = latest(&frame.confirmations);
@@ -480,11 +728,11 @@ impl Decoder {
         }
         for (index, entry) in values.iter().enumerate() {
             match seeds(frame).find(|v| same_key(&entry.value, v)) {
-                Some(v) if !same_value(&entry.value, v) => delta.a.push((
+                Some(v) if !same_value_recorded(&entry.value, v) => delta.a.push((
                     index,
                     v.value.map(|d| d.to_string()),
                     v.quantity.map(|d| d.to_string()),
-                    v.identity.to_string(),
+                    recorded_identity(v).to_owned(),
                 )),
                 seed if seed.is_some() != entry.shown() => delta.g.push(index),
                 _ => {}
@@ -497,41 +745,41 @@ impl Decoder {
 /// Writes frames as the lines a [`Decoder`] turns back into exactly those frames, but for the
 /// identities of book events: those are compared by price and size only, so nothing reads them.
 #[derive(Default)]
-pub(crate) struct Encoder(Decoder);
+pub(crate) struct Encoder {
+    decoder: Decoder,
+    buf: Vec<u8>,
+}
 
 impl Encoder {
-    pub(crate) fn line(&mut self, mut frame: Frame) -> Result<Vec<u8>, String> {
-        for (_, _, values) in frame.changes.iter_mut().chain(&mut frame.seeds) {
-            for value in values.iter_mut().filter(|v| is_book(v.field)) {
-                value.identity = Default::default();
-            }
-        }
-        let frame = &frame;
-        let whole = |frame: &Frame| {
-            serde_json::to_vec(&RecordedFrame::from_frame(frame)).map_err(|e| e.to_string())
-        };
-        // Read every delta back before trusting it: a frame it cannot express stays a key line.
-        let short = match self.0.delta(frame) {
+    pub(crate) fn line(&mut self, frame: &Frame) -> Result<&[u8], String> {
+        // Read every delta back from its serialized JSON bytes before trusting it: a frame it
+        // cannot express (or any mismatch) stays a full key line.
+        let ok = match self.decoder.delta(frame) {
             Some(delta) => {
-                let short = serde_json::to_vec(&delta).map_err(|e| e.to_string())?;
-                let read = serde_json::from_slice(&short)
+                self.buf.clear();
+                serde_json::to_writer(&mut self.buf, &delta).map_err(|e| e.to_string())?;
+                serde_json::from_slice::<Delta>(&self.buf)
                     .map_err(|e| e.to_string())
-                    .and_then(|delta| self.0.apply(delta));
-                read.is_ok_and(|read| same_record(&read, frame))
-                    .then_some(short)
+                    .and_then(|d| self.decoder.apply_and_verify(d, frame))
+                    .unwrap_or(false)
             }
-            None => None,
+            None => false,
         };
-        let mut line = match short {
-            Some(short) => short,
-            None => {
-                // Replaces all a refused delta changed: it touches only its own series.
-                self.0.load(frame);
-                whole(frame)?
+        if !ok {
+            // Replaces all a refused delta changed: it touches only its own series.
+            self.decoder.load(frame);
+            let mut key_frame = frame.clone_payload();
+            for (_, _, values) in key_frame.changes.iter_mut().chain(&mut key_frame.seeds) {
+                for value in values.iter_mut().filter(|v| is_book(v.field)) {
+                    value.identity = Default::default();
+                }
             }
-        };
-        line.push(b'\n');
-        Ok(line)
+            self.buf.clear();
+            serde_json::to_writer(&mut self.buf, &RecordedFrame::from_frame(&key_frame))
+                .map_err(|e| e.to_string())?;
+        }
+        self.buf.push(b'\n');
+        Ok(&self.buf)
     }
 }
 
@@ -974,7 +1222,7 @@ mod tests {
         let expected: Vec<_> = expected.iter().map(whole).collect();
         let (mut encoder, mut deltas, mut bytes) = (Encoder::default(), 0, 0);
         for frame in &frames {
-            let line = encoder.line(frame.clone()).unwrap();
+            let line = encoder.line(frame).unwrap();
             deltas += usize::from(line.starts_with(DELTA_PREFIX));
             bytes += line.len();
         }
@@ -1096,5 +1344,63 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    /// A deliberately broken delta (wrong time, wrong open flag, wrong rotated flag, wrong price)
+    /// must still be caught in release builds by `apply_and_verify` after JSON read-back.
+    #[test]
+    fn deliberately_corrupted_delta_is_caught_in_release_verification() {
+        let frames = feed(Default::default(), 7, 1);
+        let base = &frames[0];
+        let next = &frames[1];
+        let mut decoder = Decoder::default();
+        decoder.load(base);
+        let good = decoder.delta(next).expect("delta produced");
+
+        // Uncorrupted JSON passes read-back verification.
+        let good_json = serde_json::to_vec(&good).unwrap();
+        let parsed: Delta = serde_json::from_slice(&good_json).unwrap();
+        assert_eq!(decoder.clone().apply_and_verify(parsed, next), Ok(true));
+
+        // 1. Corrupted timestamp (`n`).
+        let mut bad_time = serde_json::from_slice::<Delta>(&good_json).unwrap();
+        bad_time.n += 1;
+        assert_eq!(decoder.clone().apply_and_verify(bad_time, next), Ok(false));
+
+        // 2. Corrupted `open` flag.
+        let mut bad_open = serde_json::from_slice::<Delta>(&good_json).unwrap();
+        bad_open.open = Some([!next.open[0], next.open[1], next.open[2], next.open[3]]);
+        assert_eq!(decoder.clone().apply_and_verify(bad_open, next), Ok(false));
+
+        // 3. Corrupted `rotated` flag.
+        let mut bad_rot = serde_json::from_slice::<Delta>(&good_json).unwrap();
+        bad_rot.rotated = !bad_rot.rotated;
+        assert_eq!(decoder.clone().apply_and_verify(bad_rot, next), Ok(false));
+
+        // 4. Corrupted change price cell on a frame with changes.
+        let mut d2 = Decoder::default();
+        d2.load(&frames[0]);
+        let (with_change, delta2) = frames[1..]
+            .iter()
+            .find_map(|f| {
+                if !f.changes.is_empty()
+                    && let Some(delta) = d2.delta(f)
+                {
+                    return Some((f, delta));
+                }
+                d2.load(f);
+                None
+            })
+            .expect("delta for change frame");
+        let json2 = serde_json::to_vec(&delta2).unwrap();
+        let mut bad_price: Delta = serde_json::from_slice(&json2).unwrap();
+        if let Some((_, _, cells)) = bad_price.c.first_mut() {
+            if let Some(first) = cells.first_mut() {
+                *first = Some("99.99".into());
+            } else {
+                cells.push(Some("99.99".into()));
+            }
+        }
+        assert_eq!(d2.apply_and_verify(bad_price, with_change), Ok(false));
     }
 }

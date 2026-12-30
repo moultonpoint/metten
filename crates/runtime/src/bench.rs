@@ -1039,7 +1039,7 @@ fn tape_digest(frames: &[Frame]) -> String {
     let mut encoder = crate::tape::Encoder::default();
     let mut hash = Sha256::new();
     for frame in frames {
-        hash.update(encoder.line(frame.clone_payload()).unwrap());
+        hash.update(encoder.line(frame).unwrap());
     }
     hex(hash)
 }

@@ -401,6 +401,7 @@ impl RecordedFrame {
             deferred: false,
             open: self.open,
             blocked: [false; 6],
+            refused: false,
             heard_utc: self.heard_utc,
             epochs: self.epochs,
             lost: self.lost,
@@ -1303,6 +1304,7 @@ mod tests {
             deferred: false,
             open: [true, true, false, true],
             blocked: [false; 6],
+            refused: false,
             heard_utc: [
                 Some(1_700_000_000_100),
                 Some(1_700_000_000_110),
@@ -2330,6 +2332,7 @@ mod tests {
                 let frame = Frame {
                     now_utc,
                     blocked,
+                    refused: blocked[0],
                     ..Default::default()
                 };
                 lines.extend(encoder.line(frame).unwrap());

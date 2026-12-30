@@ -376,7 +376,7 @@ pub fn dispatch(
                         }));
                     }
                     if let Some(code) = missing_go_source(&frame, &reqs) {
-                        return Err(Failure::new(code));
+                        return Err(Failure::new(down(&frame, code)));
                     }
                     utc = frame.read_utc;
                     go = Some(frame);
@@ -478,7 +478,7 @@ pub fn dispatch(
                 let connected = frame.open[strategy::Source::Kalshi as usize];
                 let results = settlements(&pending, &frame.results, at, go);
                 if results.is_empty() && !connected {
-                    return Err(Failure::new("kalshi_disconnected"));
+                    return Err(Failure::new(down(&frame, "kalshi_disconnected")));
                 }
                 if results.len() == pending.len()
                     || !connected
@@ -665,9 +665,12 @@ pub struct Frame {
     /// Access per `strategy::Source as usize`: connected, enabled and its stream not blocked.
     pub open: [bool; 4],
     /// Per `sources::Stream as usize`: Kalshi refused the stream or sent data that cannot be read,
-    /// and it stays unused on this connection. Only the wait before a start reads this; it is not
-    /// recorded, and a replayed frame has none.
+    /// and it stays unused on this connection. Not a refusal that passes: that is asked again.
+    /// Only the wait before a start reads this; it is not recorded, and a replayed frame has none.
     pub blocked: [bool; 6],
+    /// Kalshi refused access to the book or a market read, and is not asked again by this process.
+    /// Used and left out of the record as `blocked` is.
+    pub refused: bool,
     /// Per `sources::Stream as usize`: the last frame proving that stream connected and in
     /// sequence (decision 7).
     pub heard_utc: [Option<i64>; 6],
@@ -707,6 +710,7 @@ impl Frame {
             deferred: self.deferred,
             open: self.open,
             blocked: self.blocked,
+            refused: self.refused,
             heard_utc: self.heard_utc,
             epochs: self.epochs,
             lost: self.lost,
@@ -731,6 +735,7 @@ impl Frame {
             deferred: self.deferred,
             open: self.open,
             blocked: self.blocked,
+            refused: self.refused,
             heard_utc: self.heard_utc,
             epochs: self.epochs,
             lost: [false; 6],
@@ -877,6 +882,14 @@ fn stream(r: &strategy::SourceRequirement) -> usize {
     crate::ledger::stream_for_requirement(r)
 }
 
+/// Kalshi's own code while it refuses access: a wait for that has a limit, one for an outage none.
+fn down(frame: &Frame, code: &'static str) -> &'static str {
+    if code == "kalshi_disconnected" && frame.refused {
+        "kalshi_refused"
+    } else {
+        code
+    }
+}
 /// Checks Go eligibility against one observed `Frame` using the exact same rules for live observed
 /// runs and deterministic frame replays. Returns the first missing source error code, if any.
 pub(crate) fn missing_go_source(
@@ -2217,9 +2230,9 @@ pub fn check_entry() -> Option<i32> {
 /// Touching this file in the workspace stops a `--paper-run` after the current market.
 pub const STOP_FILE: &str = "stop-after-market";
 const RUN_POLL: Duration = Duration::from_millis(250);
-/// How long Go may keep finding the engine busy before a first start gives up. A source that is
-/// down has no limit: Go waits for it until it is back or the operator stops the command. A
-/// stream Kalshi blocked ends the wait at once.
+/// How long Go may keep finding the engine busy, or market data refused, before a first start gives
+/// up. A source that is down has no limit: Go waits for it until it is back or the operator stops
+/// the command. A stream Kalshi blocked ends the wait at once.
 pub(crate) const LATE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 /// How long a stopped `--paper-run` asks for its last holdings' final results before printing.
 const SETTLE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 300 });
@@ -2418,11 +2431,11 @@ pub fn paper_run_with_stop(
             let mut reconnected = (!restarted).then(Instant::now);
             let mut waiting = ("", Instant::now());
             let run_id = loop {
-                if let Some(reason) = refused() {
-                    return Err(reason);
-                }
                 if stop_requested() {
                     return Ok(None);
+                }
+                if let Some(reason) = refused() {
+                    return Err(reason);
                 }
                 match paper(go.clone()) {
                     Ok(reply) => {
@@ -2430,7 +2443,12 @@ pub fn paper_run_with_stop(
                             .map_err(|e| e.code)?;
                     }
                     // `busy`: the run before is still finishing its last input.
-                    Err(e) if e.code.ends_with("_disconnected") || e.code == "busy" => {
+                    // `kalshi_refused`: only a new process asks Kalshi again. Docker allows few, so
+                    // each waits first, for the refusal to pass.
+                    Err(e)
+                        if e.code.ends_with("_disconnected")
+                            || matches!(e.code, "busy" | "kalshi_refused") =>
+                    {
                         let source = match e.code {
                             "kalshi_disconnected" => Some(strategy::Source::Kalshi),
                             "brti_disconnected" => Some(strategy::Source::Brti),
@@ -2442,8 +2460,13 @@ pub fn paper_run_with_stop(
                             eprintln!("paper run waiting: {}", e.code);
                             waiting = (e.code, Instant::now());
                         } else if source.is_none() && waiting.1.elapsed() >= late {
+                            let why = if e.code == "busy" {
+                                "the run before was still busy"
+                            } else {
+                                "kalshi access refused (check KALSHI_KEY_ID and KALSHI_PRIVATE_KEY_PATH), still"
+                            };
                             return Err(format!(
-                                "paper run not started: the run before was still busy after {} s",
+                                "paper run not started: {why} after {} s",
                                 late.as_secs()
                             ));
                         }
@@ -2628,7 +2651,7 @@ pub fn paper_run_with_stop(
 /// Asks for stopped run `run_id`'s pending results as the window's Check remaining outcomes does,
 /// until `run` (its summary) holds none, `limit` passes or `interrupt` asks it to end; then, what
 /// it was waiting on. A wait that can be interrupted does not count time Kalshi is down against
-/// `limit`, unless Kalshi `refused` access.
+/// `limit`, unless Kalshi `refused` the key or answers `kalshi_refused`; results are still read then.
 /// Results are read by Kalshi's source task, which reconnects by itself but ends for good when
 /// access is refused; while Kalshi is down the wait connects it again, as the window's Connect does
 /// (that restarts only a task that has ended).
@@ -2652,6 +2675,7 @@ fn settle(
         if pass >= settle_by {
             return Ok(Some(match blocker {
                 Some("kalshi_disconnected") => "Kalshi not connected",
+                Some("kalshi_refused") => "Kalshi refused access",
                 Some(_) => "the run had not ended",
                 None => "Kalshi had not published it",
             }));
@@ -2661,8 +2685,13 @@ fn settle(
                 *run = reply["run"].clone();
                 blocker = None;
             }
-            Err(e) if matches!(e.code, "run_active" | "kalshi_disconnected") => {
-                if e.code == "kalshi_disconnected"
+            Err(e)
+                if matches!(
+                    e.code,
+                    "run_active" | "kalshi_disconnected" | "kalshi_refused"
+                ) =>
+            {
+                if e.code != "run_active"
                     && reconnected.is_none_or(|at| at.elapsed() >= RECONNECT_EVERY)
                 {
                     reconnected = Some(Instant::now());

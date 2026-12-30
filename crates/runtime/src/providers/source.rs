@@ -46,6 +46,8 @@ pub struct SourceWorker {
     blocked: [bool; 6],
     /// Stopped because Kalshi refused access: stays blocked across connections.
     refused: [bool; 6],
+    /// Blocked streams Kalshi refused for a reason that passes, asked for again on this connection.
+    again: [Again; 6],
     index_requested: bool,
     enabled: [bool; 4],
     failed_links: [Option<Fence>; 3],
@@ -55,6 +57,24 @@ pub struct SourceWorker {
     pub(super) lease: Option<u64>,
     paper: Arc<std::sync::Mutex<Paper>>,
     _base_charge: Arc<tokio::sync::OwnedSemaphorePermit>,
+}
+/// When a stream Kalshi refused with a passing code is asked for again, in worker milliseconds.
+#[derive(Clone, Copy, Default)]
+struct Again {
+    due: Option<u64>,
+    refused_at: u64,
+    refusals: u32,
+}
+impl Again {
+    /// 5 s after a refusal, doubling to 60 s while they follow each other.
+    fn refused(&mut self, at: u64) {
+        if at.saturating_sub(self.refused_at) > 90_000 {
+            self.refusals = 0;
+        }
+        self.due = Some(at.saturating_add((5_000 << self.refusals.min(4)).min(60_000)));
+        self.refused_at = at;
+        self.refusals = self.refusals.saturating_add(1);
+    }
 }
 /// Accepted changes a stream may hold for the observed paper run between its reads.
 const PAPER_CHANGES: usize = 128;
@@ -377,6 +397,7 @@ impl SourceWorker {
             progress: None,
             blocked: [false; 6],
             refused: [false; 6],
+            again: Default::default(),
             index_requested: false,
             enabled: [true; 4],
             seen_revocations: [0; 4],
@@ -412,6 +433,7 @@ impl SourceWorker {
             requirements: self.requirements.clone(),
             blocked: self.blocked,
             refused: self.refused,
+            again: self.again.map(|a| a.due.is_some()),
             enabled: self.enabled,
             failures: std::array::from_fn(|i| {
                 self.links[i]
@@ -465,6 +487,7 @@ impl SourceWorker {
         for stream in provider_streams(provider) {
             let i = *stream as usize;
             self.blocked[i] = !self.enabled[stream.source() as usize] || self.refused[i];
+            self.again[i] = Again::default();
         }
         if state == metten_engine::sources::Connection::Open {
             self.failed_links[provider.index()] = None;
@@ -682,6 +705,7 @@ impl SourceWorker {
         let enabled = self.enabled;
         let blocked = &mut self.blocked;
         let refused = &mut self.refused;
+        let again = &mut self.again;
         let schedule = self.schedule.clone();
         let paper = &self.paper;
         let mut accepted = None;
@@ -822,9 +846,16 @@ impl SourceWorker {
                 if blocked[stream as usize] {
                     return Ok(());
                 }
-                // Kalshi's codes for a channel error, a command timeout and too many requests pass
-                // by themselves: a new connection subscribes again.
-                if matches!(code, 10 | 18 | 27) {
+                // A command timeout and too many requests pass by themselves. Nothing trades without
+                // the book and the market's own events, so a new connection asks for those again,
+                // as after a channel error. Any other stream is asked for again on this one: the
+                // strategies that do not read it keep the rest (issue #142).
+                let passes = matches!(code, 18 | 27);
+                let needed = matches!(
+                    stream,
+                    metten_engine::sources::Stream::Book | metten_engine::sources::Stream::Metadata
+                );
+                if code == 10 || passes && needed {
                     if let Ok(mut paper) = paper.lock() {
                         paper.lose(
                             provider_streams(Provider::Kalshi),
@@ -835,9 +866,11 @@ impl SourceWorker {
                         dropped = true;
                         return Err(Failure::Transport);
                     }
-                    // Retried 5 to 60 s apart: at a fixed pace, repeats would keep cutting off the
-                    // streams that work, and add to too many requests.
+                    // Retried 5 to 60 s apart: a fixed pace would add to too many requests.
                     return Err(Failure::Unavailable);
+                }
+                if passes {
+                    again[stream as usize].refused(at);
                 }
                 let scopes = if stream == metten_engine::sources::Stream::Metadata {
                     &MARKET_STREAMS[..]
@@ -1203,6 +1236,7 @@ pub struct SourceView {
     epoch_utc_ms: i64,
     blocked: [bool; 6],
     refused: [bool; 6],
+    again: [bool; 6],
     enabled: [bool; 4],
     failures: [Option<Failure>; 3],
     revocations: [u64; 4],
@@ -1418,6 +1452,7 @@ impl SourceWorker {
             for &stream in streams {
                 self.blocked[stream as usize] = !enabled;
                 self.refused[stream as usize] = false;
+                self.again[stream as usize] = Again::default();
                 if let Some(progress) = &self.progress {
                     progress.send_modify(|p| {
                         p.tokens[stream as usize] = Some(self.state.token(stream));
@@ -1567,10 +1602,7 @@ impl SourceView {
         let sources: Vec<_> = self.snapshot.sources.iter().map(|(source, state)| {
             let i = *source as usize;
             json!({"source": source_name(*source), "enabled": self.enabled[i],
-                "connection": if self.enabled[i] && *source == metten_engine::strategy::Source::Kalshi && self.refused[Stream::Book as usize] {
-                    // Kalshi refused the book or a market read: no connection brings it back.
-                    "access_refused"
-                } else if !self.enabled[i] || (*state==Connection::Open && !self.current(match i {0|1=>super::Provider::Kalshi,2=>super::Provider::Coinbase,_=>super::Provider::Kraken})) { "disconnected" } else { match state {
+                "connection": if !self.enabled[i] || (*state==Connection::Open && !self.current(match i {0|1=>super::Provider::Kalshi,2=>super::Provider::Coinbase,_=>super::Provider::Kraken})) { "disconnected" } else { match state {
                     Connection::Disconnected => "disconnected", Connection::MissingConfiguration => "missing_credentials",
                     Connection::Connecting => "connecting", Connection::Open => "open", Connection::AccessRefused => "access_refused" } }})
         }).collect();
@@ -1963,8 +1995,9 @@ impl SourceView {
                     Stream::Kraken => Source::Kraken,
                     _ => Source::Kalshi,
                 };
-                self.enabled[source as usize] && self.blocked[s as usize]
+                self.enabled[source as usize] && self.blocked[s as usize] && !self.again[s as usize]
             }),
+            refused: self.refused[Stream::Book as usize],
             heard_utc: paper.heard.map(|h| h.filter(|ms| *ms <= now).map(utc)),
             epochs: epochs(&paper),
             markets,
@@ -2541,6 +2574,7 @@ impl Coordinator {
                 if source.observe_stops(at).is_err() || source.advance(at, |_| Ok(())).is_err() {
                     return;
                 }
+                source.ask_again(at);
                 if let Ok(command) = command_rx.try_recv() {
                     match command {
                         SourceCommand::Connection {
@@ -3020,6 +3054,54 @@ impl SourceWorker {
         }
         self.tickers = tickers;
         Ok(())
+    }
+    /// Asks again for each stream whose passing refusal has waited long enough. What it cannot send
+    /// now stays due.
+    fn ask_again(&mut self, at: u64) {
+        use metten_engine::sources::Stream;
+        for stream in [Stream::Trades, Stream::Brti] {
+            let i = stream as usize;
+            if self.again[i].due.is_none_or(|due| at < due) {
+                continue;
+            }
+            if stream == Stream::Trades && self.blocked[Stream::Metadata as usize] {
+                // All market data has stopped until a new connection.
+                self.again[i].due = None;
+                continue;
+            }
+            let token = self.state.token(stream);
+            let (Some(progress), Some(outbound), Some(id)) = (
+                &self.progress,
+                &self.controls[0],
+                self.command_id.checked_add(1),
+            ) else {
+                continue;
+            };
+            let control = match (stream, self.kalshi.sid(stream)) {
+                (_, None) => subscription(stream, id, &self.tickers),
+                // Subscribed already: what was refused is its index list or its new markets.
+                (Stream::Brti, Some(sid)) => Some(Control::KalshiIndexes {
+                    id,
+                    sid,
+                    token: Some(token),
+                }),
+                (_, Some(sid)) => (!self.tickers.is_empty()).then(|| Control::KalshiTradeUpdate {
+                    id,
+                    sid,
+                    action: BookAction::Add,
+                    markets: self.tickers.clone(),
+                    token,
+                }),
+            };
+            // With no market open there are no trades to ask for yet.
+            let Some(control) = control else { continue };
+            progress.send_modify(|p| p.tokens[i] = Some(token));
+            if outbound.try_send(control).is_ok() {
+                self.command_id = id;
+                self.blocked[i] = false;
+                self.again[i].due = None;
+            }
+        }
     }
     pub fn advance(
         &mut self,

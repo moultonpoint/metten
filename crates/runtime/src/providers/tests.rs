@@ -3063,7 +3063,7 @@ async fn a_market_read_refused_or_unreadable_reconnects_or_shows_refused_access(
             tokio::time::sleep(Duration::from_secs(1)).await;
             assert!(refusal().unwrap().starts_with("kalshi access refused"));
             let view = handle.latest.borrow().clone().unwrap();
-            assert!(!view.stream_current(Stream::Book));
+            assert!(!view.paper_frame(None).unwrap().open[0]);
             owner.shutdown(Instant::now() + SHUTDOWN).await.unwrap();
             peer.abort();
             continue;
@@ -3540,6 +3540,8 @@ async fn a_start_waits_out_too_many_book_requests() {
 async fn a_refusal_that_repeats_is_retried_slowly_and_leaves_another_series_alone() {
     let refused = Refusing::start("cfbenchmarks_value", 27, u32::MAX).await;
     let other = Refusing::start("cfbenchmarks_value", 27, 0).await;
+    let (result, started, _) = other.first_start("cfbenchmarks_value", 20).await;
+    assert!(started && result.is_ok(), "{result:?}");
     let began = Instant::now();
     let (result, started, asks) = refused.first_start("cfbenchmarks_value", 80).await;
     assert!(began.elapsed() >= Duration::from_secs(19));
@@ -3547,8 +3549,6 @@ async fn a_refusal_that_repeats_is_retried_slowly_and_leaves_another_series_alon
     // At 0, 5 and 15 s; the next is due at 35 s.
     assert_eq!(refused.connections(), 3);
     assert_eq!(other.connections(), 1);
-    let (result, started, _) = other.first_start("cfbenchmarks_value", 20).await;
-    assert!(started && result.is_ok(), "{result:?}");
     refused.stop().await;
     other.stop().await;
 }

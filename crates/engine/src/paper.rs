@@ -2248,7 +2248,10 @@ impl Input {
         };
         #[cfg(debug_assertions)]
         if materialized.is_none() {
-            self.canonical()?;
+            assert!(
+                self.canonical().is_ok(),
+                "validate_canonical accepted an input rejected by canonical()"
+            );
         }
         Ok(materialized)
     }

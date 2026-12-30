@@ -3621,6 +3621,90 @@ mod paper_transaction_tests {
             bad_text.validate_canonical().unwrap_err().code,
             bad_text.canonical().unwrap_err().code
         );
+        // `receipt_ms > at_ms` and repeated `binding_id` in `SourceBook` must be rejected by
+        // `validate_canonical()` with the exact same error code as `canonical()`.
+        let bad_receipt_clock = Input {
+            context: ctx,
+            ordinal: 1,
+            virtual_ms: 100,
+            payload: Payload::Source(Envelope {
+                clock: Clock {
+                    at_ms: 100,
+                    receipt_ms: 101,
+                    received_through_ms: 100,
+                    completed_frontier_ms: 0,
+                },
+                provider_identity: None,
+                provider_time_utc: None,
+                event: SourceEvent::Advance,
+            }),
+        };
+        assert_eq!(
+            bad_receipt_clock.validate_canonical().unwrap_err().code,
+            "range"
+        );
+        assert_eq!(bad_receipt_clock.canonical().unwrap_err().code, "range");
+        let book_entry = crate::paper::Book {
+            source_market_id: "M1".into(),
+            source_contract_id: "C1".into(),
+            side: Side::Yes,
+            binding_id: 1,
+            source_generation: 0,
+            value_transaction: 0,
+            observation_number: 1,
+            ask: Decimal::parse("50").unwrap(),
+            available_millionths: 1_000_000,
+            accepted_ms: 100,
+            valid_until_ms: 10_000,
+        };
+        let dup_book_input = Input {
+            context: ctx,
+            ordinal: 1,
+            virtual_ms: 100,
+            payload: Payload::SourceBook {
+                envelope: Envelope {
+                    clock: Clock {
+                        at_ms: 100,
+                        receipt_ms: 100,
+                        received_through_ms: 100,
+                        completed_frontier_ms: 0,
+                    },
+                    provider_identity: None,
+                    provider_time_utc: None,
+                    event: SourceEvent::Update {
+                        stream: Stream::Book,
+                        token: tokens[Stream::Book as usize],
+                        updates: vec![BindingUpdate {
+                            binding: BindingDescriptor {
+                                binding_id: 1,
+                                input_id: "selected_side_ask".into(),
+                                scope: BindingScope::Contract {
+                                    market_id: "M1".into(),
+                                    contract_id: "C1".into(),
+                                    side: Side::Yes,
+                                },
+                            },
+                            unit: RuleUnit::ContractCents,
+                            value: Some(ValueUpdate::Observation {
+                                number: 1,
+                                value: Decimal::parse("50").unwrap(),
+                            }),
+                            valid_until_ms: Some(10_000),
+                        }],
+                        coverage: vec![],
+                    },
+                },
+                books: vec![book_entry.clone(), book_entry],
+            },
+        };
+        assert_eq!(
+            dup_book_input.validate_canonical().unwrap_err().code,
+            "unavailable_evidence"
+        );
+        assert_eq!(
+            dup_book_input.canonical().unwrap_err().code,
+            "unavailable_evidence"
+        );
         // Large input that passes per-field bounds (128 updates, <=128-byte strings) but exceeds
         // the 65,536-byte canonical JSON limit must be caught by `validate_canonical()`.
         let huge_updates: Vec<BindingUpdate> = (0..128)

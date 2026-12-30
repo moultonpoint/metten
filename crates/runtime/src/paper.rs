@@ -2220,13 +2220,13 @@ const RUN_POLL: Duration = Duration::from_millis(250);
 /// How long Go may keep finding the engine busy before a first start gives up. A source that is
 /// down has no limit: Go waits for it until it is back or the operator stops the command. A
 /// stream Kalshi blocked ends the wait at once.
-const LATE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+pub(crate) const LATE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 /// How long a stopped `--paper-run` asks for its last holdings' final results before printing.
 const SETTLE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 300 });
 /// How long a holding left by the run before may take to settle before Go: its market may still
 /// have a whole window to run when that run ended, then its result is published. A restart's Go
 /// also waits this long for a busy engine.
-const GO_SETTLE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 4 } else { 1200 });
+pub(crate) const GO_SETTLE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 4 } else { 1200 });
 /// How often a wait connects a source again while it is down.
 const RECONNECT_EVERY: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
 /// Decision 4 (issue #99): a run the engine stopped on an error starts again, at most this many
@@ -2984,7 +2984,7 @@ fn check(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
     struct Workspace(std::path::PathBuf);
@@ -6199,6 +6199,17 @@ mod tests {
         let engine = Engine::open(held.join("session.sqlite")).unwrap();
         assert!(engine.paper_latest().unwrap().unwrap().pending_holdings);
     }
+    /// Runs `files` in `dir` until run 1 is stopped with a holding whose market has closed, unsettled.
+    pub(crate) fn leave_a_holding(dir: &std::path::Path) -> Arc<Engine> {
+        let engine = Engine::open(dir.join("session.sqlite")).map(Arc::new);
+        let text = [&*yes_at_most_50(), RUN_SETTINGS];
+        let feed = moving(u64::MAX);
+        let (result, _, _) = headless(&engine, dir, text, feed, |_| Ok(()), None, 0, any);
+        assert!(result.is_err());
+        let run = engine.as_ref().unwrap().paper_latest().unwrap().unwrap();
+        assert!(run.run_id == "1" && run.pending_holdings);
+        engine.unwrap()
+    }
     /// `observe` with Kalshi's live stream down from read `from` on, as the live run's source
     /// reported it at the close (issue #99); results read over HTTP still arrive.
     fn offline(from: u64, observe: Observe) -> Observe {
@@ -6408,6 +6419,25 @@ mod tests {
             });
             assert_eq!(result.unwrap(), json!({"earlier_runs": []}));
         }
+    }
+    /// A stop that arrives with a refused key still ends the start cleanly: after an error Docker
+    /// would start the bot again, and that start deletes the stop file.
+    #[test]
+    fn paper_run_a_stop_beats_a_refusal_that_arrives_with_it() {
+        let polls = std::cell::Cell::new(0);
+        let signal = AtomicBool::new(false);
+        let result = first_start(
+            &signal,
+            &|| (polls.get() == 2).then(|| "kalshi access refused".into()),
+            &mut |stop| {
+                polls.set(polls.get() + 1);
+                if polls.get() == 2 {
+                    std::fs::write(stop, "").unwrap();
+                }
+                Failure::new("kalshi_disconnected")
+            },
+        );
+        assert_eq!(result.unwrap(), json!({"earlier_runs": []}));
     }
     /// Waiting out an outage never waits on a refused key or a database fault: each ends the
     /// command at its next poll, however long Kalshi was down before.

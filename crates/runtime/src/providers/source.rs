@@ -4052,7 +4052,7 @@ fn clock_discontinuity(monotonic_ms: i64, utc_delta_ms: i64, idle_wait: bool) ->
 }
 
 /// `ms` as UTC text to the millisecond, e.g. `2026-12-07T05:15:00.000Z`.
-fn utc_text(ms: i64) -> String {
+pub(super) fn utc_text(ms: i64) -> String {
     let (days, ms) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
     let z = days + 719_468;
     let era = z.div_euclid(146_097);

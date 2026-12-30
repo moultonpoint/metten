@@ -178,10 +178,10 @@ impl From<&FrameValue> for WireValue {
             source: source_to_str(v.source).into(),
             field: v.field.into(),
             side: v.side.map(|s| side_to_str(s).into()),
-            market: v.market.clone(),
+            market: v.market.as_deref().map(Into::into),
             value: v.value.map(|d| d.to_string()),
             quantity: v.quantity.map(|d| d.to_string()),
-            identity: v.identity.clone(),
+            identity: v.identity.to_string(),
         }
     }
 }
@@ -197,10 +197,10 @@ impl TryFrom<WireValue> for FrameValue {
                 None => None,
                 Some(s) => Some(str_to_side(s)?),
             },
-            market: w.market,
+            market: w.market.map(Into::into),
             value: parse_decimal_opt(w.value.as_deref())?,
             quantity: parse_decimal_opt(w.quantity.as_deref())?,
-            identity: w.identity,
+            identity: w.identity.into(),
         })
     }
 }
@@ -477,7 +477,7 @@ struct RecorderCounters {
 pub struct TickRecorder {
     config: RecorderConfig,
     counters: Arc<RecorderCounters>,
-    sender: Mutex<Option<SyncSender<Frame>>>,
+    sender: Mutex<Option<SyncSender<Arc<Frame>>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -659,7 +659,7 @@ impl SegmentWriter {
         })
     }
 
-    fn write_frame(&mut self, frame: Frame) {
+    fn write_frame(&mut self, frame: &Frame) {
         if frame.deferred {
             return;
         }
@@ -728,8 +728,8 @@ impl SegmentWriter {
 }
 
 impl Segment {
-    fn write(&mut self, frame: Frame) -> std::io::Result<()> {
-        let line = (self.encoder.line(frame)).map_err(std::io::Error::other)?;
+    fn write(&mut self, frame: &Frame) -> std::io::Result<()> {
+        let line = (self.encoder.line(frame.clone_payload())).map_err(std::io::Error::other)?;
         self.writer.write_all(&line)
     }
 }
@@ -748,7 +748,7 @@ impl TickRecorder {
             bytes_written: AtomicU64::new(0),
             segments_pruned: AtomicU64::new(0),
         });
-        let (tx, rx) = mpsc::sync_channel::<Frame>(config.queue_capacity.max(1));
+        let (tx, rx) = mpsc::sync_channel::<Arc<Frame>>(config.queue_capacity.max(1));
         let worker_cfg = config.clone();
         let worker_counters = counters.clone();
         let handle = thread::Builder::new()
@@ -756,7 +756,7 @@ impl TickRecorder {
             .spawn(move || {
                 let mut writer = SegmentWriter::new(worker_cfg, worker_counters);
                 while let Ok(frame) = rx.recv() {
-                    writer.write_frame(frame);
+                    writer.write_frame(&frame);
                 }
                 writer.close();
             })
@@ -774,12 +774,12 @@ impl TickRecorder {
     /// Never blocks live quote ingestion; counts dropped frames if the writer queue fills.
     pub fn frame_sink(self: &Arc<Self>) -> FrameSink {
         let recorder = self.clone();
-        Arc::new(move |frame: &Frame| {
+        Arc::new(move |frame: &Arc<Frame>| {
             recorder.record(frame);
         })
     }
 
-    pub fn record(&self, frame: &Frame) {
+    pub fn record(&self, frame: &Arc<Frame>) {
         if frame.deferred {
             return;
         }
@@ -790,7 +790,7 @@ impl TickRecorder {
         let Some(tx) = guard.as_ref() else {
             return;
         };
-        match tx.try_send(frame.clone_payload()) {
+        match tx.try_send(frame.clone()) {
             Ok(()) => {}
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
                 self.counters.frames_dropped.fetch_add(1, Ordering::Relaxed);
@@ -1258,7 +1258,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut writer, _) = segment_writer(dir.path());
         let mut write = |now_utc| {
-            writer.write_frame(Frame {
+            writer.write_frame(&Frame {
                 now_utc,
                 ..Default::default()
             });
@@ -1277,7 +1277,7 @@ mod tests {
         let dir = parent.path().join("recordings");
         let (mut writer, counters) = segment_writer(&dir);
         let mut write = |now_utc| {
-            writer.write_frame(Frame {
+            writer.write_frame(&Frame {
                 now_utc,
                 ..Default::default()
             });
@@ -1432,12 +1432,12 @@ mod tests {
                         market: Some("KXBTC15M-PRUNE".into()),
                         value: Some(Decimal::parse("42").unwrap()),
                         quantity: Some(Decimal::parse("10").unwrap()),
-                        identity: format!("tick-{i}"),
+                        identity: format!("tick-{i}").into(),
                     }],
                 )],
                 ..Default::default()
             };
-            recorder.record(&frame);
+            recorder.record(&Arc::new(frame));
         }
 
         let stats = recorder.flush_and_stop();
@@ -1469,7 +1469,7 @@ mod tests {
                 market: Some(ticker.into()),
                 value: Some(Decimal::parse(price).unwrap()),
                 quantity: Some(Decimal::parse(quantity).unwrap()),
-                identity: format!("{price}-{quantity}"),
+                identity: format!("{price}-{quantity}").into(),
             })
             .into()
     }

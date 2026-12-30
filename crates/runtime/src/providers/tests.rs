@@ -2,7 +2,7 @@ use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::pkcs8::EncodePrivateKey;
 use rsa::pkcs8::LineEnding;
-pub(super) fn ed_pem() -> String {
+pub(crate) fn ed_pem() -> String {
     ed25519_dalek::SigningKey::from_bytes(&[7; 32])
         .to_pkcs8_pem(LineEnding::LF)
         .unwrap()
@@ -3105,7 +3105,7 @@ fn prepared_rollover_worker() -> (SourceWorker, Fence) {
         .unwrap()
         .bindings
         .into_iter()
-        .map(|b| b.binding)
+        .map(|b| (*b.binding).clone())
         .collect();
     drop(prepared);
     let caps: Vec<_> = bindings
@@ -3588,7 +3588,7 @@ fn native_stop_revokes_a_pending_controlled_consumer_before_more_ordinary_work()
         .unwrap()
         .bindings
         .into_iter()
-        .map(|b| b.binding)
+        .map(|b| (*b.binding).clone())
         .collect();
     let ids: Vec<_> = bindings.iter().map(|b| b.binding_id).collect();
     let mut evaluator = Evaluator::new(

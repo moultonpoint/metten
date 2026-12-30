@@ -38,12 +38,13 @@ const ARENA_STOP_FILE: &str = "stop-after-market";
 const ARENA_PAUSE_FILE: &str = "arena-paused";
 
 /// Optional observer hook invoked once per non-deferred upstream frame (used by tick recording).
-pub type FrameSink = Arc<dyn Fn(&Frame) + Send + Sync>;
+pub type FrameSink = Arc<dyn Fn(&Arc<Frame>) + Send + Sync>;
 
 struct Subscriber {
     id: usize,
     active: bool,
-    queue: VecDeque<Frame>,
+    /// Frames are shared with the other subscribers and the recorder until one is read.
+    queue: VecDeque<Arc<Frame>>,
     overflowed: bool,
     wanted: Vec<Wanted>,
     wake: Arc<IntakeWake>,
@@ -52,7 +53,7 @@ struct Subscriber {
 struct HubState {
     next_id: usize,
     subscribers: Vec<Subscriber>,
-    latest: Option<Frame>,
+    latest: Option<Arc<Frame>>,
     reader: Option<Arc<PaperReader>>,
     frame_sink: Option<FrameSink>,
     /// Closed markets observed while recording (`(ticker, close_utc_ms)`) so `read_one_result`
@@ -153,7 +154,7 @@ impl FeedHub {
                 .state
                 .lock()
                 .ok()
-                .and_then(|s| s.latest.as_ref().map(Frame::clone_state_snapshot));
+                .and_then(|s| s.latest.as_ref().map(|f| f.clone_state_snapshot()));
             if cached.is_some() {
                 return cached;
             }
@@ -161,7 +162,8 @@ impl FeedHub {
         }
         let wanted = wanted.unwrap();
         let mut state = self.state.lock().ok()?;
-        let latest_snapshot = state.latest.as_ref().map(Frame::clone_state_snapshot);
+        let latest = state.latest.clone();
+        let snapshot = || latest.as_ref().map(|f| f.clone_state_snapshot());
         let sub = state.subscribers.iter_mut().find(|s| s.id == id)?;
         let wanted_changed = sub.wanted.as_slice() != wanted;
         if wanted_changed {
@@ -169,12 +171,17 @@ impl FeedHub {
             sub.wanted.extend_from_slice(wanted);
             std::task::Wake::wake_by_ref(&self.hub_wake);
         }
+        // The runner subscribes and reads first; then its playback thread waits. Waking the thread
+        // that subscribed left each new price to that thread's 250 ms heartbeat.
+        if !sub.wake.wakes_caller() {
+            sub.wake = Arc::new(IntakeWake::default());
+        }
         let wake = sub.wake.clone();
         if !sub.active {
             sub.active = true;
             sub.queue.clear();
             sub.overflowed = false;
-            if let Some(mut frame) = latest_snapshot {
+            if let Some(mut frame) = snapshot() {
                 frame.wake = Some(wake);
                 return Some(frame);
             }
@@ -183,26 +190,28 @@ impl FeedHub {
             frame.wake = Some(wake);
             return Some(frame);
         }
-        if let Some(mut frame) = sub.queue.pop_front() {
-            if sub.overflowed {
-                frame.lost = [true; 6];
-                sub.overflowed = false;
-            }
-            frame.wake = Some(wake.clone());
+        if let Some(frame) = sub.queue.pop_front() {
+            let overflowed = std::mem::take(&mut sub.overflowed);
             if !sub.queue.is_empty() {
                 std::task::Wake::wake_by_ref(&wake);
             }
+            drop(state);
+            let mut frame = frame.clone_payload();
+            if overflowed {
+                frame.lost = [true; 6];
+            }
+            frame.wake = Some(wake);
             return Some(frame);
         }
         if sub.overflowed {
             sub.overflowed = false;
-            if let Some(mut frame) = latest_snapshot {
+            if let Some(mut frame) = snapshot() {
                 frame.lost = [true; 6];
                 frame.wake = Some(wake);
                 return Some(frame);
             }
         }
-        latest_snapshot.map(|mut frame| {
+        snapshot().map(|mut frame| {
             frame.wake = Some(wake);
             frame
         })
@@ -212,17 +221,19 @@ impl FeedHub {
         let mut wake: Option<Arc<IntakeWake>> = None;
         while !self.stop.load(Ordering::SeqCst) {
             let merged_wanted = self.collect_wanted();
-            if let Some(frame) = (self.upstream)(Some(&merged_wanted)) {
-                if let Some(ref w) = frame.wake {
-                    wake = Some(w.clone());
+            if let Some(mut frame) = (self.upstream)(Some(&merged_wanted)) {
+                if let Some(w) = frame.wake.take() {
+                    wake = Some(w);
                 }
                 if let Some(ref reader) = frame.reader {
                     reader.reads(self.read_streams);
                 }
-                let payload = frame.clone_payload();
+                // The payload carries no claim on the source owner's memory or subscription.
+                let (reader, charge) = (frame.reader.take(), frame.charge.take());
+                let payload = Arc::new(frame);
                 let sink = {
                     let mut state = self.state.lock().unwrap();
-                    if let Some(reader) = frame.reader {
+                    if let Some(reader) = reader {
                         state.reader = Some(reader);
                     }
                     if !payload.deferred {
@@ -257,7 +268,7 @@ impl FeedHub {
                                 });
                             }
                         }
-                        state.latest = Some(payload.clone_payload());
+                        state.latest = Some(payload.clone());
                         for sub in &mut state.subscribers {
                             if !sub.active {
                                 continue;
@@ -281,12 +292,12 @@ impl FeedHub {
                                     && !back.lost.iter().any(|&l| l)
                             });
                             if is_quiet_confirm && tail_is_quiet_confirm {
-                                *sub.queue.back_mut().unwrap() = payload.clone_payload();
+                                *sub.queue.back_mut().unwrap() = payload.clone();
                             } else if sub.queue.len() >= MAX_SUBSCRIBER_FRAMES {
                                 sub.queue.clear();
                                 sub.overflowed = true;
                             } else {
-                                sub.queue.push_back(payload.clone_payload());
+                                sub.queue.push_back(payload.clone());
                             }
                             std::task::Wake::wake_by_ref(&sub.wake);
                         }
@@ -298,6 +309,7 @@ impl FeedHub {
                 {
                     sink(&payload);
                 }
+                drop(charge);
             }
             if self.stop.load(Ordering::SeqCst) {
                 break;
@@ -1122,7 +1134,7 @@ mod tests {
                         market: Some("KXBTC15M-TEST".into()),
                         value: Some(Decimal::parse("35").unwrap()),
                         quantity: Some(Decimal::parse("50").unwrap()),
-                        identity: format!("1:{n}"),
+                        identity: format!("1:{n}").into(),
                     }],
                 )],
                 ..Default::default()
@@ -1176,6 +1188,63 @@ mod tests {
         );
     }
 
+    /// A run subscribes and reads first on the thread that starts it, then a playback thread
+    /// waits for prices. Each must wake that thread: it had waited out a 250 ms heartbeat.
+    #[test]
+    fn a_new_price_wakes_the_thread_that_reads_it() {
+        let wake = Arc::new(Mutex::new(None));
+        let (upstream_wake, sent) = (wake.clone(), Arc::new(AtomicUsize::new(0)));
+        let upstream_sent = sent.clone();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let upstream: Observe = Arc::new(move |wanted| {
+            let mut frame = Frame::default();
+            if wanted.is_some() {
+                // The pump's own thread asks first, so it is the one woken below.
+                let mut wake = upstream_wake.lock().unwrap();
+                let wake = wake.get_or_insert_with(|| Arc::new(IntakeWake::default()));
+                frame.wake = Some(wake.clone());
+                let sent = upstream_sent.load(Ordering::SeqCst);
+                if seen.swap(sent, Ordering::SeqCst) != sent {
+                    frame.changes = vec![(sent as i64, 0, vec![])];
+                }
+            }
+            Some(frame)
+        });
+        let hub = FeedHub::start(upstream, [true; 6]);
+        let read = hub.subscribe();
+        assert!(read(Some(&[])).is_some());
+        while wake.lock().unwrap().is_none() {
+            thread::sleep(Duration::from_millis(1)); // The pump has not asked yet.
+        }
+        let mut waits = thread::spawn(move || {
+            let mut waits = vec![];
+            for price in 1..=8 {
+                // Nothing is queued: wait as playback does.
+                let mut frame = read(Some(&[])).unwrap();
+                assert!(frame.changes.is_empty());
+                thread::sleep(Duration::from_millis(5));
+                sent.store(price, Ordering::SeqCst);
+                let from = Instant::now();
+                std::task::Wake::wake_by_ref(wake.lock().unwrap().as_ref().unwrap());
+                while frame.changes.is_empty() {
+                    frame
+                        .wake
+                        .as_ref()
+                        .unwrap()
+                        .wait(Duration::from_millis(500));
+                    frame = read(Some(&[])).unwrap();
+                }
+                waits.push(from.elapsed());
+            }
+            waits
+        })
+        .join()
+        .unwrap();
+        hub.stop();
+        waits.sort_unstable();
+        assert!(waits[4] < Duration::from_millis(100), "{waits:?}");
+    }
+
     #[test]
     fn slow_subscriber_overflow_fences_only_itself_without_blocking_fast_peers() {
         let counter = Arc::new(AtomicUsize::new(0));
@@ -1204,7 +1273,7 @@ mod tests {
                         market: Some("KXBTC15M-OVF".into()),
                         value: Some(Decimal::parse("40").unwrap()),
                         quantity: Some(Decimal::parse("10").unwrap()),
-                        identity: format!("1:{n}"),
+                        identity: format!("1:{n}").into(),
                     }],
                 )],
                 confirmations: vec![(now, 0)],
@@ -1697,10 +1766,10 @@ mod tests {
                         source: Source::Kalshi,
                         field,
                         side: Some(side),
-                        market: Some(m.ticker.clone()),
+                        market: Some(m.ticker.as_str().into()),
                         value: Some(Decimal::parse(&value.to_string()).unwrap()),
                         quantity: Some(Decimal::parse("100").unwrap()),
-                        identity: format!("1:{at}"),
+                        identity: format!("1:{at}").into(),
                     })
                 })
                 .collect();

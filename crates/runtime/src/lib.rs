@@ -3,6 +3,8 @@
 
 pub mod arena;
 pub mod backup;
+#[cfg(test)]
+mod bench;
 pub mod http;
 pub mod ledger;
 pub mod paper;
@@ -415,7 +417,8 @@ impl ContainerSession {
                     && let Some(ref f) = frame
                     && !f.deferred
                 {
-                    sink(f);
+                    // It may wait to be written: it must hold none of the feed's memory.
+                    sink(&Arc::new(f.clone_payload()));
                 }
                 frame
             }),

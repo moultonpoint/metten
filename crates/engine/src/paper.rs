@@ -646,8 +646,9 @@ pub(crate) enum Job {
     Start(Start, bool),
     /// Watches the exits of the holding a stopped run left open, from this many ms after its Go.
     Reopen(i64, u64),
-    /// The flag records whether admission counted this input as a source loss.
-    Input(Box<Input>, bool),
+    /// The flag records whether admission counted this input as a source loss; the text is the
+    /// input's canonical form, once admission checked it.
+    Input(Box<Input>, bool, String),
     Control(i64, Control),
     Context(i64),
     CheckSettlement(i64, Vec<SettlementManifestEntry>),
@@ -738,7 +739,7 @@ impl Owner {
                 .as_ref()
                 .filter(|run| run.open && run.start.start_uuid == start.start_uuid)
                 .map(|run| run.id),
-            Job::Input(input, _) => Some(input.context.run_id),
+            Job::Input(input, ..) => Some(input.context.run_id),
             Job::Control(id, _)
             | Job::Context(id)
             | Job::Reopen(id, _)
@@ -835,13 +836,13 @@ impl Owner {
                         .ok_or_else(|| Failure::new("stopped_context"))?;
                     (lock(store)?.paper_summary(id)?, Some(run.context()))
                 }
-                Job::Input(input, loss) => {
+                Job::Input(input, loss, canonical) => {
                     let run = self
                         .run
                         .as_mut()
                         .filter(|r| r.id == input.context.run_id && r.open)
                         .ok_or_else(|| Failure::new("stopped_context"))?;
-                    run.input(&input, loss, store, venue, fence)?;
+                    run.input(&input, canonical, loss, store, venue, fence)?;
                     (lock(store)?.paper_summary(run.id)?, Some(run.context()))
                 }
                 Job::Control(id, control) => {
@@ -1216,6 +1217,7 @@ impl Run {
     fn input(
         &mut self,
         input: &Input,
+        canonical: String,
         loss: bool,
         store: &Mutex<Recorder>,
         venue: &mut dyn Venue,
@@ -1292,7 +1294,6 @@ impl Run {
                 return Err(Failure::new("stale_result"));
             }
         }
-        let canonical = input.canonical()?;
         let at = i64::try_from(input.virtual_ms).map_err(|_| Failure::new("range"))?;
         if let Payload::SourceBook { envelope, books } = &input.payload
             && let sources::SourceEvent::Update { updates, .. } = &envelope.event
@@ -1436,7 +1437,7 @@ impl Run {
                     .filter(|m| i128::from(m.descriptor.close_ms) > i128::from(input.virtual_ms))
                     .collect::<Vec<_>>();
                 let mut fresh_start = self.start.clone();
-                fresh_start.markets = retained.iter().map(|m| m.descriptor.clone()).collect();
+                fresh_start.markets = retained.iter().map(|m| (*m.descriptor).clone()).collect();
                 // Release the old evaluator before allocating its replacement.
                 self.evaluator = None;
                 let mut fresh = Run::new(self.id, fresh_start, rules, self.live)?;
@@ -2180,37 +2181,30 @@ impl Input {
         Ok(())
     }
     pub(crate) fn canonical(&self) -> Result<String, Failure> {
-        use serde_json::json;
         let invalid = || Failure::new("range");
         if self.ordinal <= 0 || self.virtual_ms > i64::MAX as u64 {
             return Err(invalid());
         }
-        let payload = self.canonical_payload(&self.payload)?;
-        let encoded = json!([
-            "paper_input_v1",
-            self.context.run_id.to_string(),
-            self.context.generation.to_string(),
-            self.ordinal.to_string(),
-            self.virtual_ms.to_string(),
-            payload
-        ])
-        .to_string();
+        let mut out = Canonical::default();
+        out.open();
+        out.item("paper_input_v1");
+        out.text(self.context.run_id);
+        out.text(self.context.generation);
+        out.text(self.ordinal);
+        out.text(self.virtual_ms);
+        self.canonical_payload(&self.payload, &mut out)?;
+        out.close();
+        let encoded = out.0;
         if encoded.len() > 65536 {
             return Err(Failure::new("resource_limit"));
         }
         Ok(encoded)
     }
-    fn canonical_payload(&self, payload: &Payload) -> Result<serde_json::Value, Failure> {
-        use serde_json::json;
+    fn canonical_payload(&self, payload: &Payload, out: &mut Canonical) -> Result<(), Failure> {
         let invalid = || Failure::new("range");
-        let text = |s: &String| {
-            if s.len() <= 128 && s.capacity() <= 128 {
-                Ok(())
-            } else {
-                Err(invalid())
-            }
-        };
-        Ok(match payload {
+        let text = bounded_text;
+        out.open();
+        match payload {
             Payload::SourceBook { envelope, books } => {
                 let sources::SourceEvent::Update {
                     stream: sources::Stream::Book,
@@ -2223,7 +2217,8 @@ impl Input {
                 if books.is_empty() || books.len() > 128 || books.capacity() > 128 {
                     return Err(Failure::new("resource_limit"));
                 }
-                let mut encoded = Vec::with_capacity(books.len());
+                let mut encoded = Canonical::default();
+                encoded.open();
                 for (i, book) in books.iter().enumerate() {
                     if books[..i].iter().any(|previous| previous.binding_id == book.binding_id)
                         || !updates.iter().any(|update| {
@@ -2241,17 +2236,19 @@ impl Input {
                         }) {
                         return Err(Failure::new("unavailable_evidence"));
                     }
-                    let mut canonical_book = book.clone();
-                    canonical_book.source_generation = self.context.generation;
-                    encoded.push(self.canonical_payload(&Payload::Book(canonical_book))?);
+                    encoded.open();
+                    self.canonical_book(book, self.context.generation, &mut encoded)?;
+                    encoded.close();
                 }
-                json!([
-                    "source_book",
-                    self.canonical_payload(&Payload::Source(envelope.clone()))?,
-                    encoded
-                ])
+                encoded.close();
+                out.item("source_book");
+                out.open();
+                self.canonical_source(envelope, out)?;
+                out.close();
+                out.next();
+                out.0.push_str(&encoded.0);
             }
-            Payload::Advance => json!(["advance"]),
+            Payload::Advance => out.item("advance"),
             Payload::Settlement(entry) => {
                 if entry.close_ms > entry.available_ms || entry.available_ms > self.virtual_ms {
                     return Err(invalid());
@@ -2259,179 +2256,254 @@ impl Input {
                 text(&entry.source_market_id)?;
                 text(&entry.source_contract_id)?;
                 text(&entry.outcome_id)?;
-                json!(["settlement", entry])
+                out.item("settlement");
+                // Through a value: its keys are sorted.
+                out.item(&serde_json::json!(entry));
             }
-            Payload::Book(book) => {
-                // A book from an older subscription is late, not malformed.
-                if book.source_generation < self.context.generation {
-                    return Err(Failure::new("stale_result"));
-                }
-                if book.accepted_ms > self.virtual_ms
-                    || book.valid_until_ms <= book.accepted_ms
-                    || book.source_generation != self.context.generation
-                    || book.available_millionths > i64::MAX as u64
-                    || !(0..=100_000_000).contains(&book.ask.millionths())
-                {
-                    return Err(invalid());
-                }
-                text(&book.source_market_id)?;
-                text(&book.source_contract_id)?;
-                json!([
-                    "book",
-                    book.source_market_id,
-                    book.source_contract_id,
-                    book.side,
-                    book.binding_id,
-                    book.source_generation.to_string(),
-                    book.value_transaction.to_string(),
-                    book.observation_number.to_string(),
-                    book.ask.to_string(),
-                    book.available_millionths.to_string(),
-                    book.accepted_ms.to_string(),
-                    book.valid_until_ms.to_string()
-                ])
+            Payload::Book(book) => self.canonical_book(book, book.source_generation, out)?,
+            Payload::Source(envelope) => self.canonical_source(envelope, out)?,
+        }
+        out.close();
+        Ok(())
+    }
+    /// `generation` stands in for the book's own.
+    fn canonical_book(
+        &self,
+        book: &Book,
+        generation: u64,
+        out: &mut Canonical,
+    ) -> Result<(), Failure> {
+        let invalid = || Failure::new("range");
+        let text = bounded_text;
+        // A book from an older subscription is late, not malformed.
+        if generation < self.context.generation {
+            return Err(Failure::new("stale_result"));
+        }
+        if book.accepted_ms > self.virtual_ms
+            || book.valid_until_ms <= book.accepted_ms
+            || generation != self.context.generation
+            || book.available_millionths > i64::MAX as u64
+            || !(0..=100_000_000).contains(&book.ask.millionths())
+        {
+            return Err(invalid());
+        }
+        text(&book.source_market_id)?;
+        text(&book.source_contract_id)?;
+        out.item("book");
+        out.item(&book.source_market_id);
+        out.item(&book.source_contract_id);
+        out.item(&book.side);
+        out.item(&book.binding_id);
+        out.text(generation);
+        out.text(book.value_transaction);
+        out.text(book.observation_number);
+        out.text(book.ask);
+        out.text(book.available_millionths);
+        out.text(book.accepted_ms);
+        out.text(book.valid_until_ms);
+        Ok(())
+    }
+    fn canonical_source(
+        &self,
+        envelope: &sources::Envelope,
+        out: &mut Canonical,
+    ) -> Result<(), Failure> {
+        let invalid = || Failure::new("range");
+        let text = bounded_text;
+        let clock = envelope.clock;
+        if clock.at_ms != self.virtual_ms
+            || clock.receipt_ms > clock.at_ms
+            || clock.completed_frontier_ms > clock.at_ms
+            || clock.at_ms > clock.received_through_ms
+            || clock.received_through_ms > i64::MAX as u64
+        {
+            return Err(invalid());
+        }
+        if envelope
+            .provider_identity
+            .as_ref()
+            .is_some_and(|s| s.len() > 128 || s.capacity() > 128)
+            || envelope
+                .provider_time_utc
+                .as_ref()
+                .is_some_and(|s| s.len() > 128 || s.capacity() > 128)
+        {
+            return Err(invalid());
+        }
+        out.item("source");
+        out.text(clock.at_ms);
+        out.text(clock.receipt_ms);
+        out.text(clock.received_through_ms);
+        out.text(clock.completed_frontier_ms);
+        out.item(&envelope.provider_identity);
+        out.item(&envelope.provider_time_utc);
+        out.open();
+        match &envelope.event {
+            sources::SourceEvent::Connection {
+                provider, state, ..
+            } => {
+                out.item("connection");
+                out.text(format_args!("{provider:?}"));
+                out.text(format_args!("{state:?}"));
             }
-            Payload::Source(envelope) => {
-                let clock = envelope.clock;
-                if clock.at_ms != self.virtual_ms
-                    || clock.receipt_ms > clock.at_ms
-                    || clock.completed_frontier_ms > clock.at_ms
-                    || clock.at_ms > clock.received_through_ms
-                    || clock.received_through_ms > i64::MAX as u64
-                {
+            sources::SourceEvent::Subscription { stream, state, .. } => {
+                out.item("subscription");
+                out.text(format_args!("{stream:?}"));
+                out.text(format_args!("{state:?}"));
+            }
+            sources::SourceEvent::Metadata {
+                market_id,
+                verified,
+                ..
+            } => {
+                text(market_id)?;
+                out.item("metadata");
+                out.item(market_id);
+                out.item(verified);
+            }
+            sources::SourceEvent::Boundary { market_id } => {
+                text(market_id)?;
+                out.item("boundary");
+                out.item(market_id);
+            }
+            sources::SourceEvent::Advance => out.item("advance"),
+            sources::SourceEvent::RegisterMarket {
+                descriptor: m,
+                bindings,
+                capabilities,
+                ..
+            } => {
+                // The engine assigns bindings, so the receipt is the descriptor alone.
+                if !bindings.is_empty() || !capabilities.is_empty() {
                     return Err(invalid());
                 }
-                if envelope
-                    .provider_identity
-                    .as_ref()
-                    .is_some_and(|s| s.len() > 128 || s.capacity() > 128)
-                    || envelope
-                        .provider_time_utc
-                        .as_ref()
-                        .is_some_and(|s| s.len() > 128 || s.capacity() > 128)
+                text(&m.series_id)?;
+                text(&m.market_id)?;
+                text(&m.contract_id)?;
+                out.item("register");
+                out.item(&m.series_id);
+                out.item(&m.market_id);
+                out.item(&m.contract_id);
+                out.text(m.open_ms);
+                out.text(m.close_ms);
+            }
+            sources::SourceEvent::Update {
+                stream,
+                updates,
+                coverage,
+                ..
+            } => {
+                if updates.len() > 128
+                    || coverage.len() > 128
+                    || updates.capacity() > 128
+                    || coverage.capacity() > 128
                 {
-                    return Err(invalid());
+                    return Err(Failure::new("resource_limit"));
                 }
-                let event = match &envelope.event {
-                    sources::SourceEvent::Connection {
-                        provider, state, ..
-                    } => json!(["connection", format!("{provider:?}"), format!("{state:?}")]),
-                    sources::SourceEvent::Subscription { stream, state, .. } => {
-                        json!(["subscription", format!("{stream:?}"), format!("{state:?}")])
-                    }
-                    sources::SourceEvent::Metadata {
-                        market_id,
-                        verified,
-                        ..
-                    } => {
-                        text(market_id)?;
-                        json!(["metadata", market_id, verified])
-                    }
-                    sources::SourceEvent::Boundary { market_id } => {
-                        text(market_id)?;
-                        json!(["boundary", market_id])
-                    }
-                    sources::SourceEvent::Advance => json!(["advance"]),
-                    sources::SourceEvent::RegisterMarket {
-                        descriptor: m,
-                        bindings,
-                        capabilities,
-                        ..
-                    } => {
-                        // The engine assigns bindings, so the receipt is the descriptor alone.
-                        if !bindings.is_empty() || !capabilities.is_empty() {
-                            return Err(invalid());
+                out.item("update");
+                out.text(format_args!("{stream:?}"));
+                out.open();
+                for update in updates {
+                    text(&update.binding.input_id)?;
+                    out.open();
+                    out.item(&update.binding.binding_id);
+                    out.item(&update.binding.input_id);
+                    out.open();
+                    match &update.binding.scope {
+                        strategy::BindingScope::Underlying => out.item("underlying"),
+                        strategy::BindingScope::Market { market_id } => {
+                            text(market_id)?;
+                            out.item("market");
+                            out.item(market_id);
                         }
-                        text(&m.series_id)?;
-                        text(&m.market_id)?;
-                        text(&m.contract_id)?;
-                        json!([
-                            "register",
-                            m.series_id,
-                            m.market_id,
-                            m.contract_id,
-                            m.open_ms.to_string(),
-                            m.close_ms.to_string()
-                        ])
-                    }
-                    sources::SourceEvent::Update {
-                        stream,
-                        updates,
-                        coverage,
-                        ..
-                    } => {
-                        if updates.len() > 128
-                            || coverage.len() > 128
-                            || updates.capacity() > 128
-                            || coverage.capacity() > 128
-                        {
-                            return Err(Failure::new("resource_limit"));
+                        strategy::BindingScope::Contract {
+                            market_id,
+                            contract_id,
+                            side,
+                        } => {
+                            text(market_id)?;
+                            text(contract_id)?;
+                            out.item("contract");
+                            out.item(market_id);
+                            out.item(contract_id);
+                            out.item(side);
                         }
-                        let updates = updates
-                            .iter()
-                            .map(|update| {
-                                text(&update.binding.input_id)?;
-                                let scope = match &update.binding.scope {
-                                    strategy::BindingScope::Underlying => json!(["underlying"]),
-                                    strategy::BindingScope::Market { market_id } => {
-                                        text(market_id)?;
-                                        json!(["market", market_id])
-                                    }
-                                    strategy::BindingScope::Contract {
-                                        market_id,
-                                        contract_id,
-                                        side,
-                                    } => {
-                                        text(market_id)?;
-                                        text(contract_id)?;
-                                        json!(["contract", market_id, contract_id, side])
-                                    }
-                                };
-                                let value = match update.value {
-                                    None => json!(null),
-                                    Some(sources::ValueUpdate::Initialize(value)) => {
-                                        json!(["initialize", value.to_string()])
-                                    }
-                                    Some(sources::ValueUpdate::Observation { number, value }) => {
-                                        json!([
-                                            "observation",
-                                            number.to_string(),
-                                            value.to_string()
-                                        ])
-                                    }
-                                };
-                                Ok(json!([
-                                    update.binding.binding_id,
-                                    update.binding.input_id,
-                                    scope,
-                                    format!("{:?}", update.unit),
-                                    value,
-                                    update.valid_until_ms.map(|n| n.to_string())
-                                ]))
-                            })
-                            .collect::<Result<Vec<_>, Failure>>()?;
-                        let coverage = coverage
-                            .iter()
-                            .map(|c| {
-                                json!([c.binding_id, c.start_ms.to_string(), c.end_ms.to_string()])
-                            })
-                            .collect::<Vec<_>>();
-                        json!(["update", format!("{stream:?}"), updates, coverage])
                     }
-                    _ => return Err(Failure::new("unsupported_input")),
-                };
-                json!([
-                    "source",
-                    envelope.clock.at_ms.to_string(),
-                    envelope.clock.receipt_ms.to_string(),
-                    envelope.clock.received_through_ms.to_string(),
-                    envelope.clock.completed_frontier_ms.to_string(),
-                    envelope.provider_identity,
-                    envelope.provider_time_utc,
-                    event
-                ])
+                    out.close();
+                    out.text(format_args!("{:?}", update.unit));
+                    match update.value {
+                        None => out.item(&()),
+                        Some(sources::ValueUpdate::Initialize(value)) => {
+                            out.open();
+                            out.item("initialize");
+                            out.text(value);
+                            out.close();
+                        }
+                        Some(sources::ValueUpdate::Observation { number, value }) => {
+                            out.open();
+                            out.item("observation");
+                            out.text(number);
+                            out.text(value);
+                            out.close();
+                        }
+                    }
+                    match update.valid_until_ms {
+                        None => out.item(&()),
+                        Some(until) => out.text(until),
+                    }
+                    out.close();
+                }
+                out.close();
+                out.open();
+                for c in coverage {
+                    out.open();
+                    out.item(&c.binding_id);
+                    out.text(c.start_ms);
+                    out.text(c.end_ms);
+                    out.close();
+                }
+                out.close();
             }
-        })
+            _ => return Err(Failure::new("unsupported_input")),
+        }
+        out.close();
+        Ok(())
+    }
+}
+/// The bytes `serde_json` gives an array, written without building its values.
+#[derive(Default)]
+struct Canonical(String);
+impl Canonical {
+    fn next(&mut self) {
+        if !self.0.is_empty() && !self.0.ends_with('[') {
+            self.0.push(',');
+        }
+    }
+    fn open(&mut self) {
+        self.next();
+        self.0.push('[');
+    }
+    fn close(&mut self) {
+        self.0.push(']');
+    }
+    fn item<T: Serialize + ?Sized>(&mut self, value: &T) {
+        self.next();
+        // Text, numbers and plain names always serialize.
+        self.0
+            .push_str(&serde_json::to_string(value).unwrap_or_default());
+    }
+    /// `value` as JSON text; it must need no escaping, as numbers and variant names do not.
+    fn text(&mut self, value: impl std::fmt::Display) {
+        use std::fmt::Write;
+        self.next();
+        let _ = write!(self.0, "\"{value}\"");
+    }
+}
+fn bounded_text(s: &String) -> Result<(), Failure> {
+    if s.len() <= 128 && s.capacity() <= 128 {
+        Ok(())
+    } else {
+        Err(Failure::new("range"))
     }
 }
 

@@ -37,6 +37,23 @@ fn same_key(a: &FrameValue, b: &FrameValue) -> bool {
 fn same_value(a: &FrameValue, b: &FrameValue) -> bool {
     a.value == b.value && a.quantity == b.quantity && a.identity == b.identity
 }
+/// Whether two frames give the same key line, without writing either.
+fn same_record(a: &Frame, b: &Frame) -> bool {
+    let same_values = |a: &[(i64, usize, Vec<FrameValue>)], b: &[(i64, usize, Vec<FrameValue>)]| {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(a, b)| {
+                (a.0, a.1, a.2.len()) == (b.0, b.1, b.2.len())
+                    && (a.2.iter().zip(&b.2)).all(|(a, b)| same_key(a, b) && same_value(a, b))
+            })
+    };
+    a.series == b.series
+        && (a.read_utc, a.now_utc, a.rotated) == (b.read_utc, b.now_utc, b.rotated)
+        && (a.open, a.heard_utc, a.epochs, a.lost) == (b.open, b.heard_utc, b.epochs, b.lost)
+        && (&a.markets, &a.metadata) == (&b.markets, &b.metadata)
+        && (&a.confirmations, &a.results) == (&b.confirmations, &b.results)
+        && same_values(&a.changes, &b.changes)
+        && same_values(&a.seeds, &b.seeds)
+}
 fn seeds(frame: &Frame) -> impl Iterator<Item = &FrameValue> {
     frame.seeds.iter().flat_map(|(_, _, values)| values)
 }
@@ -140,7 +157,7 @@ fn expected(values: &[Known], index: usize) -> (Option<Decimal>, Option<Decimal>
 /// 100 cents minus a price in cents.
 fn complement(price: Decimal) -> Option<Decimal> {
     let left = u64::try_from(100_000_000 - price.millionths()).ok()?;
-    Decimal::parse(&format!("{}.{:06}", left / 1_000_000, left % 1_000_000)).ok()
+    Decimal::from_millionths(left.into())
 }
 
 /// What the lines read so far say about one series.
@@ -279,7 +296,7 @@ impl Decoder {
                 entry.value.value = value;
                 entry.value.quantity = quantity;
                 if let Some(identity) = cells.next().flatten() {
-                    entry.value.identity = identity;
+                    entry.value.identity = identity.into();
                 }
                 entry.seeded = true;
                 values.push(entry.value.clone());
@@ -321,7 +338,7 @@ impl Decoder {
             let entry = known.values.get_mut(index).ok_or_else(|| bad("seed"))?;
             entry.value.value = parse_decimal_opt(value.as_deref())?;
             entry.value.quantity = parse_decimal_opt(quantity.as_deref())?;
-            entry.value.identity = identity;
+            entry.value.identity = identity.into();
             entry.seeded = true;
         }
         for index in delta.o {
@@ -416,7 +433,7 @@ impl Decoder {
                 cells.push(text(value.value, price));
                 cells.push(text(value.quantity, quantity));
                 let same = value.identity == values[index].value.identity;
-                cells.push((!same).then(|| value.identity.clone()));
+                cells.push((!same).then(|| value.identity.to_string()));
                 values[index].value = value.clone();
                 values[index].seeded = true;
                 move_last(&mut order, index);
@@ -467,7 +484,7 @@ impl Decoder {
                     index,
                     v.value.map(|d| d.to_string()),
                     v.quantity.map(|d| d.to_string()),
-                    v.identity.clone(),
+                    v.identity.to_string(),
                 )),
                 seed if seed.is_some() != entry.shown() => delta.g.push(index),
                 _ => {}
@@ -486,27 +503,33 @@ impl Encoder {
     pub(crate) fn line(&mut self, mut frame: Frame) -> Result<Vec<u8>, String> {
         for (_, _, values) in frame.changes.iter_mut().chain(&mut frame.seeds) {
             for value in values.iter_mut().filter(|v| is_book(v.field)) {
-                value.identity.clear();
+                value.identity = Default::default();
             }
         }
         let frame = &frame;
         let whole = |frame: &Frame| {
             serde_json::to_vec(&RecordedFrame::from_frame(frame)).map_err(|e| e.to_string())
         };
-        let mut line = whole(frame)?;
         // Read every delta back before trusting it: a frame it cannot express stays a key line.
-        if let Some(delta) = self.0.delta(frame) {
-            let short = serde_json::to_vec(&delta).map_err(|e| e.to_string())?;
-            let mut next = self.0.clone();
-            if next.read(&short).and_then(|f| whole(&f)).as_ref() == Ok(&line) {
-                self.0 = next;
-                line = short;
-            } else {
-                self.0.load(frame);
+        let short = match self.0.delta(frame) {
+            Some(delta) => {
+                let short = serde_json::to_vec(&delta).map_err(|e| e.to_string())?;
+                let read = serde_json::from_slice(&short)
+                    .map_err(|e| e.to_string())
+                    .and_then(|delta| self.0.apply(delta));
+                read.is_ok_and(|read| same_record(&read, frame))
+                    .then_some(short)
             }
-        } else {
-            self.0.load(frame);
-        }
+            None => None,
+        };
+        let mut line = match short {
+            Some(short) => short,
+            None => {
+                // Replaces all a refused delta changed: it touches only its own series.
+                self.0.load(frame);
+                whole(frame)?
+            }
+        };
         line.push(b'\n');
         Ok(line)
     }
@@ -642,7 +665,7 @@ mod tests {
             market: None,
             value: decimal(price),
             quantity: None,
-            identity,
+            identity: identity.into(),
         }
     }
 
@@ -780,7 +803,7 @@ mod tests {
                             let mut v =
                                 value(Source::Kalshi, field, cents * 1_000_000, id.to_string());
                             v.side = Some(side);
-                            v.market = Some(market.ticker.clone());
+                            v.market = Some(market.ticker.as_str().into());
                             if is_book(field) {
                                 v.quantity = decimal((1 + r.below(40)) * 500_000);
                                 if r.one_in(60) {
@@ -885,7 +908,9 @@ mod tests {
             queue_capacity: frames.len(),
         })
         .unwrap();
-        frames.iter().for_each(|f| recorder.record(f));
+        frames
+            .iter()
+            .for_each(|f| recorder.record(&f.clone().into()));
         assert_eq!(recorder.flush_and_stop().frames_dropped, 0);
     }
     fn segments(dir: &Path) -> Vec<PathBuf> {
@@ -942,7 +967,7 @@ mod tests {
         for f in &mut expected {
             for (_, stream, values) in f.changes.iter_mut().chain(&mut f.seeds) {
                 if *stream == BOOK {
-                    values.iter_mut().for_each(|v| v.identity.clear());
+                    values.iter_mut().for_each(|v| v.identity = "".into());
                 }
             }
         }

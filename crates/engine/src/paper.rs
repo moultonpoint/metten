@@ -646,9 +646,9 @@ pub(crate) enum Job {
     Start(Start, bool),
     /// Watches the exits of the holding a stopped run left open, from this many ms after its Go.
     Reopen(i64, u64),
-    /// The flag records whether admission counted this input as a source loss; the text is the
-    /// input's canonical form, once admission checked it.
-    Input(Box<Input>, bool, String),
+    /// The flag records whether admission counted this input as a source loss; the optional text
+    /// is the input's canonical form when admission had to materialize it (large/settlement inputs).
+    Input(std::sync::Arc<Input>, bool, Option<String>),
     Control(i64, Control),
     Context(i64),
     CheckSettlement(i64, Vec<SettlementManifestEntry>),
@@ -699,7 +699,8 @@ struct Run {
 /// often; a paper run's evidence is written only when its decision changes (issue #99).
 const EVIDENCE_REFRESH_MS: u64 = 1000;
 /// What recording a decision would add beyond refreshed values: its statuses, latches and outcome.
-fn shape(market: &str, decision: &strategy::Decision) -> u64 {
+#[cfg(debug_assertions)]
+pub(crate) fn shape(market: &str, decision: &strategy::Decision) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     (market, decision.more_evidence).hash(&mut hash);
@@ -842,7 +843,7 @@ impl Owner {
                         .as_mut()
                         .filter(|r| r.id == input.context.run_id && r.open)
                         .ok_or_else(|| Failure::new("stopped_context"))?;
-                    run.input(&input, canonical, loss, store, venue, fence)?;
+                    run.input(&input, canonical.as_deref(), loss, store, venue, fence)?;
                     (lock(store)?.paper_summary(run.id)?, Some(run.context()))
                 }
                 Job::Control(id, control) => {
@@ -1216,8 +1217,8 @@ impl Run {
     }
     fn input(
         &mut self,
-        input: &Input,
-        canonical: String,
+        input: &std::sync::Arc<Input>,
+        canonical: Option<&str>,
         loss: bool,
         store: &Mutex<Recorder>,
         venue: &mut dyn Venue,
@@ -1308,13 +1309,7 @@ impl Run {
                     .parse()
                     .map_err(|_| Failure::new("storage"))?;
                 if input.ordinal <= completed
-                    && lock(store)?.paper_begin_input(
-                        self.id,
-                        input.ordinal,
-                        &canonical,
-                        at,
-                        !self.live,
-                    )?
+                    && lock(store)?.paper_begin_input(self.id, input, canonical, at, !self.live)?
                 {
                     return Ok(());
                 }
@@ -1380,8 +1375,7 @@ impl Run {
             }
         }
         // Paper keeps its input record in memory until an event or checkpoint (issue #99).
-        let replayed =
-            lock(store)?.paper_begin_input(self.id, input.ordinal, &canonical, at, !self.live)?;
+        let replayed = lock(store)?.paper_begin_input(self.id, input, canonical, at, !self.live)?;
         if replayed {
             return Ok(());
         }
@@ -1582,10 +1576,6 @@ impl Run {
             self.evaluator()?
                 .begin_actionable(effect.batch, initial_admission)
                 .map_err(|_| Failure::new("unavailable_evidence"))?;
-            let source_view = self
-                .sources
-                .snapshot(input.virtual_ms)
-                .map_err(|_| Failure::new("unavailable_evidence"))?;
             loop {
                 let mut objective = None;
                 let mut objective_ready = false;
@@ -1656,26 +1646,20 @@ impl Run {
                         objective_ready = true;
                     }
                     let purchasable = objective.as_ref().is_some_and(|o| o.safeguards.allowed);
-                    let progress = if covered_clock {
-                        self.evaluator()?.process_slice_until_actionable(
-                            strategy::SliceControl::Continue,
-                            objective.clone(),
-                        )
-                    } else {
-                        self.evaluator()?
-                            .process_slice(strategy::SliceControl::Continue, objective.clone())
-                    };
+                    let progress = self
+                        .evaluator()?
+                        .process_paper(objective.as_ref(), covered_clock);
                     match progress {
-                        strategy::SliceResult::Pending { .. } => {
+                        strategy::PaperSliceResult::Pending { .. } => {
                             if fence.lock().unwrap().quit {
                                 self.open = false;
                                 return Err(Failure::new("stopped_context"));
                             }
                         }
-                        strategy::SliceResult::Actionable(decision) => {
+                        strategy::PaperSliceResult::Actionable(decision) => {
                             break (decision, false, purchasable);
                         }
-                        strategy::SliceResult::Complete(decision) => {
+                        strategy::PaperSliceResult::Complete(decision) => {
                             break (decision, true, purchasable);
                         }
                         _ => return Err(Failure::new("unavailable_evidence")),
@@ -1739,7 +1723,7 @@ impl Run {
                 // A paper purchase refused as last time writes nothing; its decision is written
                 // below if the attempt ends otherwise.
                 let mut deferred = None;
-                if let Some(market) = self
+                if let Some(_market) = self
                     .current_market
                     .as_ref()
                     .filter(|_| decision.phase == "Active" && self.open && self.participating)
@@ -1747,7 +1731,7 @@ impl Run {
                     // Rewriting every evidence row on every quote dominated time and disk
                     // writes: any change, latch or purchase candidate is recorded at once, and
                     // only a live run refreshes unchanged statuses once a second.
-                    let shape = shape(market, &decision);
+                    let shape = decision.shape;
                     let fresh = decision.candidate.is_none()
                         && self.recorded.is_some_and(|(old, at)| {
                             old == shape
@@ -1762,7 +1746,12 @@ impl Run {
                     {
                         deferred = Some(shape);
                     } else if !fresh {
-                        self.record(&mut recorder, &decision, shape, input.virtual_ms)?;
+                        let full = self.evaluator()?.materialize_decision(
+                            decision.phase,
+                            objective.as_ref(),
+                            decision.intermediate,
+                        );
+                        self.record(&mut recorder, &full, shape, input.virtual_ms)?;
                     }
                 }
                 if self.open
@@ -1805,6 +1794,10 @@ impl Run {
                             )
                     });
                     if let Some(book) = book {
+                        let source_view = self
+                            .sources
+                            .snapshot(input.virtual_ms)
+                            .map_err(|_| Failure::new("unavailable_evidence"))?;
                         let dependencies = source_view
                             .bindings
                             .iter()
@@ -1836,7 +1829,12 @@ impl Run {
                             if let Some(shape) = deferred.take()
                                 && intent.as_ref().err().map(|e| e.code) != self.refused
                             {
-                                self.record(&mut recorder, &decision, shape, input.virtual_ms)?;
+                                let full = self.evaluator()?.materialize_decision(
+                                    decision.phase,
+                                    objective.as_ref(),
+                                    decision.intermediate,
+                                );
+                                self.record(&mut recorder, &full, shape, input.virtual_ms)?;
                             }
                             match intent {
                                 Err(error)
@@ -1932,7 +1930,12 @@ impl Run {
                         }
                     } else if !candidate.exit {
                         if let Some(shape) = deferred.take() {
-                            self.record(&mut recorder, &decision, shape, input.virtual_ms)?;
+                            let full = self.evaluator()?.materialize_decision(
+                                decision.phase,
+                                objective.as_ref(),
+                                decision.intermediate,
+                            );
+                            self.record(&mut recorder, &full, shape, input.virtual_ms)?;
                         }
                         recorder.paper_market_progress(
                             self.id,
@@ -1944,7 +1947,12 @@ impl Run {
                 }
                 // The purchase was not attempted after all.
                 if let Some(shape) = deferred {
-                    self.record(&mut recorder, &decision, shape, input.virtual_ms)?;
+                    let full = self.evaluator()?.materialize_decision(
+                        decision.phase,
+                        objective.as_ref(),
+                        decision.intermediate,
+                    );
+                    self.record(&mut recorder, &full, shape, input.virtual_ms)?;
                 }
                 if complete {
                     break;
@@ -2022,7 +2030,7 @@ impl Run {
         });
         recorder.paper_complete_input(
             input,
-            &canonical,
+            canonical,
             self.evaluator
                 .as_ref()
                 .ok_or_else(|| Failure::new("unavailable_evidence"))?
@@ -2179,6 +2187,166 @@ impl Input {
             return Err(Failure::new("unavailable_evidence"));
         }
         Ok(())
+    }
+    /// Validates every constraint enforced by [`Self::canonical`] without allocating the JSON
+    /// string for small inputs whose canonical encoding is mathematically guaranteed to fit within
+    /// the 65,536-byte limit. Large or settlement inputs are materialized immediately so the exact
+    /// byte-length limit is enforced at the same input and time as `canonical()`.
+    pub(crate) fn validate_canonical(&self) -> Result<Option<String>, Failure> {
+        let invalid = || Failure::new("range");
+        if self.ordinal <= 0 || self.virtual_ms > i64::MAX as u64 {
+            return Err(invalid());
+        }
+        let materialized = match &self.payload {
+            Payload::Advance => None,
+            Payload::Settlement(_) => Some(self.canonical()?),
+            Payload::Book(book) => {
+                self.validate_book(book, book.source_generation)?;
+                None
+            }
+            Payload::Source(envelope) => {
+                let large = self.validate_source(envelope)?;
+                if large { Some(self.canonical()?) } else { None }
+            }
+            Payload::SourceBook { envelope, books } => {
+                let sources::SourceEvent::Update {
+                    stream: sources::Stream::Book,
+                    updates,
+                    ..
+                } = &envelope.event
+                else {
+                    return Err(invalid());
+                };
+                if books.is_empty() || books.len() > 128 || books.capacity() > 128 {
+                    return Err(Failure::new("resource_limit"));
+                }
+                for (i, book) in books.iter().enumerate() {
+                    if books[..i].iter().any(|previous| previous.binding_id == book.binding_id)
+                        || !updates.iter().any(|update| {
+                            update.binding.binding_id == book.binding_id
+                                && matches!(&update.binding.scope, strategy::BindingScope::Contract { market_id, contract_id, side }
+                                    if market_id == &book.source_market_id && contract_id == &book.source_contract_id && side == &book.side)
+                                && update.unit == strategy::RuleUnit::ContractCents
+                                && update.valid_until_ms == Some(book.valid_until_ms)
+                                && match update.value {
+                                    Some(sources::ValueUpdate::Initialize(value)) => book.source_generation == 0 && book.value_transaction == 0 && book.accepted_ms == self.virtual_ms && book.ask == value,
+                                    Some(sources::ValueUpdate::Observation { number, value }) => book.source_generation == 0 && book.value_transaction == 0 && book.accepted_ms == self.virtual_ms && book.observation_number == number && book.ask == value,
+                                    None => book.source_generation == self.context.generation && book.accepted_ms <= self.virtual_ms,
+                                }
+                        }) {
+                        return Err(Failure::new("unavailable_evidence"));
+                    }
+                    self.validate_book(book, self.context.generation)?;
+                }
+                let large = self.validate_source(envelope)?;
+                if large || books.len() > 12 {
+                    Some(self.canonical()?)
+                } else {
+                    None
+                }
+            }
+        };
+        #[cfg(debug_assertions)]
+        if materialized.is_none() {
+            self.canonical()?;
+        }
+        Ok(materialized)
+    }
+    fn validate_book(&self, book: &Book, generation: u64) -> Result<(), Failure> {
+        let invalid = || Failure::new("range");
+        if generation < self.context.generation {
+            return Err(Failure::new("stale_result"));
+        }
+        if book.accepted_ms > self.virtual_ms
+            || book.valid_until_ms <= book.accepted_ms
+            || generation != self.context.generation
+            || book.available_millionths > i64::MAX as u64
+            || !(0..=100_000_000).contains(&book.ask.millionths())
+        {
+            return Err(invalid());
+        }
+        bounded_text(&book.source_market_id)?;
+        bounded_text(&book.source_contract_id)?;
+        Ok(())
+    }
+    /// Returns `Ok(true)` if the event could possibly exceed the 65,536-byte canonical limit
+    /// (so the caller must materialize `canonical()` to check exact length).
+    fn validate_source(&self, envelope: &sources::Envelope) -> Result<bool, Failure> {
+        let invalid = || Failure::new("range");
+        let clock = envelope.clock;
+        if clock.at_ms != self.virtual_ms
+            || clock.receipt_ms > clock.at_ms
+            || clock.completed_frontier_ms > clock.at_ms
+            || clock.at_ms > clock.received_through_ms
+            || clock.received_through_ms > i64::MAX as u64
+        {
+            return Err(invalid());
+        }
+        if envelope
+            .provider_identity
+            .as_ref()
+            .is_some_and(|s| s.len() > 128 || s.capacity() > 128)
+            || envelope
+                .provider_time_utc
+                .as_ref()
+                .is_some_and(|s| s.len() > 128 || s.capacity() > 128)
+        {
+            return Err(invalid());
+        }
+        match &envelope.event {
+            sources::SourceEvent::Connection { .. }
+            | sources::SourceEvent::Subscription { .. }
+            | sources::SourceEvent::Advance => Ok(false),
+            sources::SourceEvent::Metadata { market_id, .. }
+            | sources::SourceEvent::Boundary { market_id } => {
+                bounded_text(market_id)?;
+                Ok(false)
+            }
+            sources::SourceEvent::RegisterMarket {
+                descriptor: m,
+                bindings,
+                capabilities,
+                ..
+            } => {
+                if !bindings.is_empty() || !capabilities.is_empty() {
+                    return Err(invalid());
+                }
+                bounded_text(&m.series_id)?;
+                bounded_text(&m.market_id)?;
+                bounded_text(&m.contract_id)?;
+                Ok(false)
+            }
+            sources::SourceEvent::Update {
+                updates, coverage, ..
+            } => {
+                if updates.len() > 128
+                    || coverage.len() > 128
+                    || updates.capacity() > 128
+                    || coverage.capacity() > 128
+                {
+                    return Err(Failure::new("resource_limit"));
+                }
+                for update in updates {
+                    bounded_text(&update.binding.input_id)?;
+                    match &update.binding.scope {
+                        strategy::BindingScope::Underlying => {}
+                        strategy::BindingScope::Market { market_id } => {
+                            bounded_text(market_id)?;
+                        }
+                        strategy::BindingScope::Contract {
+                            market_id,
+                            contract_id,
+                            ..
+                        } => {
+                            bounded_text(market_id)?;
+                            bounded_text(contract_id)?;
+                        }
+                    }
+                }
+                Ok(updates.len() > 12 || coverage.len() > 32)
+            }
+            _ => Err(Failure::new("unsupported_input")),
+        }
     }
     pub(crate) fn canonical(&self) -> Result<String, Failure> {
         let invalid = || Failure::new("range");

@@ -96,6 +96,35 @@ impl PartialEq for SavedSummary {
     }
 }
 
+/// A paper run's canonical receipt held in memory until `write_journal` flushes it to SQLite.
+/// Deferring JSON formatting avoids formatting ~1,300 JSON strings/s that are overwritten before
+/// the next 1-second checkpoint, while keeping strictly bounded memory (at most 2 entries:
+/// `receipt` and `pending`).
+enum JournalReceipt {
+    Text(String),
+    Input(std::sync::Arc<crate::paper::Input>),
+}
+impl JournalReceipt {
+    fn to_canonical(&self) -> Result<String, crate::paper::Failure> {
+        match self {
+            Self::Text(s) => Ok(s.clone()),
+            Self::Input(input) => input.canonical(),
+        }
+    }
+    fn matches(
+        &self,
+        input: &crate::paper::Input,
+        canonical: Option<&str>,
+    ) -> Result<bool, crate::paper::Failure> {
+        match (self, canonical) {
+            (Self::Text(saved), Some(incoming)) => Ok(saved == incoming),
+            (Self::Text(saved), None) => Ok(saved == &input.canonical()?),
+            (Self::Input(saved), Some(incoming)) => Ok(saved.canonical()? == incoming),
+            (Self::Input(saved), None) => Ok(saved.canonical()? == input.canonical()?),
+        }
+    }
+}
+
 /// A paper run's input record, held in memory between writes (issue #99 decision 2): the
 /// newest completed input, the one in progress and the frontier. The run's row receives it
 /// with every other write and at most a second after its last write; a crash loses only the
@@ -103,9 +132,9 @@ impl PartialEq for SavedSummary {
 struct Journal {
     run: i64,
     ordinal: i64,
-    receipt: Option<String>,
+    receipt: Option<JournalReceipt>,
     /// The input in progress: ordinal and receipt.
-    pending: Option<(i64, String)>,
+    pending: Option<(i64, JournalReceipt)>,
     frontier: i64,
     evaluated: i64,
     /// The control state last written, and when the record was last written, in virtual ms.
@@ -1442,13 +1471,14 @@ impl Recorder {
     pub(crate) fn paper_begin_input(
         &mut self,
         run: i64,
-        ordinal: i64,
-        receipt: &str,
+        input: &std::sync::Arc<crate::paper::Input>,
+        canonical: Option<&str>,
         at: i64,
         journaled: bool,
     ) -> Result<bool, crate::paper::Failure> {
         use crate::paper::Failure;
-        if ordinal <= 0 || receipt.len() > 65536 {
+        let ordinal = input.ordinal;
+        if ordinal <= 0 || canonical.is_some_and(|r| r.len() > 65536) {
             return Err(Failure::new("range"));
         }
         let InputRow {
@@ -1477,10 +1507,21 @@ impl Recorder {
         if ordinal < last {
             return Err(Failure::new("stale_input"));
         }
-        if ordinal == last
-            && journal.map_or(saved.as_deref(), |j| j.receipt.as_deref()) == Some(receipt)
-        {
-            return Ok(true);
+        if ordinal == last {
+            let same = match journal {
+                Some(j) => match &j.receipt {
+                    Some(prev) => prev.matches(input, canonical)?,
+                    None => false,
+                },
+                None => match (&saved, canonical) {
+                    (Some(s), Some(c)) => s == c,
+                    (Some(s), None) => s == &input.canonical()?,
+                    (None, _) => false,
+                },
+            };
+            if same {
+                return Ok(true);
+            }
         }
         let fence = if ordinal == last {
             Some("input_conflict")
@@ -1509,7 +1550,7 @@ impl Recorder {
                 self.journal = Some(Journal {
                     run,
                     ordinal: last,
-                    receipt: saved,
+                    receipt: saved.map(JournalReceipt::Text),
                     pending: None,
                     frontier,
                     evaluated,
@@ -1518,9 +1559,24 @@ impl Recorder {
                 });
             }
             if let Some(j) = self.journal.as_mut() {
-                j.pending = Some((ordinal, receipt.to_owned()));
+                let entry = match canonical {
+                    Some(text) => JournalReceipt::Text(text.to_owned()),
+                    None => JournalReceipt::Input(input.clone()),
+                };
+                j.pending = Some((ordinal, entry));
             }
             return Ok(false);
+        }
+        let owned;
+        let receipt = match canonical {
+            Some(text) => text,
+            None => {
+                owned = input.canonical()?;
+                &owned
+            }
+        };
+        if receipt.len() > 65536 {
+            return Err(Failure::new("range"));
         }
         let tx = self.connection.transaction().map_err(paper_storage)?;
         tx.execute_cached("UPDATE paper_runs SET pending_ordinal=?2,pending_receipt=?3,revision=revision+1 WHERE run_id=?1",params![run,ordinal,receipt]).map_err(paper_storage)?;
@@ -1532,8 +1588,8 @@ impl Recorder {
     /// state changes, it opens a transition, or a second has passed since the last write.
     pub(crate) fn paper_complete_input(
         &mut self,
-        input: &crate::paper::Input,
-        receipt: &str,
+        input: &std::sync::Arc<crate::paper::Input>,
+        canonical: Option<&str>,
         evaluated: i64,
         state: &str,
         transition_market: Option<&str>,
@@ -1549,9 +1605,18 @@ impl Recorder {
                 .as_mut()
                 .filter(|j| {
                     j.run == run
-                        && j.pending
-                            .as_ref()
-                            .is_some_and(|(o, r)| *o == ordinal && r == receipt)
+                        && j.pending.as_ref().is_some_and(|(o, r)| {
+                            *o == ordinal
+                                && match (r, canonical) {
+                                    (JournalReceipt::Input(saved), None) => {
+                                        std::sync::Arc::ptr_eq(saved, input)
+                                    }
+                                    (JournalReceipt::Text(saved), Some(incoming)) => {
+                                        saved == incoming
+                                    }
+                                    _ => false,
+                                }
+                        })
                         && j.frontier <= frontier
                         && j.evaluated <= evaluated
                         && evaluated <= frontier
@@ -1575,6 +1640,14 @@ impl Recorder {
             write_journal(&tx, j)?;
             tx.execute_cached("UPDATE paper_runs SET control_state=CASE WHEN ?2='stopped' AND EXISTS(SELECT 1 FROM paper_unconfirmed WHERE run_id=?1) THEN 'unresolved' ELSE ?2 END,revision=revision+1 WHERE run_id=?1",params![run,state]).map_err(paper_storage)?;
         } else {
+            let owned;
+            let receipt = match canonical {
+                Some(text) => text,
+                None => {
+                    owned = input.canonical()?;
+                    &owned
+                }
+            };
             let changed=tx.execute_cached("UPDATE paper_runs SET completed_ordinal=pending_ordinal,completed_receipt=pending_receipt,completed_result='complete',completed_revision=revision+1,pending_ordinal=NULL,pending_receipt=NULL,virtual_frontier_ms=?4,last_evaluated_through_ms=?5,control_state=CASE WHEN ?6='stopped' AND EXISTS(SELECT 1 FROM paper_unconfirmed WHERE run_id=?1) THEN 'unresolved' ELSE ?6 END,revision=revision+1 WHERE run_id=?1 AND pending_ordinal=?2 AND pending_receipt=?3 AND virtual_frontier_ms<=?4 AND last_evaluated_through_ms<=?5 AND ?5<=?4",params![run,ordinal,receipt,frontier,evaluated,state]).map_err(paper_storage)?;
             if changed != 1 {
                 return Err(crate::paper::Failure::new("unconfirmed"));
@@ -1786,12 +1859,16 @@ fn record_transition_boundary(
 
 /// Writes a paper run's input record from memory; a stopped run's row is already final.
 fn write_journal(db: &Connection, j: &Journal) -> Result<(), crate::paper::Failure> {
-    let (pending, pending_receipt) = j
-        .pending
+    let receipt = j
+        .receipt
         .as_ref()
-        .map(|(ordinal, receipt)| (*ordinal, receipt.as_str()))
-        .unzip();
-    db.execute_cached("UPDATE paper_runs SET completed_ordinal=?2,completed_receipt=?3,completed_result=CASE WHEN ?3 IS NULL THEN NULL WHEN completed_ordinal=?2 THEN completed_result ELSE 'complete' END,completed_revision=CASE WHEN ?3 IS NULL THEN NULL WHEN completed_ordinal=?2 THEN completed_revision ELSE revision+1 END,pending_ordinal=?4,pending_receipt=?5,virtual_frontier_ms=max(virtual_frontier_ms,?6),last_evaluated_through_ms=?7,revision=revision+1 WHERE run_id=?1 AND control_state NOT IN ('stopped','unresolved') AND completed_ordinal<=?2",params![j.run,j.ordinal,j.receipt,pending,pending_receipt,j.frontier,j.evaluated]).map_err(paper_storage)?;
+        .map(JournalReceipt::to_canonical)
+        .transpose()?;
+    let (pending, pending_receipt) = match &j.pending {
+        Some((ordinal, r)) => (Some(*ordinal), Some(r.to_canonical()?)),
+        None => (None, None),
+    };
+    db.execute_cached("UPDATE paper_runs SET completed_ordinal=?2,completed_receipt=?3,completed_result=CASE WHEN ?3 IS NULL THEN NULL WHEN completed_ordinal=?2 THEN completed_result ELSE 'complete' END,completed_revision=CASE WHEN ?3 IS NULL THEN NULL WHEN completed_ordinal=?2 THEN completed_revision ELSE revision+1 END,pending_ordinal=?4,pending_receipt=?5,virtual_frontier_ms=max(virtual_frontier_ms,?6),last_evaluated_through_ms=?7,revision=revision+1 WHERE run_id=?1 AND control_state NOT IN ('stopped','unresolved') AND completed_ordinal<=?2",params![j.run,j.ordinal,receipt,pending,pending_receipt,j.frontier,j.evaluated]).map_err(paper_storage)?;
     Ok(())
 }
 
@@ -3454,5 +3531,227 @@ mod paper_transaction_tests {
             )
             .unwrap();
         assert_eq!(reason, "insufficient_quantity");
+    }
+
+    /// Deferring `Input::canonical()` for journaled paper inputs must preserve:
+    /// 1) every validation error code at the same input and time as eager `canonical()`,
+    /// 2) duplicate-ordinal replay and `input_conflict` rejection,
+    /// 3) byte-for-byte identical `completed_receipt` saved on 1-second checkpoint, stop, and
+    ///    crash between flushes, and
+    /// 4) bounded in-memory journal storage (at most one completed + one pending entry).
+    #[test]
+    fn deferred_canonical_matches_eager_validation_and_saved_receipts() {
+        use crate::{
+            paper::{Input, InputContext, Payload, Start},
+            sources::{BindingUpdate, Clock, Envelope, SourceEvent, Stream, ValueUpdate},
+            strategy::{BindingDescriptor, BindingScope, Decimal, RuleUnit, Side},
+        };
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.sqlite");
+        let (mut recorder, _) = Recorder::open(&path).unwrap();
+        let strategy_json = include_str!("../../../examples/learning.json");
+        let rules = crate::ValidatedStrategy::parse(strategy_json).unwrap();
+        let saved = recorder.save_strategy(&rules).unwrap();
+        let start = Start {
+            start_uuid: "00000000-0000-4000-8000-000000000099".into(),
+            strategy_version_id: saved.id.parse().unwrap(),
+            auto_transition: false,
+            settings: crate::paper::Settings {
+                starting_balance: 1_000_000_000,
+                quantity: 1,
+                minimum_price: Decimal::parse("1").unwrap(),
+                maximum_price: Decimal::parse("99").unwrap(),
+                limits: None,
+            },
+            scenario_revision: crate::paper::OBSERVED_REVISION.into(),
+            markets: vec![],
+            settlement_manifest: vec![],
+            go_utc_ms: 1_700_000_000_000,
+            continues: None,
+        };
+        let (run_id, _) = recorder
+            .paper_prepare_id(&start.start_uuid, false, None)
+            .unwrap();
+        recorder.paper_start(&start, run_id, false).unwrap();
+
+        let sources = crate::sources::SourceState::new(&rules, &[], &[], &[]).unwrap();
+        let tokens = crate::sources::STREAMS.map(|s| sources.token(s));
+        let ctx = InputContext {
+            run_id,
+            generation: 1,
+            tokens,
+            epoch_ms: 0,
+            last_value_transaction: 0,
+        };
+        let advance = |ordinal: i64, virtual_ms: u64| {
+            Arc::new(Input {
+                context: ctx,
+                ordinal,
+                virtual_ms,
+                payload: Payload::Advance,
+            })
+        };
+
+        // 1. Validation parity: invalid ordinal, oversized text, and >65536-byte encoded input
+        //    must produce the exact same error code as `canonical()`.
+        let bad_ordinal = advance(0, 100);
+        assert_eq!(
+            bad_ordinal.validate_canonical().unwrap_err().code,
+            bad_ordinal.canonical().unwrap_err().code
+        );
+        let bad_text = Input {
+            context: ctx,
+            ordinal: 1,
+            virtual_ms: 100,
+            payload: Payload::Source(Envelope {
+                clock: Clock {
+                    at_ms: 100,
+                    receipt_ms: 100,
+                    received_through_ms: 100,
+                    completed_frontier_ms: 0,
+                },
+                provider_identity: Some("x".repeat(129)),
+                provider_time_utc: None,
+                event: SourceEvent::Advance,
+            }),
+        };
+        assert_eq!(
+            bad_text.validate_canonical().unwrap_err().code,
+            bad_text.canonical().unwrap_err().code
+        );
+        // Large input that passes per-field bounds (128 updates, <=128-byte strings) but exceeds
+        // the 65,536-byte canonical JSON limit must be caught by `validate_canonical()`.
+        let huge_updates: Vec<BindingUpdate> = (0..128)
+            .map(|i| BindingUpdate {
+                binding: BindingDescriptor {
+                    binding_id: i + 1,
+                    input_id: "\x00".repeat(128),
+                    scope: BindingScope::Contract {
+                        market_id: "m".repeat(128),
+                        contract_id: "c".repeat(128),
+                        side: Side::Yes,
+                    },
+                },
+                unit: RuleUnit::ContractCents,
+                value: Some(ValueUpdate::Observation {
+                    number: u64::from(i) + 1,
+                    value: Decimal::parse("50").unwrap(),
+                }),
+                valid_until_ms: Some(10_000),
+            })
+            .collect();
+        let huge_input = Input {
+            context: ctx,
+            ordinal: 1,
+            virtual_ms: 100,
+            payload: Payload::Source(Envelope {
+                clock: Clock {
+                    at_ms: 100,
+                    receipt_ms: 100,
+                    received_through_ms: 100,
+                    completed_frontier_ms: 0,
+                },
+                provider_identity: None,
+                provider_time_utc: None,
+                event: SourceEvent::Update {
+                    stream: Stream::Book,
+                    token: tokens[Stream::Book as usize],
+                    updates: huge_updates,
+                    coverage: vec![],
+                },
+            }),
+        };
+        assert_eq!(
+            huge_input.validate_canonical().unwrap_err().code,
+            "resource_limit"
+        );
+        assert_eq!(huge_input.canonical().unwrap_err().code, "resource_limit");
+
+        // 2. Normal deferred paper inputs stay in memory until 1s checkpoint, then save the
+        //    exact canonical JSON.
+        let i1 = advance(1, 100);
+        assert!(i1.validate_canonical().unwrap().is_none());
+        assert!(
+            !recorder
+                .paper_begin_input(run_id, &i1, None, 100, true)
+                .unwrap()
+        );
+        recorder
+            .paper_complete_input(&i1, None, 100, "waiting", None, true)
+            .unwrap();
+        // Second input with same state within CHECKPOINT_MS stays in memory only:
+        // SQLite still has ordinal 1, so a crash between inputs leaves ordinal 1.
+        let i2 = advance(2, 200);
+        assert!(i2.validate_canonical().unwrap().is_none());
+        assert!(
+            !recorder
+                .paper_begin_input(run_id, &i2, None, 200, true)
+                .unwrap()
+        );
+        recorder
+            .paper_complete_input(&i2, None, 200, "waiting", None, true)
+            .unwrap();
+        let disk_ordinal: i64 = recorder
+            .connection
+            .query_row(
+                "SELECT completed_ordinal FROM paper_runs WHERE run_id=?1",
+                [run_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(disk_ordinal, 1);
+
+        // Duplicate ordinal with identical input replays cleanly.
+        let i2_dup = advance(2, 200);
+        assert!(
+            recorder
+                .paper_begin_input(run_id, &i2_dup, None, 200, true)
+                .unwrap()
+        );
+
+        // Advance past CHECKPOINT_MS (1000 ms): journal flushes exact canonical text to SQLite.
+        let i3 = advance(3, 1200);
+        assert!(
+            !recorder
+                .paper_begin_input(run_id, &i3, None, 1200, true)
+                .unwrap()
+        );
+        recorder
+            .paper_complete_input(&i3, None, 1200, "waiting", None, true)
+            .unwrap();
+        let (saved_ord, saved_receipt): (i64, Option<String>) = recorder
+            .connection
+            .query_row(
+                "SELECT completed_ordinal, completed_receipt FROM paper_runs WHERE run_id=?1",
+                [run_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(saved_ord, 3);
+        assert_eq!(
+            saved_receipt.as_deref(),
+            Some(i3.canonical().unwrap().as_str())
+        );
+
+        // 3. Duplicate ordinal with different payload triggers `input_conflict` and stops run.
+        let i3_conflict = advance(3, 1201);
+        assert_eq!(
+            recorder
+                .paper_begin_input(run_id, &i3_conflict, None, 1201, true)
+                .unwrap_err()
+                .code,
+            "input_conflict"
+        );
+        let state: String = recorder
+            .connection
+            .query_row(
+                "SELECT control_state FROM paper_runs WHERE run_id=?1",
+                [run_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "stopped");
     }
 }

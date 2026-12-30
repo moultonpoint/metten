@@ -417,7 +417,8 @@ impl ContainerSession {
                     && let Some(ref f) = frame
                     && !f.deferred
                 {
-                    sink(&Arc::new(f.clone()));
+                    // It may wait to be written: it must hold none of the feed's memory.
+                    sink(&Arc::new(f.clone_payload()));
                 }
                 frame
             }),

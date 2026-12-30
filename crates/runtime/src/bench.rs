@@ -15,7 +15,7 @@
 //! with the ignored `tape_records` prints the same digests for a recorded tape.
 
 use crate::{
-    SeriesFeed, SourceFeed, arena,
+    ContainerSession, SeriesFeed, SourceFeed, arena,
     paper::{self, Frame, FrameMarket, FrameValue},
     provider_credential::{EnvFileSource, FileEnvStore},
     providers::{Environment, transport::Transport},
@@ -105,7 +105,8 @@ fn target(secs: f64) -> i64 {
 struct Book {
     sides: [BTreeMap<i64, i64>; 2],
 }
-/// Gives every new best quantity its own number, so a decision names the message it answers.
+/// Gives the exchange's every new best quantity its own number, so a decision names the message it
+/// answers.
 static QUANTITY: AtomicU64 = AtomicU64::new(1_000);
 impl Book {
     fn new(yes: i64) -> Self {
@@ -125,9 +126,8 @@ impl Book {
         }
         (side, price, delta)
     }
-    /// Deltas that change a best price or its size, and the new size that names them.
-    fn change(&mut self, rng: &mut Rng, target: i64) -> (Vec<(usize, i64, i64)>, u64) {
-        let number = QUANTITY.fetch_add(1, Ordering::Relaxed);
+    /// Deltas that change a best price or its size, to the new size `number`.
+    fn change(&mut self, rng: &mut Rng, target: i64, number: u64) -> Vec<(usize, i64, i64)> {
         let mut deltas = vec![];
         let up = self.best(0) < target;
         // The side whose bid improves; the other side must first leave the crossing price.
@@ -144,7 +144,7 @@ impl Book {
             let (&best, &old) = self.sides[side].last_key_value().unwrap();
             deltas.push(self.add(side, best, number as i64 - old));
         }
-        (deltas, number)
+        deltas
     }
     /// A delta below the best price: it confirms the stream without changing a quote.
     fn quiet(&mut self, rng: &mut Rng) -> (usize, i64, i64) {
@@ -484,7 +484,8 @@ impl Exchange {
         }
         let deltas = if kind < self.rates.trades + self.rates.changes {
             let secs = (now - self.start - n * WINDOW_MS) as f64 / 1000.0;
-            let (deltas, number) = book.change(rng, target(secs));
+            let number = QUANTITY.fetch_add(1, Ordering::Relaxed);
+            let deltas = book.change(rng, target(secs), number);
             numbers.push(number);
             deltas
         } else {
@@ -701,6 +702,125 @@ fn arena_cpu() {
     std::process::exit(0);
 }
 
+// ---- Frames that wait to be recorded ----
+
+/// `paper-run --record`: frames waiting for a slow disk hold none of the feed's own memory, so the
+/// feed keeps every stream however many wait.
+#[test]
+fn frames_waiting_to_be_recorded_leave_a_paper_run_its_feed() {
+    let root = tempfile::tempdir().unwrap();
+    let file = |name: &str, text: &str| {
+        let path = root.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    let files = [
+        file("strategy.json", STRATEGIES[0].1),
+        file("settings.json", SETTINGS),
+    ];
+    let key = EnvFileSource {
+        key_id: Some("bench".into()),
+        private_key_path: Some(file("key.pem", &crate::providers::tests::ed_pem())),
+    };
+    let store = FileEnvStore::with_sources(EnvFileSource::default(), key);
+    let workspace = root.path().join("data");
+    let recorder = TickRecorder::start(RecorderConfig::for_workspace(&workspace)).unwrap();
+    // The slowest disk there is: every frame given to the recorder is still waiting at the end.
+    let waiting: Arc<Mutex<Vec<Arc<Frame>>>> = Arc::default();
+    let sink: arena::FrameSink = {
+        let (waiting, record) = (waiting.clone(), recorder.frame_sink());
+        Arc::new(move |frame| {
+            waiting.lock().unwrap().push(frame.clone());
+            record(frame);
+        })
+    };
+    let session =
+        ContainerSession::open_with_sink(&workspace, Environment::Demo, store, Some(sink)).unwrap();
+
+    let exchange = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let series = MarketSeries::find("KXBTC15M").unwrap();
+    let listener = exchange
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let mut transport = Transport::controlled(listener.local_addr().unwrap());
+    transport.serve_series(series);
+    let peer = Exchange {
+        series,
+        start: (utc_now() / 1000 - 300) * 1000,
+        rates: Rates {
+            bursts: 100.0,
+            burst: 2.0,
+            changes: 330,
+            trades: 80,
+            coinbase: 1,
+        },
+        seed: 11,
+        readers: 1,
+    };
+    exchange.spawn(peer.listen(listener));
+    let mut own = SeriesFeed::new(Environment::Demo, series).unwrap();
+    own.transport = Arc::new(transport);
+    let feeds = &session.feed.series;
+    feeds.lock().unwrap().insert(series.ticker, Arc::new(own));
+
+    // A test build waits only 1 s for a feed's prices at the start: connect it first.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    session.connect_source(series, Source::Kalshi).unwrap();
+    let peek = session.feed.observe(series);
+    let priced = |frame: Frame| {
+        let values = || frame.seeds.iter().flat_map(|(_, _, values)| values);
+        let asked = |side| values().any(|v| v.field == "buyable_ask" && v.side == Some(side));
+        let heard = frame.heard_utc[Stream::Book as usize].is_some();
+        frame.open[0] && heard && asked(Side::Yes) && asked(Side::No)
+    };
+    while !peek(None).is_some_and(priced) {
+        assert!(Instant::now() < deadline, "the feed did not connect");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // The feed's allowance covers fewer than ten frames that each hold a share of it.
+    const FRAMES: usize = 100;
+    let lost = |f: &Frame| f.lost != [false; 6];
+    let enough = || {
+        let waiting = waiting.lock().unwrap();
+        waiting.len() >= FRAMES || waiting.iter().any(|f| lost(f))
+    };
+    let (ended, result) = std::thread::scope(|scope| {
+        let run = scope.spawn(|| {
+            paper::paper_run_with_stop(
+                &workspace,
+                &Ok(session.engine().clone()),
+                &files,
+                &AtomicBool::new(false),
+                &mut |series, source| session.connect_source(series, source),
+                &|| session.access_refused_reason(),
+                &mut |request| session.paper_request(request),
+            )
+        });
+        while !enough() && !run.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let ended = run.is_finished();
+        // A run ends only with its market: closing the session is what ends this one.
+        session.shutdown().unwrap();
+        (ended, run.join().unwrap())
+    });
+    assert!(!ended, "the paper run ended early: {result:?}");
+
+    let stats = recorder.flush_and_stop();
+    assert_eq!(stats.frames_dropped, 0);
+    let (tape, _) = load_recording(&workspace.join("recordings")).unwrap();
+    assert_eq!(tape.len(), waiting.lock().unwrap().len());
+    // Closing the session ends the streams, which the frames after these may say.
+    let first = tape.iter().take(FRAMES).position(lost);
+    assert_eq!(first, None, "the feed lost its streams at this frame");
+    assert!(tape.len() >= FRAMES, "only {} frames were read", tape.len());
+}
+
 // ---- The same input leaves the same records ----
 
 fn quote(book: &Book, ticker: &str) -> Vec<FrameValue> {
@@ -733,6 +853,8 @@ fn quote(book: &Book, ticker: &str) -> Vec<FrameValue> {
 fn invented_frames() -> Vec<Frame> {
     let base = 1_798_574_400_000_i64;
     let mut all: Vec<(i64, usize, Frame)> = Vec::new();
+    // Its own count: another test's exchange must not change this input.
+    let mut number = 1_000;
     for (which, ticker) in ["KXBTC15M", "KXETH15M"].into_iter().enumerate() {
         let series = MarketSeries::find(ticker).unwrap();
         let mut rng = Rng(77 + which as u64);
@@ -776,7 +898,8 @@ fn invented_frames() -> Vec<Frame> {
                 let at = now - rng.below(3) as i64;
                 let n = (current + i64::from(rng.below(30) == 0)) as usize;
                 let secs = (now - base - n as i64 * WINDOW_MS) as f64 / 1000.0;
-                books[n].change(&mut rng, target(secs));
+                books[n].change(&mut rng, target(secs), number);
+                number += 1;
                 let stream = Stream::Book as usize;
                 frame.confirmations.push((at, stream));
                 let values = quote(&books[n], &name(n as i64));

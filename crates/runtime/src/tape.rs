@@ -1401,6 +1401,54 @@ mod tests {
                 cells.push(Some("99.99".into()));
             }
         }
-        assert_eq!(d2.apply_and_verify(bad_price, with_change), Ok(false));
+        assert_eq!(
+            d2.clone().apply_and_verify(bad_price, with_change),
+            Ok(false)
+        );
+
+        // 5. Additional field corruptions: read_utc (`r`), `epochs`, `lost`, `heard_utc` (`y`),
+        // confirmations (`q`), `markets`, and dropped change (`c`).
+        let mut bad_read = serde_json::from_slice::<Delta>(&json2).unwrap();
+        bad_read.r = Some(with_change.read_utc.saturating_sub(with_change.now_utc) + 5);
+        assert_eq!(
+            d2.clone().apply_and_verify(bad_read, with_change),
+            Ok(false)
+        );
+
+        let mut bad_epochs = serde_json::from_slice::<Delta>(&json2).unwrap();
+        let mut ep = with_change.epochs;
+        ep[0] = ep[0].wrapping_add(1);
+        bad_epochs.epochs = Some(ep);
+        assert_eq!(
+            d2.clone().apply_and_verify(bad_epochs, with_change),
+            Ok(false)
+        );
+
+        let mut bad_lost = serde_json::from_slice::<Delta>(&json2).unwrap();
+        let mut lost = with_change.lost;
+        lost[0] = !lost[0];
+        bad_lost.lost = Some(lost);
+        assert_eq!(
+            d2.clone().apply_and_verify(bad_lost, with_change),
+            Ok(false)
+        );
+
+        let mut bad_heard = serde_json::from_slice::<Delta>(&json2).unwrap();
+        bad_heard.y = vec![(0, Some(999_999))];
+        assert_eq!(
+            d2.clone().apply_and_verify(bad_heard, with_change),
+            Ok(false)
+        );
+
+        let mut bad_conf = serde_json::from_slice::<Delta>(&json2).unwrap();
+        bad_conf.q = Some(vec![(123_456, 0)]);
+        assert_eq!(
+            d2.clone().apply_and_verify(bad_conf, with_change),
+            Ok(false)
+        );
+
+        let mut bad_changes = serde_json::from_slice::<Delta>(&json2).unwrap();
+        bad_changes.c.clear();
+        assert_eq!(d2.apply_and_verify(bad_changes, with_change), Ok(false));
     }
 }

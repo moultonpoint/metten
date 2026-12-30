@@ -2484,6 +2484,12 @@ impl Coordinator {
         let gates = source.gates.clone();
         let fixtures = std::array::from_fn(|_| watch::channel(None).0);
         let (command, mut command_rx) = mpsc::channel(1);
+        #[cfg(test)]
+        let (tx, mut rx) = match self.test_intake_capacity {
+            Some(cap) => mpsc::channel(cap),
+            None => intake(),
+        };
+        #[cfg(not(test))]
         let (tx, mut rx) = intake();
         let (publish, latest) = watch::channel(None);
         let stop = self.stop.subscribe();
@@ -6261,12 +6267,141 @@ mod stopped_stream_tests {
         );
     }
 
-    /// Under a permanently saturated intake queue, the 64-message burst cap must break out and
-    /// publish snapshots rather than starving snapshot publication indefinitely.
+    #[test]
+    fn quiet_book_delta_checks_token_schedule_and_clock_rebase_fallback() {
+        use metten_engine::sources::{Connection, Stream};
+        let mut worker = super::tests::paper_worker();
+        let fence = Fence::new();
+        let book_token = worker.tokens()[Stream::Book as usize];
+        worker
+            .connection(Provider::Kalshi, book_token, Connection::Open, 0)
+            .unwrap();
+        let _listening = worker.snapshot(0).unwrap().paper_frame(Some(&[])).unwrap();
+        let make_item = |worker: &SourceWorker, fence: &Fence, msg: &str, at: u64, tokens| {
+            let mut item = Intake::new(
+                Provider::Kalshi,
+                fence,
+                worker.memory.copy(msg.as_bytes()).unwrap(),
+                Instant::now(),
+            );
+            item.source_tokens = Some(tokens);
+            item.receipt_ms = Some(at);
+            item
+        };
+        let tokens = worker.tokens();
+        let item = make_item(
+            &worker,
+            &fence,
+            r#"{"type":"subscribed","msg":{"sid":1,"channel":"orderbook_delta"}}"#,
+            1,
+            tokens,
+        );
+        worker.process(item, 1, 0, |_| Ok(())).unwrap();
+        let item = make_item(
+            &worker,
+            &fence,
+            r#"{"type":"orderbook_snapshot","sid":1,"seq":1,"msg":{"market_ticker":"KXBTC15M-0","yes_dollars_fp":[["0.35","10"],["0.40","5"]],"no_dollars_fp":[["0.55","8"],["0.58","4"]]}}"#,
+            2,
+            tokens,
+        );
+        worker.process(item, 2, 0, |_| Ok(())).unwrap();
+
+        // 1. Stale StreamToken on a quiet delta must fail with Stopped.
+        let mut stale_tokens = worker.tokens();
+        stale_tokens[Stream::Book as usize] = stale_tokens[Stream::Trades as usize];
+        let item = make_item(
+            &worker,
+            &fence,
+            r#"{"type":"orderbook_delta","sid":1,"seq":2,"msg":{"market_ticker":"KXBTC15M-0","side":"yes","price_dollars":"0.35","delta_fp":"1"}}"#,
+            3,
+            stale_tokens,
+        );
+        assert_eq!(
+            worker.process(item, 3, 0, |_| Ok(())),
+            Err(Failure::Stopped)
+        );
+
+        // Fresh worker for clock rebase fallback and pending ScheduleLoss checks.
+        let mut worker = super::tests::paper_worker();
+        let fence2 = Fence::new();
+        let book_token = worker.tokens()[Stream::Book as usize];
+        worker
+            .connection(Provider::Kalshi, book_token, Connection::Open, 0)
+            .unwrap();
+        let _listening = worker.snapshot(0).unwrap().paper_frame(Some(&[])).unwrap();
+        let tokens = worker.tokens();
+        for (at, msg) in [
+            (
+                1,
+                r#"{"type":"subscribed","msg":{"sid":1,"channel":"orderbook_delta"}}"#,
+            ),
+            (
+                2,
+                r#"{"type":"orderbook_snapshot","sid":1,"seq":1,"msg":{"market_ticker":"KXBTC15M-0","yes_dollars_fp":[["0.35","10"],["0.40","5"]],"no_dollars_fp":[["0.55","8"],["0.58","4"]]}}"#,
+            ),
+        ] {
+            let item = make_item(&worker, &fence2, msg, at, tokens);
+            worker.process(item, at, 0, |_| Ok(())).unwrap();
+        }
+
+        // 2. Clock rebase fallback: clearing paper.values makes the next quiet delta repopulate it.
+        {
+            let mut paper = worker.paper.lock().unwrap();
+            paper.values.clear();
+            paper.changes.clear();
+        }
+        let item = make_item(
+            &worker,
+            &fence2,
+            r#"{"type":"orderbook_delta","sid":1,"seq":2,"msg":{"market_ticker":"KXBTC15M-0","side":"yes","price_dollars":"0.35","delta_fp":"1"}}"#,
+            5,
+            tokens,
+        );
+        worker.process(item, 5, 0, |_| Ok(())).unwrap();
+        {
+            let paper = worker.paper.lock().unwrap();
+            assert_eq!(
+                paper.values.len(),
+                4,
+                "quiet delta after clock rebase must repopulate paper.values"
+            );
+            assert_eq!(
+                paper.changes.len(),
+                1,
+                "quiet delta after clock rebase must emit a change"
+            );
+        }
+
+        // 3. Pending ScheduleLoss ignores quiet delta without updating paper.heard.
+        worker.schedule.send_replace(Some(ScheduleLoss {
+            epoch: None,
+            reason: metten_engine::sources::Unavailable::MetadataChanged,
+            terminal: false,
+        }));
+        let heard_before = worker.paper.lock().unwrap().heard[Stream::Book as usize];
+        let item = make_item(
+            &worker,
+            &fence2,
+            r#"{"type":"orderbook_delta","sid":1,"seq":3,"msg":{"market_ticker":"KXBTC15M-0","side":"yes","price_dollars":"0.35","delta_fp":"1"}}"#,
+            6,
+            tokens,
+        );
+        worker.process(item, 6, 0, |_| Ok(())).unwrap();
+        assert_eq!(
+            worker.paper.lock().unwrap().heard[Stream::Book as usize],
+            heard_before,
+            "quiet delta during pending schedule loss must be ignored"
+        );
+    }
+
+    /// With >64 messages already queued before the burst begins, the 64-message burst cap must
+    /// publish a snapshot after at most 64 messages rather than draining the entire queue first.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn saturated_intake_still_publishes_snapshots_at_burst_limit() {
         use metten_engine::sources::Connection;
+        use std::io::Write as _;
         let mut coordinator = Coordinator::new();
+        coordinator.test_intake_capacity = Some(130);
         let worker = super::tests::paper_worker();
         let k_token = worker.tokens()[metten_engine::sources::Stream::Book as usize];
         let handle = coordinator.start_sources(worker).unwrap();
@@ -6300,10 +6435,12 @@ mod stopped_stream_tests {
                     .unwrap()
             })
         };
+        // Subscribe and seed an initial book snapshot, waiting for completion so `rev0` is exact.
         for msg in [
             r#"{"type":"subscribed","msg":{"sid":1,"channel":"orderbook_delta"}}"#,
             r#"{"type":"orderbook_snapshot","sid":1,"seq":1,"msg":{"market_ticker":"KXBTC15M-0","yes_dollars_fp":[["0.35","10"],["0.40","5"]],"no_dollars_fp":[["0.55","8"],["0.58","4"]]}}"#,
         ] {
+            let (tx, rx) = tokio::sync::oneshot::channel();
             let mut item = Intake::new(
                 Provider::Kalshi,
                 &kalshi_fence,
@@ -6311,53 +6448,101 @@ mod stopped_stream_tests {
                 Instant::now(),
             );
             item.source_tokens = Some(tokens);
+            item.completion = Some(tx);
             handle.intake.send(item).await.unwrap();
+            rx.await.unwrap().unwrap();
         }
-        // Continuously saturate `handle.intake` with zero gaps so `rx.try_recv()` never returns
-        // Empty; without the 64-message burst cap, `latest.changed()` would never fire.
-        let stop_flood = Arc::new(AtomicBool::new(false));
-        let flag = stop_flood.clone();
-        let tx = handle.intake.clone();
-        let mem = handle.memory.clone();
-        let fence = kalshi_fence.clone();
-        let flooder = tokio::spawn(async move {
-            let mut seq = 1_u64;
-            while !flag.load(Ordering::Relaxed) {
-                seq += 1;
-                let msg = format!(
-                    r#"{{"type":"orderbook_delta","sid":1,"seq":{seq},"msg":{{"market_ticker":"KXBTC15M-0","side":"yes","price_dollars":"0.35","delta_fp":"1"}}}}"#
-                );
-                if let Ok(bytes) = mem.copy(msg.as_bytes()) {
-                    let mut item = Intake::new(Provider::Kalshi, &fence, bytes, Instant::now());
-                    item.source_tokens = Some(tokens);
-                    if tx.send(item).await.is_err() {
-                        break;
-                    }
-                }
+
+        // Build a 2,000-level snapshot suffix for items 65..=128 so burst #2 takes hundreds of ms,
+        // giving `latest.changed()` plenty of room to observe snapshot #1 (at `seq == 65`) even
+        // under heavy CPU load before burst #2 completes. Without `burst >= 64`, all 128
+        // pre-queued items drain in one burst and the very first published snapshot has `seq == 129`.
+        let mut yes_levels = String::with_capacity(40_000);
+        for lvl in 101..=2100_u32 {
+            if lvl > 101 {
+                yes_levels.push(',');
             }
-        });
-        latest.borrow_and_update();
-        let mut published = 0usize;
-        let check_deadline = Instant::now() + Duration::from_secs(2);
-        while published < 5 {
-            let remaining = check_deadline.saturating_duration_since(Instant::now());
-            assert!(
-                !remaining.is_zero(),
-                "worker starved snapshot publication under saturated intake (published {published}/5)"
+            use std::fmt::Write as _;
+            let _ = write!(yes_levels, r#"["0.{lvl:04}","10"]"#);
+        }
+        let snap_suffix = format!(
+            r#","msg":{{"market_ticker":"KXBTC15M-0","yes_dollars_fp":[{yes_levels}],"no_dollars_fp":[["0.49","10"]]}}}}"#
+        );
+
+        // Hold `handle.paper` so the worker cannot finish a snapshot or process messages while we
+        // pre-queue all 128 items (#1..=#64 small deltas, #65..=#128 2,000-level snapshots).
+        let hold = handle.paper.lock().unwrap();
+        let mut seq = 1_u64;
+        for _ in 1..=64 {
+            seq += 1;
+            let msg = format!(
+                r#"{{"type":"orderbook_delta","sid":1,"seq":{seq},"msg":{{"market_ticker":"KXBTC15M-0","side":"yes","price_dollars":"0.35","delta_fp":"1"}}}}"#
             );
-            if tokio::time::timeout(remaining, latest.changed())
-                .await
-                .is_ok_and(|r| r.is_ok())
-            {
-                published += 1;
-            }
+            let mut item = Intake::new(
+                Provider::Kalshi,
+                &kalshi_fence,
+                handle.memory.copy(msg.as_bytes()).unwrap(),
+                Instant::now(),
+            );
+            item.source_tokens = Some(tokens);
+            handle.intake.try_send(item).unwrap();
         }
-        stop_flood.store(true, Ordering::Relaxed);
-        let _ = flooder.await;
+        let mut buf = Vec::with_capacity(snap_suffix.len() + 64);
+        for _ in 65..=128 {
+            seq += 1;
+            buf.clear();
+            let _ = write!(buf, r#"{{"type":"orderbook_snapshot","sid":1,"seq":{seq}"#);
+            buf.extend_from_slice(snap_suffix.as_bytes());
+            let mut item = Intake::new(
+                Provider::Kalshi,
+                &kalshi_fence,
+                handle.memory.copy(&buf).unwrap(),
+                Instant::now(),
+            );
+            item.source_tokens = Some(tokens);
+            handle.intake.try_send(item).unwrap();
+        }
+        latest.borrow_and_update();
+        drop(hold);
+
+        // Skip at most one pre-burst idle snapshot (`seq == 1`) if `hold` caught the worker inside
+        // `source.snapshot(at)` before it polled `rx`.
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        let seq1 = loop {
+            let remaining = wait_deadline.saturating_duration_since(Instant::now());
+            tokio::time::timeout(remaining, latest.changed())
+                .await
+                .expect("timed out waiting for post-burst snapshot")
+                .unwrap();
+            let s = match latest
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .market_details
+                .get("KXBTC15M-0")
+                .and_then(|slots| slots[0].as_ref())
+            {
+                Some(wire::Details::Book { sequence, .. }) => *sequence,
+                other => panic!(
+                    "expected Book details on published snapshot, got {:?}",
+                    other.is_some()
+                ),
+            };
+            if s > 1 {
+                break s;
+            }
+        };
         coordinator
             .shutdown(Instant::now() + SHUTDOWN)
             .await
             .unwrap();
+        // Initial snapshot was seq=1; items #1..=#64 are seq=2..=65. With `burst >= 64`, the first
+        // published snapshot must occur at seq=65 (at most 64 messages processed). Without the cap,
+        // all 128 pre-queued items drain first and seq1 is 129.
+        assert!(
+            (2..=65).contains(&seq1),
+            "expected first published snapshot after at most 64 messages (seq <= 65), got seq={seq1}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

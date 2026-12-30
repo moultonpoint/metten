@@ -1347,12 +1347,21 @@ mod tests {
                 ..Default::default()
             });
         }
+        // Before any failed write, `CountingWriter` must have counted compressed bytes and rotated
+        // at least one segment under `max_segment_bytes = 256`.
+        assert!(
+            counters.bytes_written.load(Ordering::Relaxed) > 0,
+            "CountingWriter must count bytes on normal writes"
+        );
+        assert!(
+            list_segment_files(dir.path()).len() >= 2,
+            "CountingWriter must trigger segment rotation at max_segment_bytes"
+        );
         // Simulate a failed write on the active segment and confirm empty/failed tracking holds.
         if let Some(mut seg) = writer.active.take() {
             assert!(!writer.count(&mut seg, 1, Err(std::io::Error::other("disk full"))));
         }
         writer.close();
-        assert!(counters.bytes_written.load(Ordering::Relaxed) > 0);
         // Restarting a fresh SegmentWriter on the same directory must enforce `max_total_bytes`.
         let (mut restarted, _) = make_writer(256, 512);
         restarted.write_frame(&Frame {

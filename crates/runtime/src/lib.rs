@@ -33,6 +33,7 @@ pub fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
             .enable_all()
             .build()
             .expect("failed to initialize Metten Tokio runtime")
@@ -652,5 +653,51 @@ mod tests {
             }
             assert_eq!(connect(&feed, "KXETH15M"), Err("quitting".into()));
         }
+    }
+
+    #[test]
+    fn two_worker_tokio_runtime_does_not_delay_other_series_while_one_is_busy_or_reconnecting() {
+        // With 2 Tokio worker threads, a CPU-busy or repeatedly reconnecting task for one coin
+        // must not starve or delay async I/O for the other coin.
+        let rt = runtime();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_busy = stop.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let busy_coin = rt.spawn(async move {
+            let _ = started_tx.send(());
+            // Occupy one worker thread continuously with tight work + reconnect-like yields.
+            while !stop_busy.load(Ordering::Relaxed) {
+                std::hint::spin_loop();
+                tokio::task::yield_now().await;
+            }
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+
+        let t0 = Instant::now();
+        let received = rt.block_on(async {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<u32>(16);
+            let producer = tokio::spawn(async move {
+                for i in 0..16_u32 {
+                    tx.send(i).await.unwrap();
+                }
+            });
+            let mut sum = 0_u32;
+            while let Some(v) = rx.recv().await {
+                sum += v;
+            }
+            producer.await.unwrap();
+            sum
+        });
+        let elapsed = t0.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        let _ = rt.block_on(busy_coin);
+
+        assert_eq!(received, 120);
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "second coin was delayed by {elapsed:?} while first coin was busy"
+        );
     }
 }

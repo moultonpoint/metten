@@ -686,9 +686,107 @@ impl SourceWorker {
         let mut accepted = None;
         // Kalshi ended or refused a wanted stream with a transient code (issue #99).
         let mut dropped = false;
-        let mut emit = |event| {
+        let mut emit = |mut event| {
             if !item.fence.current(item.generation) {
                 return Err(Failure::Stopped);
+            }
+            if let wire::Event::QuietBook(q) = event {
+                if schedule.borrow().is_some() {
+                    return Ok(());
+                }
+                let book = metten_engine::sources::Stream::Book as usize;
+                if tokens[book] != state.token(metten_engine::sources::Stream::Book) {
+                    return Err(Failure::Stopped);
+                }
+                let mut has_book = false;
+                let mut needs_init = false;
+                for (binding, requirement, initialized) in
+                    state.bindings(at).map_err(|_| Failure::Protocol)?
+                {
+                    if requirement.source != metten_engine::strategy::Source::Kalshi
+                        || !matches!(requirement.field.as_str(), "bid" | "buyable_ask")
+                    {
+                        continue;
+                    }
+                    let market = match &binding.scope {
+                        metten_engine::strategy::BindingScope::Contract { market_id, .. } => {
+                            Some(market_id.as_str())
+                        }
+                        _ => None,
+                    };
+                    if market == Some(q.market.as_str()) {
+                        has_book = true;
+                        if !initialized {
+                            needs_init = true;
+                            break;
+                        }
+                    }
+                }
+                if lease.is_some() || needs_init {
+                    event = wire::Event::Prices(q.into_prices()?);
+                } else {
+                    if !market_details.contains_key(&q.market) && market_details.len() == 2 {
+                        return Err(Failure::Capacity);
+                    }
+                    let slot = &mut Arc::make_mut(market_details)
+                        .entry(q.market.clone())
+                        .or_insert_with(|| [None, None])[0];
+                    if let Some(wire::Details::Book {
+                        sending_ts_ms,
+                        clock,
+                        sid,
+                        sequence,
+                        ..
+                    }) = slot
+                    {
+                        *sending_ts_ms = q.sending_ts_ms;
+                        *clock = q.clock;
+                        *sid = q.sid;
+                        *sequence = q.sequence;
+                    } else {
+                        *slot = Some(wire::Details::Book {
+                            sending_ts_ms: q.sending_ts_ms,
+                            clock: q.clock,
+                            sid: q.sid,
+                            sequence: q.sequence,
+                            quantities: [Some(q.yes.1), Some(q.no.1), Some(q.no.1), Some(q.yes.1)],
+                        });
+                    }
+                    if has_book {
+                        accepted = Some(Instant::now()).or(accepted);
+                    }
+                    if let Some(progress) = &item.progress {
+                        transport::Progress::update(progress, |p| {
+                            p.received(
+                                metten_engine::sources::Stream::Book,
+                                Some(q.market.as_str()),
+                            );
+                        });
+                    }
+                    if let Ok(mut paper) = paper.lock() {
+                        paper.heard[book] = Some(receipt);
+                        if paper.values.iter().any(|(_, s, v)| {
+                            *s == book && v.market.as_deref() == Some(q.market.as_str())
+                        }) {
+                            paper.confirm_quiet_book(receipt);
+                        } else {
+                            // Clock rebase clears `paper.values` without clearing `kalshi.books`;
+                            // repopulate `paper.values` and emit the change as usual.
+                            let prices = q.into_prices()?;
+                            if let Some((stream, values)) =
+                                paper_change(&wire::Event::Prices(prices))
+                            {
+                                for value in &values {
+                                    paper.values.push((receipt, stream, value.clone()));
+                                }
+                                if paper.claim(stream) {
+                                    paper.changes.push((receipt, stream, values));
+                                }
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
             }
             if let wire::Event::Prices(p) = &event
                 && MARKET_STREAMS.contains(&p.stream)
@@ -2286,6 +2384,7 @@ fn apply_source_event(
         )
         .map(|()| None),
         wire::Event::Gap(..)
+        | wire::Event::QuietBook(..)
         | wire::Event::ControlRejected(..)
         | wire::Event::SubscriptionEnded(..)
         | wire::Event::Unsubscribed(..) => Err(Failure::InvalidRequest),
@@ -2492,6 +2591,7 @@ impl Coordinator {
             let _lifetime = lifetime;
             let idle = Arc::new(IntakeWake::default());
             let waker = std::task::Waker::from(idle.clone());
+            let mut last_snapshot_at: Option<u64> = None;
             while !*stop.borrow() {
                 // Claim the existing processing slot before clock/control work; decoding still follows all checks.
                 let received = poll_intake(&mut rx, &waker);
@@ -2499,6 +2599,7 @@ impl Coordinator {
                     Ok(at) => at,
                     Err(_) => return,
                 };
+                let mut state_changed = false;
                 if source.observe_membership(*membership.borrow(), at).is_err() {
                     return;
                 }
@@ -2511,17 +2612,28 @@ impl Coordinator {
                         notice = n.take();
                         false // Nothing waits for a notice to be taken.
                     });
-                    if let Some((token, state, session)) = notice
-                        && source.connection(provider, token, state, at).is_ok()
-                        && let Some(session) = session
-                    {
-                        source.links[provider.index()] = Some((session.clone(), session.token()));
+                    if let Some((token, state, session)) = notice {
+                        state_changed = true;
+                        if source.connection(provider, token, state, at).is_ok()
+                            && let Some(session) = session
+                        {
+                            source.links[provider.index()] =
+                                Some((session.clone(), session.token()));
+                        }
                     }
                 }
-                if source.observe_stops(at).is_err() || source.advance(at, |_| Ok(())).is_err() {
+                if source.observe_stops(at).is_err()
+                    || source
+                        .advance(at, |_| {
+                            state_changed = true;
+                            Ok(())
+                        })
+                        .is_err()
+                {
                     return;
                 }
                 if let Ok(command) = command_rx.try_recv() {
+                    state_changed = true;
                     match command {
                         SourceCommand::Connection {
                             provider,
@@ -2617,42 +2729,63 @@ impl Coordinator {
                 }
                 let mut dispatched = None;
                 let mut processed = false;
-                match received {
-                    Ok(mut item) => {
-                        processed = true;
-                        dispatched = item.completion.take();
-                        at = at.max(u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX));
-                        if source.observe_schedule_loss(at).is_err()
-                            || source.observe_stops(at).is_err()
-                            || source.advance(at, |_| Ok(())).is_err()
-                        {
-                            return;
+                let mut next_item = received;
+                let mut burst = 0usize;
+                loop {
+                    match next_item {
+                        Ok(mut item) => {
+                            processed = true;
+                            burst += 1;
+                            dispatched = item.completion.take();
+                            at = at.max(
+                                u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            );
+                            if source.observe_schedule_loss(at).is_err()
+                                || source.observe_stops(at).is_err()
+                                || source.advance(at, |_| Ok(())).is_err()
+                            {
+                                return;
+                            }
+                            let result = source.process(item, at, 0, |_| Ok(()));
+                            if matches!(result, Err(Failure::Stopped | Failure::InvalidRequest))
+                                && let Some(reply) = dispatched.take()
+                            {
+                                let _ = reply.send(Err(Failure::Stopped));
+                            }
+                            if dispatched.is_some()
+                                || burst >= 64
+                                || !command_rx.is_empty()
+                                || *stop.borrow()
+                            {
+                                break;
+                            }
+                            next_item = rx.try_recv();
                         }
-                        let result = source.process(item, at, 0, |_| Ok(()));
-                        if matches!(result, Err(Failure::Stopped | Failure::InvalidRequest))
-                            && let Some(reply) = dispatched.take()
-                        {
-                            let _ = reply.send(Err(Failure::Stopped));
-                        }
+                        Err(mpsc::error::TryRecvError::Disconnected) => return,
+                        Err(mpsc::error::TryRecvError::Empty) => break,
                     }
-                    Err(mpsc::error::TryRecvError::Disconnected) => return,
-                    Err(mpsc::error::TryRecvError::Empty) => (),
                 }
                 if source.observe_schedule_loss(at).is_err() {
                     return;
                 }
-                match source.snapshot(at) {
-                    Ok(view) => {
-                        publish.send_replace(Some(Arc::new(view)));
-                        if let Some(reply) = dispatched {
-                            let _ = reply.send(Ok(()));
+                let need_snapshot = processed
+                    || state_changed
+                    || last_snapshot_at.is_none_or(|prev| at.saturating_sub(prev) >= 50);
+                if need_snapshot {
+                    match source.snapshot(at) {
+                        Ok(view) => {
+                            last_snapshot_at = Some(at);
+                            publish.send_replace(Some(Arc::new(view)));
+                            if let Some(reply) = dispatched {
+                                let _ = reply.send(Ok(()));
+                            }
+                            if let Ok(paper) = source.paper.lock() {
+                                paper.wake_reader();
+                            }
                         }
-                        if let Ok(paper) = source.paper.lock() {
-                            paper.wake_reader();
-                        }
+                        Err(Failure::Stopped) if source.schedule.borrow().is_some() => (),
+                        Err(_) => return,
                     }
-                    Err(Failure::Stopped) if source.schedule.borrow().is_some() => (),
-                    Err(_) => return,
                 }
                 if !processed {
                     idle.wait(Duration::from_micros(1500));

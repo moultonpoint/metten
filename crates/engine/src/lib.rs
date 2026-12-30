@@ -3448,30 +3448,43 @@ mod tests {
         // Case C: Panic while `stop_and_save` is already waiting on `paper_idle` must wake the
         // waiting stop (never hang) and make it return `Err`.
         {
-            struct PanicOnSubmit(Box<dyn paper::Venue>);
+            struct PanicOnSubmit {
+                inner: Box<dyn paper::Venue>,
+                entered: Mutex<Option<mpsc::Sender<()>>>,
+                proceed: Mutex<Option<mpsc::Receiver<()>>>,
+            }
             impl paper::Venue for PanicOnSubmit {
                 fn submit(&mut self, _order: &paper::Order) -> Option<paper::Fill> {
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.proceed.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
                     panic!("panic while stop_and_save is waiting");
                 }
                 fn sell(&mut self, order: &paper::Order) -> Option<paper::Fill> {
-                    self.0.sell(order)
+                    self.inner.sell(order)
                 }
                 fn lookup(&mut self, client_order_id: &str) -> Option<(paper::Order, paper::Fill)> {
-                    self.0.lookup(client_order_id)
+                    self.inner.lookup(client_order_id)
                 }
             }
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (proceed_tx, proceed_rx) = mpsc::channel();
             let dir = tempfile::tempdir().unwrap();
             let engine = Arc::new(
                 Engine::open_with_venue(dir.path().join("wake_on_panic.sqlite"), |v| {
-                    Box::new(PanicOnSubmit(v))
+                    Box::new(PanicOnSubmit {
+                        inner: v,
+                        entered: Mutex::new(Some(entered_tx)),
+                        proceed: Mutex::new(Some(proceed_rx)),
+                    })
                 })
                 .unwrap(),
             );
             let mut driver = Driver::start(&engine);
             driver.prepare();
-            let (entered_tx, entered_rx) = mpsc::channel();
-            let (proceed_tx, proceed_rx) = mpsc::channel();
-            engine.shared.lock().unwrap().paper_admission_barrier = Some((entered_tx, proceed_rx));
             let trigger = paper::Input {
                 context: driver.context,
                 ordinal: driver.ordinal + 1,

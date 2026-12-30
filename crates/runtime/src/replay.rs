@@ -2319,4 +2319,24 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    /// Which streams Kalshi blocked is for the wait before a start: it changes no tape line.
+    #[test]
+    fn a_blocked_stream_is_not_written() {
+        let tape = |blocked| {
+            let mut encoder = crate::tape::Encoder::default();
+            let mut lines = Vec::new();
+            for now_utc in [1_700_000_000_000, 1_700_000_000_100] {
+                let frame = Frame {
+                    now_utc,
+                    blocked,
+                    ..Default::default()
+                };
+                lines.extend(encoder.line(frame).unwrap());
+            }
+            lines
+        };
+        assert!(!tape([true; 6]).is_empty());
+        assert_eq!(tape([true; 6]), tape([false; 6]));
+    }
 }

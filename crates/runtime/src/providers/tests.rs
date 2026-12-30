@@ -3337,6 +3337,233 @@ async fn a_start_that_reads_the_index_waits_while_kalshi_is_down() {
     start_with_kalshi("down", "index", None).await;
 }
 
+/// One series' Kalshi whose book, index, trades and lifecycle stay live. The first `refusals`
+/// connections refuse the `channel` subscribe with `code`.
+struct Refusing {
+    owner: Coordinator,
+    handle: SourceHandle,
+    transport: Arc<transport::Transport>,
+    peer: tokio::task::JoinHandle<()>,
+}
+impl Refusing {
+    async fn start(channel: &'static str, code: u32, refusals: u32) -> Self {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::io::AsyncWriteExt;
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let transport = Arc::new(transport::Transport::controlled(
+            listener.local_addr().unwrap(),
+        ));
+        let peer = tokio::spawn(async move {
+            let mut connection = 0;
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut peek = [0; 4096];
+                let n = socket.peek(&mut peek).await.unwrap_or(0);
+                if !peek[..n].starts_with(b"GET /trade-api/ws/v2 ") {
+                    let body = r#"{"exchange_active":false}"#;
+                    let _ = socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                    continue;
+                }
+                connection += 1;
+                let refuses = connection <= refusals;
+                tokio::spawn(async move {
+                    let Ok(mut socket) = tokio_tungstenite::accept_async(socket).await else {
+                        return;
+                    };
+                    let mut tick = tokio::time::interval(Duration::from_millis(300));
+                    let mut live = [false; 5];
+                    let mut seq = [0_u64; 5];
+                    loop {
+                        let mut frames = Vec::new();
+                        let mut next = |sid: usize| {
+                            seq[sid] += 1;
+                            seq[sid]
+                        };
+                        tokio::select! {
+                            _ = tick.tick() => {
+                                if live[2] {
+                                    let n = next(2);
+                                    frames.push(format!(r#"{{"type":"trade","sid":2,"seq":{n},"msg":{{"market_ticker":"KXBTC15M-0","trade_id":"t{n}","ts_ms":1,"yes_price_dollars":"0.40","no_price_dollars":"0.60"}}}}"#));
+                                }
+                                if live[3] {
+                                    let n = next(3);
+                                    frames.push(format!(r#"{{"type":"cfbenchmarks_value","sid":3,"seq":{n},"msg":{{"index_id":"BRTI","data":"{{\"id\":\"BRTI\",\"time\":{n},\"value\":\"68000.12\"}}"}}}}"#));
+                                }
+                                if live[4] {
+                                    frames.push(format!(r#"{{"type":"event_finalized","sid":4,"seq":{},"msg":{{"event_ticker":"KXOTHER-1","finalized_ts":1}}}}"#, next(4)));
+                                }
+                            }
+                            message = socket.next() => {
+                                let Some(Ok(Message::Text(text))) = message else { return };
+                                let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                                if value["cmd"] == "subscribe" {
+                                    let wanted = value["params"]["channels"][0].as_str().unwrap();
+                                    let sid = match wanted {
+                                        "orderbook_delta" => 1,
+                                        "trade" => 2,
+                                        "cfbenchmarks_value" => 3,
+                                        _ => 4,
+                                    };
+                                    if refuses && wanted == channel {
+                                        // The socket stays open: only the refusal can end it.
+                                        frames.push(format!(r#"{{"type":"error","id":{},"msg":{{"code":{code},"msg":"refused"}}}}"#, value["id"]));
+                                    } else {
+                                        frames.push(format!(r#"{{"type":"subscribed","msg":{{"sid":{sid},"channel":"{wanted}"}}}}"#));
+                                        live[sid] = sid != 3;
+                                        if sid == 1 {
+                                            for market in value["params"]["market_tickers"].as_array().unwrap() {
+                                                frames.push(book_frame(next(1), market.as_str().unwrap(), r#"[["0.36","1"]]"#, r#"[["0.64","1"]]"#));
+                                            }
+                                        }
+                                    }
+                                } else if value["params"]["action"] == "indexlist" {
+                                    frames.push(brti_index_list(next(3), true));
+                                    live[3] = true;
+                                }
+                            }
+                        }
+                        for frame in frames {
+                            if socket.send(Message::Text(frame.into())).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let mut worker =
+            SourceWorker::prepare_display(transport.memory().clone(), Default::default()).unwrap();
+        worker.membership([true, true, false, false], 0).unwrap();
+        let mut owner = Coordinator::new();
+        let mut handle = owner.start_sources(worker).unwrap();
+        let prepared = handle.clone();
+        tokio::task::spawn_blocking(move || {
+            prepared.enable(0, true)?;
+            prepared.enable(1, true)?;
+            prepared.prepare_fixture_markets()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        owner
+            .start_provider(
+                Provider::Kalshi,
+                transport.clone(),
+                &mut handle,
+                Some(("synthetic".into(), signing::Key::parse(&ed_pem()).unwrap())),
+            )
+            .unwrap();
+        Self {
+            owner,
+            handle,
+            transport,
+            peer,
+        }
+    }
+    /// A first start on this feed that reads `channel` besides the book: see `first_start`.
+    async fn first_start(
+        &self,
+        channel: &str,
+        limit: usize,
+    ) -> (Result<serde_json::Value, String>, bool, usize) {
+        let input = match channel {
+            "cfbenchmarks_value" => Some(
+                serde_json::json!({"id":"index","source":"brti","instrument":"btc_usd","field":"index_value","unit":"usd_per_btc"}),
+            ),
+            "trade" => Some(
+                serde_json::json!({"id":"trade","source":"kalshi","instrument":"current_contract","field":"last_trade","unit":"contract_cents","side":"yes"}),
+            ),
+            _ => None,
+        };
+        let (latest, shown) = (self.handle.latest.clone(), self.handle.latest.clone());
+        let observe: crate::paper::Observe =
+            Arc::new(move |wanted| latest.borrow().clone()?.paper_frame(wanted).ok());
+        tokio::task::spawn_blocking(move || {
+            let refused = || crate::access_refusal(&shown.borrow().clone()?.wire_snapshot(0));
+            first_start(observe, &refused, limit, input)
+        })
+        .await
+        .unwrap()
+    }
+    fn connections(&self) -> u64 {
+        self.transport.attempts(Provider::Kalshi).unwrap()[1]
+    }
+    async fn stop(mut self) {
+        self.owner
+            .shutdown(Instant::now() + SHUTDOWN)
+            .await
+            .unwrap();
+        self.peer.abort();
+    }
+}
+
+/// Kalshi answers a subscribe with "command timeout" (18) or "too many requests" (27) once. Both
+/// pass, so a first start waits and begins on the next connection (issue #142).
+async fn a_brief_refusal(channel: &'static str, code: u32) {
+    let feed = Refusing::start(channel, code, 1).await;
+    let (result, started, asks) = feed.first_start(channel, 80).await;
+    let connections = feed.connections();
+    feed.stop().await;
+    assert!(
+        started && result.is_ok(),
+        "{channel} refused once with code {code}: {result:?} after {asks} asks"
+    );
+    assert_eq!(connections, 2, "{channel}, code {code}");
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_waits_out_an_index_command_timeout() {
+    a_brief_refusal("cfbenchmarks_value", 18).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_waits_out_a_trades_command_timeout() {
+    a_brief_refusal("trade", 18).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_waits_out_too_many_index_requests() {
+    a_brief_refusal("cfbenchmarks_value", 27).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_waits_out_too_many_trades_requests() {
+    a_brief_refusal("trade", 27).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_waits_out_too_many_book_requests() {
+    a_brief_refusal("orderbook_delta", 27).await;
+}
+
+/// The same refusal on every connection is retried further and further apart, never in a tight
+/// loop. The start keeps waiting until it is stopped, and another series keeps its connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_that_repeats_is_retried_slowly_and_leaves_another_series_alone() {
+    let refused = Refusing::start("cfbenchmarks_value", 27, u32::MAX).await;
+    let other = Refusing::start("cfbenchmarks_value", 27, 0).await;
+    let began = Instant::now();
+    let (result, started, asks) = refused.first_start("cfbenchmarks_value", 80).await;
+    assert!(began.elapsed() >= Duration::from_secs(19));
+    assert!(result.is_ok() && !started && asks == 80, "{result:?}");
+    // At 0, 5 and 15 s; the next is due at 35 s.
+    assert_eq!(refused.connections(), 3);
+    assert_eq!(other.connections(), 1);
+    let (result, started, _) = other.first_start("cfbenchmarks_value", 20).await;
+    assert!(started && result.is_ok(), "{result:?}");
+    refused.stop().await;
+    other.stop().await;
+}
+
+/// Kalshi refuses the book itself for lack of access (code 9): no connection brings it back, so a
+/// start ends with that error instead of waiting for ever, and the connection is not replaced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_ends_when_kalshi_refuses_access_to_the_book() {
+    let feed = Refusing::start("orderbook_delta", 9, u32::MAX).await;
+    let (result, started, _) = feed.first_start("orderbook_delta", 80).await;
+    assert!(!started);
+    assert!(result.unwrap_err().starts_with("kalshi access refused"));
+    // Longer than a connection with a blocked book is kept.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(feed.connections(), 1);
+    feed.stop().await;
+}
+
 #[tokio::test]
 async fn unpolled_owned_service_drop_revokes_its_session_and_releases_the_socket() {
     use futures_util::StreamExt;

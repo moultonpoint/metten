@@ -202,9 +202,69 @@ pub struct Prices {
     pub initialize: bool,
     pub details: Option<Details>,
 }
+pub struct QuietBook {
+    pub market: String,
+    pub sid: u64,
+    pub sequence: u64,
+    pub sending_ts_ms: Option<u64>,
+    pub clock: Option<u64>,
+    pub time: Option<String>,
+    pub yes: (Decimal, Decimal),
+    pub no: (Decimal, Decimal),
+}
+impl QuietBook {
+    pub fn into_prices(self) -> Result<Prices, Failure> {
+        let yes_price = self.yes.0;
+        let no_price = self.no.0;
+        let yes_ask = scaled(100_000_000 - no_price.millionths())?;
+        let no_ask = scaled(100_000_000 - yes_price.millionths())?;
+        Ok(Prices {
+            stream: Stream::Book,
+            market: Some(self.market),
+            readings: vec![
+                Reading {
+                    field: "bid",
+                    side: Some(Side::Yes),
+                    value: Some(yes_price),
+                },
+                Reading {
+                    field: "bid",
+                    side: Some(Side::No),
+                    value: Some(no_price),
+                },
+                Reading {
+                    field: "buyable_ask",
+                    side: Some(Side::Yes),
+                    value: Some(yes_ask),
+                },
+                Reading {
+                    field: "buyable_ask",
+                    side: Some(Side::No),
+                    value: Some(no_ask),
+                },
+            ],
+            identity: format!("{}:{}", self.sid, self.sequence),
+            time: self.time,
+            initialize: false,
+            details: Some(Details::Book {
+                sending_ts_ms: self.sending_ts_ms,
+                clock: self.clock,
+                sid: self.sid,
+                sequence: self.sequence,
+                quantities: [
+                    Some(self.yes.1),
+                    Some(self.no.1),
+                    Some(self.no.1),
+                    Some(self.yes.1),
+                ],
+            }),
+        })
+    }
+}
 #[allow(clippy::large_enum_variant)] // One synchronous stack event; boxing would add an allocation per price.
 pub enum Event {
     Prices(Prices),
+    QuietBook(QuietBook),
     Acknowledged(Stream, u32),
     ControlAcknowledged(u32),
     ControlRejected(u32, u32),

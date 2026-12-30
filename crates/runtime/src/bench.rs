@@ -564,19 +564,45 @@ fn arena_cpu() {
     let feed = Arc::new(SourceFeed::open(Environment::Demo, store).unwrap());
     // Market 1 opens 15 s from now, so every strategy is waiting for it.
     let opens = (utc_now() / 1000 + 15) * 1000;
-    let busy = Rates {
-        bursts: 260.0 * scale,
-        burst: 3.0,
-        changes: 330,
-        trades: 80,
-        coinbase: 13,
-    };
-    let calm = Rates {
-        bursts: 65.0 * scale,
-        burst: 2.7,
-        changes: 340,
-        trades: 17,
-        coinbase: 3,
+    let busy_spell = std::env::var("METTEN_BENCH_BUSY")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let (busy, calm) = if busy_spell {
+        // Live busy-spell shape (30 Dec 06:00-06:15Z / 08:00Z / 09:15Z spikes):
+        // ~1,500 BTC msg/s + ~260 ETH msg/s with ~80% quiet orderbook deltas.
+        (
+            Rates {
+                bursts: 450.0 * scale,
+                burst: 3.3,
+                changes: 170,
+                trades: 30,
+                coinbase: 20,
+            },
+            Rates {
+                bursts: 95.0 * scale,
+                burst: 2.7,
+                changes: 180,
+                trades: 20,
+                coinbase: 5,
+            },
+        )
+    } else {
+        (
+            Rates {
+                bursts: 260.0 * scale,
+                burst: 3.0,
+                changes: 330,
+                trades: 80,
+                coinbase: 13,
+            },
+            Rates {
+                bursts: 65.0 * scale,
+                burst: 2.7,
+                changes: 340,
+                trades: 17,
+                coinbase: 3,
+            },
+        )
     };
     for (ticker, rates, seed, readers) in [("KXBTC15M", busy, 11, 3), ("KXETH15M", calm, 12, 1)] {
         let series = MarketSeries::find(ticker).unwrap();

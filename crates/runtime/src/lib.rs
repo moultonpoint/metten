@@ -33,6 +33,7 @@ pub fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
             .enable_all()
             .build()
             .expect("failed to initialize Metten Tokio runtime")
@@ -652,5 +653,47 @@ mod tests {
             }
             assert_eq!(connect(&feed, "KXETH15M"), Err("quitting".into()));
         }
+    }
+
+    #[test]
+    fn two_worker_tokio_runtime_does_not_delay_other_series_while_one_is_busy_or_reconnecting() {
+        // Occupy one Tokio worker thread without yielding (simulating a synchronous stall on one
+        // coin) and verify another coin's async work still completes promptly on the second worker.
+        // With `worker_threads(1)`, this test fails because the second task waits 300 ms.
+        let rt = runtime();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocked_coin = rt.spawn(async move {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(std::time::Duration::from_millis(300));
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+
+        let t0 = Instant::now();
+        let received = rt.block_on(async {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<u32>(16);
+            let producer = tokio::spawn(async move {
+                for i in 0..16_u32 {
+                    tx.send(i).await.unwrap();
+                }
+            });
+            let mut sum = 0_u32;
+            while let Some(v) = rx.recv().await {
+                sum += v;
+            }
+            producer.await.unwrap();
+            sum
+        });
+        let elapsed = t0.elapsed();
+        let _ = release_tx.send(());
+        let _ = rt.block_on(blocked_coin);
+
+        assert_eq!(received, 120);
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "second coin was delayed by {elapsed:?} while one worker thread was occupied"
+        );
     }
 }

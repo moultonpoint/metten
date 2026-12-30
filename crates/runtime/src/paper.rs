@@ -831,6 +831,8 @@ struct Observed {
     /// Rule window edges, ms after each market's open: evaluated there with no new evidence.
     deadlines: Vec<u64>,
     catalog: Vec<strategy::BindingDescriptor>,
+    /// Index into `requirements` parallel to `catalog`, rebuilt whenever `catalog` changes.
+    catalog_reqs: Vec<Option<usize>>,
     epoch_ms: u64,
     open: [bool; 3],
     /// The continuity counters last read; `None` before the first read.
@@ -1052,14 +1054,18 @@ enum Due {
 impl Observed {
     fn new(engine: &Engine, run: &RunSummary) -> Result<Self, Failure> {
         let rules = rules(engine, positive_id(&run.strategy_version_id)?)?;
+        let requirements = rules.source_requirements();
+        let catalog = engine.paper_catalog(positive_id(&run.run_id)?)?;
+        let catalog_reqs = Self::index_catalog(&catalog, &requirements);
         Ok(Self {
             go_utc: run.go_utc_ms.parse().map_err(|_| Failure::new("storage"))?,
             series: rules.series(),
-            requirements: rules.source_requirements(),
+            requirements,
             exit_bid: rules.exit_bid().map(str::to_owned),
             resumed: run.virtual_frontier_ms != "0",
             deadlines: rules.deadlines(),
-            catalog: engine.paper_catalog(positive_id(&run.run_id)?)?,
+            catalog,
+            catalog_reqs,
             epoch_ms: 0,
             open: [false; 3],
             epochs: None,
@@ -1091,6 +1097,7 @@ impl Observed {
             self.sent.clear();
             self.observed.clear();
             self.catalog = driver.catalog(stop)?;
+            self.catalog_reqs = Self::index_catalog(&self.catalog, &self.requirements);
             self.markets.retain(|(ticker, ..)| {
                 self.catalog
                     .iter()
@@ -1108,12 +1115,33 @@ impl Observed {
                 || self.requirements.iter().any(|r| stream(r) == s)
         })
     }
+    fn index_catalog(
+        catalog: &[strategy::BindingDescriptor],
+        requirements: &[strategy::SourceRequirement],
+    ) -> Vec<Option<usize>> {
+        catalog
+            .iter()
+            .map(|b| requirements.iter().position(|r| r.input_id == b.input_id))
+            .collect()
+    }
     fn requirement(&self, binding: u32) -> Option<&strategy::SourceRequirement> {
-        let b = self.catalog.iter().find(|b| b.binding_id == binding)?;
-        self.requirements.iter().find(|r| r.input_id == b.input_id)
+        let index = self.catalog.iter().position(|b| b.binding_id == binding)?;
+        let req_index = (*self.catalog_reqs.get(index)?)?;
+        self.requirements.get(req_index)
     }
     /// Closed markets are retired: nothing at or after their close names them again.
     fn retire(&mut self, at: u64) {
+        let has_expired_market = self
+            .markets
+            .iter()
+            .any(|(_, open, _)| open + WINDOW_MS <= at);
+        let has_expired_blocked = self.blocked.iter().any(|(_, close)| *close <= at);
+        if !has_expired_market
+            && !has_expired_blocked
+            && self.metadata_state.len() <= self.markets.len()
+        {
+            return;
+        }
         self.markets.retain(|(_, open, _)| open + WINDOW_MS > at);
         let markets = &self.markets;
         self.verified
@@ -1287,6 +1315,7 @@ impl Observed {
                 return Ok(());
             }
             self.catalog = driver.catalog(stop)?;
+            self.catalog_reqs = Self::index_catalog(&self.catalog, &self.requirements);
         }
         // Only metadata already accepted on this timeline can restore a healthy peer.
         for ready in self.metadata_state.clone() {
@@ -1554,15 +1583,25 @@ impl Observed {
                 metadata.push((frame.now_utc, market.clone()));
             }
         }
-        let pending = driver
-            .engine
-            .paper_unsettled(run, at as i64, self.cursor.as_deref())?;
+        let has_due_results = frame
+            .results
+            .iter()
+            .any(|(_, _, _, utc)| *utc <= frame.now_utc);
+        let pending = if has_due_results {
+            driver
+                .engine
+                .paper_unsettled(run, at as i64, self.cursor.as_deref())?
+        } else {
+            Vec::new()
+        };
         let relative = |utc: i64| {
             u64::try_from(utc - self.go_utc)
                 .unwrap_or(0)
                 .clamp(last, at)
         };
-        let mut due = vec![];
+        let mut due = Vec::with_capacity(
+            frame.confirmations.len() + metadata.len() + changes.len() + frame.seeds.len() + 2,
+        );
         for (index, (utc, _)) in frame.confirmations.iter().enumerate() {
             due.push((relative(*utc), 0, Due::Confirm(index)));
         }
@@ -1580,29 +1619,46 @@ impl Observed {
                 due.push((relative(*utc), 4, Due::Result(index)));
             }
         }
-        let mut scheduled = self
-            .markets
-            .iter()
-            .map(|(ticker, open, _)| (ticker.clone(), *open))
-            .collect::<Vec<_>>();
-        for (_, market) in &metadata {
-            if let Ok(open) = u64::try_from(market.open_utc - self.go_utc)
-                && !scheduled.iter().any(|(ticker, _)| ticker == &market.ticker)
-            {
-                scheduled.push((market.ticker.clone(), open));
+        for (ticker, open, _) in &self.markets {
+            if last < *open && *open <= at && at - *open <= LATE_OPENING_MS {
+                due.push((*open, 5, Due::Opening(ticker.clone())));
             }
-        }
-        for (ticker, open) in scheduled {
-            if last < open && open <= at && at - open <= LATE_OPENING_MS {
-                due.push((open, 5, Due::Opening(ticker)));
-            }
-            for deadline in self.deadlines.iter().map(|d| open + d) {
+            for deadline in self.deadlines.iter().map(|d| *open + d) {
                 if last < deadline && deadline <= at {
                     due.push((deadline, 6, Due::Advance));
                 }
             }
-            if last < open + WINDOW_MS && open + WINDOW_MS <= at {
-                due.push((open + WINDOW_MS, 6, Due::Close));
+            if last < *open + WINDOW_MS && *open + WINDOW_MS <= at {
+                due.push((*open + WINDOW_MS, 6, Due::Close));
+            }
+        }
+        if !metadata.is_empty() {
+            let mut extra_markets: Vec<(&str, u64)> = Vec::new();
+            for (_, market) in &metadata {
+                if let Ok(open) = u64::try_from(market.open_utc - self.go_utc)
+                    && !self
+                        .markets
+                        .iter()
+                        .any(|(ticker, ..)| ticker == &market.ticker)
+                    && !extra_markets
+                        .iter()
+                        .any(|(ticker, _)| *ticker == market.ticker.as_str())
+                {
+                    extra_markets.push((market.ticker.as_str(), open));
+                }
+            }
+            for (ticker, open) in extra_markets {
+                if last < open && open <= at && at - open <= LATE_OPENING_MS {
+                    due.push((open, 5, Due::Opening(ticker.to_owned())));
+                }
+                for deadline in self.deadlines.iter().map(|d| open + d) {
+                    if last < deadline && deadline <= at {
+                        due.push((deadline, 6, Due::Advance));
+                    }
+                }
+                if last < open + WINDOW_MS && open + WINDOW_MS <= at {
+                    due.push((open + WINDOW_MS, 6, Due::Close));
+                }
             }
         }
         due.push((at, 6, Due::Advance));
@@ -1684,15 +1740,19 @@ impl Observed {
         if frame.rotated && !self.wanted.is_empty() {
             self.cursor = self.wanted.get(63).map(|m| m.0.clone());
         }
-        let pending = driver
-            .engine
-            .paper_unsettled(run, at as i64, self.cursor.as_deref())?;
-        self.wanted = pending
-            .iter()
-            .map(|m| (m.0.clone(), self.go_utc + m.2 as i64))
-            .collect();
-        self.settled
-            .retain(|ticker| self.wanted.iter().any(|m| &m.0 == ticker));
+        if driver.summary.pending_holdings || !self.wanted.is_empty() {
+            let pending = driver
+                .engine
+                .paper_unsettled(run, at as i64, self.cursor.as_deref())?;
+            self.wanted = pending
+                .iter()
+                .map(|m| (m.0.clone(), self.go_utc + m.2 as i64))
+                .collect();
+            self.settled
+                .retain(|ticker| self.wanted.iter().any(|m| &m.0 == ticker));
+        } else {
+            self.settled.clear();
+        }
         Ok(())
     }
     /// Apply an observed price and its execution quantity together; snapshots only initialize.
@@ -1724,9 +1784,8 @@ impl Observed {
             {
                 continue;
             }
-            for binding in &self.catalog {
-                let named = |r: &&strategy::SourceRequirement| r.input_id == binding.input_id;
-                let Some(requirement) = self.requirements.iter().find(named) else {
+            for (binding, req_index) in self.catalog.iter().zip(self.catalog_reqs.iter()) {
+                let Some(requirement) = req_index.and_then(|i| self.requirements.get(i)) else {
                     continue;
                 };
                 let scoped = match &binding.scope {
@@ -1857,7 +1916,9 @@ impl Observed {
             return self.update(driver, frame, at, None, vec![], vec![], stop);
         }
         self.update(driver, frame, at, Some(stream), updates, books, stop)?;
-        self.sent.retain(|old| !expired.contains(&old.binding));
+        if !expired.is_empty() {
+            self.sent.retain(|old| !expired.contains(&old.binding));
+        }
         self.span[stream].get_or_insert(at);
         for mut entry in entries {
             if let Some(book) = &mut entry.book {
@@ -6833,5 +6894,54 @@ mod tests {
             "1"
         );
         assert!(started.elapsed() < Duration::from_secs(60));
+    }
+
+    /// Quiet `orderbook_delta` messages (below top-of-book) flowing through the real `Kalshi`
+    /// decoder and `SourceWorker` still confirm book freshness across the 10-second `HEARD_MS`
+    /// window so a time-gated strategy buys at market open, while stopping quiet deltas lets the
+    /// book go stale and blocks the buy.
+    #[test]
+    fn quiet_book_confirmations_keep_time_dependent_strategy_fresh_past_heard_window() {
+        let delayed_rule = yes_at_most_50().replacen(
+            r#""when""#,
+            r#""during":{"start_seconds":60,"end_seconds":900},"when""#,
+            1,
+        );
+        let run_case = |send_quiet_deltas: bool| {
+            let mut run = Live::new(Some(&delayed_rule));
+            run.sources.list(&[0], None, 0);
+            // YES ask = 42c (NO bid = 58c), NO ask = 60c (YES bid = 40c).
+            run.sources.book(0, (42, "100"), (60, "100"), 0);
+            run.read(open(0) - 1_000);
+            run.read(open(0) + 200);
+            assert!(run.participated(0));
+            assert_eq!(run.bought(0), ("0".into(), "0".into()));
+            // Advance past HEARD_MS (10s) to the 60s rule window (open(0) + 60_000 = 65_000) in 4s steps.
+            for step in 2..=17_u64 {
+                let at = step * 4_000;
+                if send_quiet_deltas {
+                    run.sources.seq[0] += 1;
+                    let delta = format!(
+                        r#"{{"type":"orderbook_delta","sid":1,"seq":{},"msg":{{"market_ticker":"{}","side":"yes","price_dollars":"0.30","delta_fp":"1"}}}}"#,
+                        run.sources.seq[0],
+                        ticker(0),
+                    );
+                    run.sources.kalshi(&delta, at);
+                }
+                run.read(at);
+            }
+            run.bought(0)
+        };
+
+        assert_eq!(
+            run_case(true),
+            ("10".into(), "1".into()),
+            "quiet book deltas must keep the book fresh past HEARD_MS so the time-gated buy fills"
+        );
+        assert_eq!(
+            run_case(false),
+            ("0".into(), "0".into()),
+            "without quiet deltas, the book must expire after HEARD_MS and block the buy"
+        );
     }
 }

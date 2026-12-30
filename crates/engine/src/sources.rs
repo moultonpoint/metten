@@ -710,6 +710,87 @@ impl SourceState {
         effect.stamp = self.stamp(ids)?;
         Ok(())
     }
+    /// Fast path for a quiet Kalshi book delta whose top-of-book prices and quantities are
+    /// unchanged: refreshes receipt timestamps, provider identity/time, and revision without
+    /// allocating a full `SourceEffect`, or returns `Ok(false)` when a full `apply` is needed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn confirm_book_receipt(
+        &mut self,
+        market: &str,
+        token: StreamToken,
+        clock: Clock,
+        number: u64,
+        provider_identity: Option<Arc<str>>,
+        provider_time: Option<Arc<str>>,
+    ) -> Result<bool, SourceFailure> {
+        if self.stopped {
+            return Err(failure("stopped"));
+        }
+        if self.revocation_required != 0 {
+            return Err(failure("invalid_request"));
+        }
+        self.clock(clock)?;
+        for text in [&provider_identity, &provider_time].into_iter().flatten() {
+            if text.len() > 128 || text.chars().any(char::is_control) {
+                return Err(failure("resource_limit"));
+            }
+        }
+        if self.revision == u64::MAX
+            || self.transaction > u64::MAX - 3
+            || self.incarnation == u64::MAX
+            || self.market_revision > u64::MAX - 2
+        {
+            self.stopped = true;
+            return Err(failure("resource_limit"));
+        }
+        self.check_token(Stream::Book, token)?;
+        if self.connections[Stream::Book.provider() as usize] != Connection::Open {
+            return Err(failure("invalid_request"));
+        }
+        let mut has_book = false;
+        for b in &self.bindings {
+            let req = &self.requirements[b.requirement];
+            if req.source != Source::Kalshi || !matches!(req.field.as_str(), "bid" | "buyable_ask")
+            {
+                continue;
+            }
+            if matches!(
+                &b.descriptor.scope,
+                BindingScope::Contract { market_id, .. } if market_id == market
+            ) {
+                has_book = true;
+                if !b.initialized || b.valid_until <= clock.at_ms || b.caps.current.is_some() {
+                    return Ok(false);
+                }
+            }
+        }
+        if !has_book {
+            return Ok(false);
+        }
+        self.revision += 1;
+        self.transaction += 1;
+        for b in &mut self.bindings {
+            let req = &self.requirements[b.requirement];
+            if req.source != Source::Kalshi || !matches!(req.field.as_str(), "bid" | "buyable_ask")
+            {
+                continue;
+            }
+            if matches!(
+                &b.descriptor.scope,
+                BindingScope::Contract { market_id, .. } if market_id == market
+            ) {
+                if number > b.number {
+                    b.number = number;
+                }
+                b.receipt = Some(clock.receipt_ms);
+                b.provider_identity = provider_identity.clone();
+                b.provider_time = provider_time.clone();
+                b.reason = None;
+            }
+        }
+        Ok(true)
+    }
+
     pub fn apply(&mut self, envelope: Envelope) -> Result<SourceEffect, SourceFailure> {
         if self.stopped {
             return Err(failure("stopped"));

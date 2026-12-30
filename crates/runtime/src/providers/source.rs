@@ -686,9 +686,114 @@ impl SourceWorker {
         let mut accepted = None;
         // Kalshi ended or refused a wanted stream with a transient code (issue #99).
         let mut dropped = false;
-        let mut emit = |event| {
+        let mut emit = |mut event| {
             if !item.fence.current(item.generation) {
                 return Err(Failure::Stopped);
+            }
+            if let wire::Event::QuietBook(q) = event {
+                if schedule.borrow().is_some() {
+                    return Ok(());
+                }
+                let book = metten_engine::sources::Stream::Book as usize;
+                if tokens[book] != state.token(metten_engine::sources::Stream::Book) {
+                    return Err(Failure::Stopped);
+                }
+                let identity: Arc<str> = format!("{}:{}", q.sid, q.sequence).into();
+                let time: Option<Arc<str>> = q.time.as_deref().map(Into::into);
+                let next_number = number.checked_add(1).ok_or(Failure::Capacity)?;
+                let fast_confirmed = if lease.is_none() {
+                    state
+                        .confirm_book_receipt(
+                            &q.market,
+                            tokens[book],
+                            clock,
+                            next_number,
+                            Some(Arc::clone(&identity)),
+                            time,
+                        )
+                        .map_err(|_| Failure::Protocol)?
+                } else {
+                    false
+                };
+                if !fast_confirmed {
+                    event = wire::Event::Prices(q.into_prices()?);
+                } else {
+                    *number = next_number;
+                    if !market_details.contains_key(&q.market) && market_details.len() == 2 {
+                        return Err(Failure::Capacity);
+                    }
+                    let slot = &mut Arc::make_mut(market_details)
+                        .entry(q.market.clone())
+                        .or_insert_with(|| [None, None])[0];
+                    if let Some(wire::Details::Book {
+                        sending_ts_ms,
+                        clock,
+                        sid,
+                        sequence,
+                        ..
+                    }) = slot
+                    {
+                        *sending_ts_ms = q.sending_ts_ms;
+                        *clock = q.clock;
+                        *sid = q.sid;
+                        *sequence = q.sequence;
+                    } else {
+                        *slot = Some(wire::Details::Book {
+                            sending_ts_ms: q.sending_ts_ms,
+                            clock: q.clock,
+                            sid: q.sid,
+                            sequence: q.sequence,
+                            quantities: [Some(q.yes.1), Some(q.no.1), Some(q.no.1), Some(q.yes.1)],
+                        });
+                    }
+                    accepted = Some(Instant::now()).or(accepted);
+                    if let Some(progress) = &item.progress {
+                        transport::Progress::update(progress, |p| {
+                            p.received(
+                                metten_engine::sources::Stream::Book,
+                                Some(q.market.as_str()),
+                            );
+                        });
+                    }
+                    if let Ok(mut paper) = paper.lock() {
+                        paper.heard[book] = Some(receipt);
+                        // Refresh receipt timestamp, identity, and market order in `paper.values`
+                        // to match `main`'s retain+push semantics without reallocating values.
+                        let mut moved = Vec::with_capacity(4);
+                        let mut idx = 0;
+                        while idx < paper.values.len() {
+                            if paper.values[idx].1 == book
+                                && paper.values[idx].2.market.as_deref() == Some(q.market.as_str())
+                            {
+                                let mut entry = paper.values.remove(idx);
+                                entry.0 = receipt;
+                                entry.2.identity = Arc::clone(&identity);
+                                moved.push(entry);
+                            } else {
+                                idx += 1;
+                            }
+                        }
+                        if !moved.is_empty() {
+                            paper.values.extend(moved);
+                            paper.confirm_quiet_book(receipt);
+                        } else {
+                            // Clock rebase clears `paper.values` without clearing `kalshi.books`;
+                            // repopulate `paper.values` and emit the change as usual.
+                            let prices = q.into_prices()?;
+                            if let Some((stream, values)) =
+                                paper_change(&wire::Event::Prices(prices))
+                            {
+                                for value in &values {
+                                    paper.values.push((receipt, stream, value.clone()));
+                                }
+                                if paper.claim(stream) {
+                                    paper.changes.push((receipt, stream, values));
+                                }
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
             }
             if let wire::Event::Prices(p) = &event
                 && MARKET_STREAMS.contains(&p.stream)
@@ -2286,6 +2391,7 @@ fn apply_source_event(
         )
         .map(|()| None),
         wire::Event::Gap(..)
+        | wire::Event::QuietBook(..)
         | wire::Event::ControlRejected(..)
         | wire::Event::SubscriptionEnded(..)
         | wire::Event::Unsubscribed(..) => Err(Failure::InvalidRequest),
@@ -2617,26 +2723,59 @@ impl Coordinator {
                 }
                 let mut dispatched = None;
                 let mut processed = false;
-                match received {
-                    Ok(mut item) => {
-                        processed = true;
-                        dispatched = item.completion.take();
-                        at = at.max(u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX));
-                        if source.observe_schedule_loss(at).is_err()
-                            || source.observe_stops(at).is_err()
-                            || source.advance(at, |_| Ok(())).is_err()
-                        {
-                            return;
+                let mut next_item = received;
+                let mut burst = 0usize;
+                loop {
+                    match next_item {
+                        Ok(mut item) => {
+                            processed = true;
+                            burst += 1;
+                            dispatched = item.completion.take();
+                            at = at.max(
+                                u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            );
+                            // Apply any pending provider connection notice before decoding this
+                            // item so a newly opened connection is never overtaken by its first
+                            // message during a burst.
+                            for provider in [Provider::Kalshi, Provider::Coinbase, Provider::Kraken]
+                            {
+                                let mut notice = None;
+                                notice_readers[provider.index()].send_if_modified(|n| {
+                                    notice = n.take();
+                                    false
+                                });
+                                if let Some((token, state, session)) = notice
+                                    && source.connection(provider, token, state, at).is_ok()
+                                    && let Some(session) = session
+                                {
+                                    source.links[provider.index()] =
+                                        Some((session.clone(), session.token()));
+                                }
+                            }
+                            if source.observe_schedule_loss(at).is_err()
+                                || source.observe_stops(at).is_err()
+                                || source.advance(at, |_| Ok(())).is_err()
+                            {
+                                return;
+                            }
+                            let result = source.process(item, at, 0, |_| Ok(()));
+                            if matches!(result, Err(Failure::Stopped | Failure::InvalidRequest))
+                                && let Some(reply) = dispatched.take()
+                            {
+                                let _ = reply.send(Err(Failure::Stopped));
+                            }
+                            if dispatched.is_some()
+                                || burst >= 64
+                                || !command_rx.is_empty()
+                                || *stop.borrow()
+                            {
+                                break;
+                            }
+                            next_item = rx.try_recv();
                         }
-                        let result = source.process(item, at, 0, |_| Ok(()));
-                        if matches!(result, Err(Failure::Stopped | Failure::InvalidRequest))
-                            && let Some(reply) = dispatched.take()
-                        {
-                            let _ = reply.send(Err(Failure::Stopped));
-                        }
+                        Err(mpsc::error::TryRecvError::Disconnected) => return,
+                        Err(mpsc::error::TryRecvError::Empty) => break,
                     }
-                    Err(mpsc::error::TryRecvError::Disconnected) => return,
-                    Err(mpsc::error::TryRecvError::Empty) => (),
                 }
                 if source.observe_schedule_loss(at).is_err() {
                     return;
@@ -4073,7 +4212,7 @@ mod tests {
             "the old empty page cannot acknowledge a new request"
         );
     }
-    fn paper_worker() -> SourceWorker {
+    pub(super) fn paper_worker() -> SourceWorker {
         SourceWorker::prepare(
             &super::super::tests::all_source_strategy(),
             &super::super::tests::source_markets(),
@@ -6091,6 +6230,403 @@ mod stopped_stream_tests {
                 "Kalshi Book stream failed: Protocol",
                 true
             ),
+        );
+    }
+
+    #[test]
+    fn quiet_book_delta_updates_status_age_identity_and_revision() {
+        use metten_engine::sources::{Connection, Stream};
+        let mut worker = super::tests::paper_worker();
+        let fence = Fence::new();
+        let book_token = worker.tokens()[Stream::Book as usize];
+        worker
+            .connection(Provider::Kalshi, book_token, Connection::Open, 0)
+            .unwrap();
+        let feed = |worker: &mut SourceWorker, msg: &str, at: u64| {
+            let mut item = Intake::new(
+                Provider::Kalshi,
+                &fence,
+                worker.memory.copy(msg.as_bytes()).unwrap(),
+                Instant::now(),
+            );
+            item.source_tokens = Some(worker.tokens());
+            item.receipt_ms = Some(at);
+            worker.process(item, at, 0, |_| Ok(())).unwrap();
+        };
+        feed(
+            &mut worker,
+            r#"{"type":"subscribed","msg":{"sid":1,"channel":"orderbook_delta"}}"#,
+            0,
+        );
+        feed(
+            &mut worker,
+            r#"{"type":"orderbook_snapshot","sid":1,"seq":1,"msg":{"market_ticker":"KXBTC15M-0","yes_dollars_fp":[["0.35","10"],["0.40","5"]],"no_dollars_fp":[["0.55","8"],["0.58","4"]],"ts_ms":1000}}"#,
+            0,
+        );
+        let rev0 = worker.snapshot(0).unwrap().snapshot.revision;
+        for step in 1..=29_u64 {
+            let at = step * 1_000;
+            let seq = step + 1;
+            let msg = format!(
+                r#"{{"type":"orderbook_delta","sid":1,"seq":{seq},"sending_ts_ms":{at},"msg":{{"market_ticker":"KXBTC15M-0","side":"yes","price_dollars":"0.35","delta_fp":"1","ts_ms":{ts}}}}}"#,
+                ts = 1000 + at
+            );
+            feed(&mut worker, &msg, at);
+        }
+        let view = worker.snapshot(29_000).unwrap();
+        assert!(
+            view.snapshot.revision > rev0,
+            "snapshot revision must advance on quiet book deltas"
+        );
+        let book_bindings: Vec<_> = view
+            .snapshot
+            .bindings
+            .iter()
+            .filter(|b| {
+                b.requirement.source == metten_engine::strategy::Source::Kalshi
+                    && matches!(b.requirement.field.as_str(), "bid" | "buyable_ask")
+                    && matches!(
+                        &b.binding.scope,
+                        metten_engine::strategy::BindingScope::Contract { market_id, .. }
+                        if market_id == "KXBTC15M-0"
+                    )
+            })
+            .collect();
+        assert!(!book_bindings.is_empty());
+        for b in book_bindings {
+            assert_eq!(b.age_ms, Some(0), "live book must have age_ms == 0");
+            assert_eq!(
+                b.provider_identity.as_deref(),
+                Some("1:30"),
+                "live book identity must reflect latest quiet delta"
+            );
+            assert_eq!(b.provider_time_utc.as_deref(), Some("30000"));
+        }
+    }
+
+    #[test]
+    fn quiet_book_delta_preserves_seed_identity_and_market_order() {
+        use metten_engine::sources::{Connection, Stream};
+        let mut worker = super::tests::paper_worker();
+        let fence = Fence::new();
+        let book_token = worker.tokens()[Stream::Book as usize];
+        worker
+            .connection(Provider::Kalshi, book_token, Connection::Open, 0)
+            .unwrap();
+        let feed = |worker: &mut SourceWorker, msg: &str, at: u64| {
+            let mut item = Intake::new(
+                Provider::Kalshi,
+                &fence,
+                worker.memory.copy(msg.as_bytes()).unwrap(),
+                Instant::now(),
+            );
+            item.source_tokens = Some(worker.tokens());
+            item.receipt_ms = Some(at);
+            worker.process(item, at, 0, |_| Ok(())).unwrap();
+        };
+        feed(
+            &mut worker,
+            r#"{"type":"subscribed","msg":{"sid":1,"channel":"orderbook_delta"}}"#,
+            0,
+        );
+        feed(
+            &mut worker,
+            r#"{"type":"orderbook_snapshot","sid":1,"seq":1,"msg":{"market_ticker":"KXBTC15M-0","yes_dollars_fp":[["0.35","10"],["0.40","5"]],"no_dollars_fp":[["0.55","8"],["0.58","4"]]}}"#,
+            1,
+        );
+        feed(
+            &mut worker,
+            r#"{"type":"orderbook_snapshot","sid":1,"seq":2,"msg":{"market_ticker":"KXBTC15M-1","yes_dollars_fp":[["0.35","10"],["0.40","5"]],"no_dollars_fp":[["0.55","8"],["0.58","4"]]}}"#,
+            2,
+        );
+        // Quiet delta on M0: must update M0's seed identity to "1:3" and move M0 after M1 as on main.
+        feed(
+            &mut worker,
+            r#"{"type":"orderbook_delta","sid":1,"seq":3,"msg":{"market_ticker":"KXBTC15M-0","side":"yes","price_dollars":"0.35","delta_fp":"2"}}"#,
+            3,
+        );
+        let frame = worker.snapshot(3).unwrap().paper_frame(Some(&[])).unwrap();
+        let book_seeds = frame
+            .seeds
+            .iter()
+            .find(|(_, s, _)| *s == Stream::Book as usize)
+            .map(|(_, _, values)| values)
+            .expect("book seeds present");
+        let markets: Vec<_> = book_seeds
+            .iter()
+            .map(|v| (v.market.as_deref().unwrap(), v.identity.as_ref()))
+            .collect();
+        assert_eq!(
+            markets,
+            vec![
+                ("KXBTC15M-1", "1:2"),
+                ("KXBTC15M-1", "1:2"),
+                ("KXBTC15M-0", "1:3"),
+                ("KXBTC15M-0", "1:3"),
+            ]
+        );
+    }
+
+    #[test]
+    fn quiet_book_delta_checks_token_schedule_and_clock_rebase_fallback() {
+        use metten_engine::sources::{Connection, Stream};
+        let mut worker = super::tests::paper_worker();
+        let fence = Fence::new();
+        let book_token = worker.tokens()[Stream::Book as usize];
+        worker
+            .connection(Provider::Kalshi, book_token, Connection::Open, 0)
+            .unwrap();
+        let _listening = worker.snapshot(0).unwrap().paper_frame(Some(&[])).unwrap();
+        let make_item = |worker: &SourceWorker, fence: &Fence, msg: &str, at: u64, tokens| {
+            let mut item = Intake::new(
+                Provider::Kalshi,
+                fence,
+                worker.memory.copy(msg.as_bytes()).unwrap(),
+                Instant::now(),
+            );
+            item.source_tokens = Some(tokens);
+            item.receipt_ms = Some(at);
+            item
+        };
+        let tokens = worker.tokens();
+        let item = make_item(
+            &worker,
+            &fence,
+            r#"{"type":"subscribed","msg":{"sid":1,"channel":"orderbook_delta"}}"#,
+            1,
+            tokens,
+        );
+        worker.process(item, 1, 0, |_| Ok(())).unwrap();
+        let item = make_item(
+            &worker,
+            &fence,
+            r#"{"type":"orderbook_snapshot","sid":1,"seq":1,"msg":{"market_ticker":"KXBTC15M-0","yes_dollars_fp":[["0.35","10"],["0.40","5"]],"no_dollars_fp":[["0.55","8"],["0.58","4"]]}}"#,
+            2,
+            tokens,
+        );
+        worker.process(item, 2, 0, |_| Ok(())).unwrap();
+
+        // 1. Stale StreamToken on a quiet delta must fail with Stopped.
+        let mut stale_tokens = worker.tokens();
+        stale_tokens[Stream::Book as usize] = stale_tokens[Stream::Trades as usize];
+        let item = make_item(
+            &worker,
+            &fence,
+            r#"{"type":"orderbook_delta","sid":1,"seq":2,"msg":{"market_ticker":"KXBTC15M-0","side":"yes","price_dollars":"0.35","delta_fp":"1"}}"#,
+            3,
+            stale_tokens,
+        );
+        assert_eq!(
+            worker.process(item, 3, 0, |_| Ok(())),
+            Err(Failure::Stopped)
+        );
+
+        // Fresh worker for clock rebase fallback and pending ScheduleLoss checks.
+        let mut worker = super::tests::paper_worker();
+        let fence2 = Fence::new();
+        let book_token = worker.tokens()[Stream::Book as usize];
+        worker
+            .connection(Provider::Kalshi, book_token, Connection::Open, 0)
+            .unwrap();
+        let _listening = worker.snapshot(0).unwrap().paper_frame(Some(&[])).unwrap();
+        let tokens = worker.tokens();
+        for (at, msg) in [
+            (
+                1,
+                r#"{"type":"subscribed","msg":{"sid":1,"channel":"orderbook_delta"}}"#,
+            ),
+            (
+                2,
+                r#"{"type":"orderbook_snapshot","sid":1,"seq":1,"msg":{"market_ticker":"KXBTC15M-0","yes_dollars_fp":[["0.35","10"],["0.40","5"]],"no_dollars_fp":[["0.55","8"],["0.58","4"]]}}"#,
+            ),
+        ] {
+            let item = make_item(&worker, &fence2, msg, at, tokens);
+            worker.process(item, at, 0, |_| Ok(())).unwrap();
+        }
+
+        // 2. Clock rebase fallback: clearing paper.values makes the next quiet delta repopulate it.
+        {
+            let mut paper = worker.paper.lock().unwrap();
+            paper.values.clear();
+            paper.changes.clear();
+        }
+        let item = make_item(
+            &worker,
+            &fence2,
+            r#"{"type":"orderbook_delta","sid":1,"seq":2,"msg":{"market_ticker":"KXBTC15M-0","side":"yes","price_dollars":"0.35","delta_fp":"1"}}"#,
+            5,
+            tokens,
+        );
+        worker.process(item, 5, 0, |_| Ok(())).unwrap();
+        {
+            let paper = worker.paper.lock().unwrap();
+            assert_eq!(
+                paper.values.len(),
+                4,
+                "quiet delta after clock rebase must repopulate paper.values"
+            );
+            assert_eq!(
+                paper.changes.len(),
+                1,
+                "quiet delta after clock rebase must emit a change"
+            );
+        }
+
+        // 3. Pending ScheduleLoss ignores quiet delta without updating paper.heard.
+        worker.schedule.send_replace(Some(ScheduleLoss {
+            epoch: None,
+            reason: metten_engine::sources::Unavailable::MetadataChanged,
+            terminal: false,
+        }));
+        let heard_before = worker.paper.lock().unwrap().heard[Stream::Book as usize];
+        let item = make_item(
+            &worker,
+            &fence2,
+            r#"{"type":"orderbook_delta","sid":1,"seq":3,"msg":{"market_ticker":"KXBTC15M-0","side":"yes","price_dollars":"0.35","delta_fp":"1"}}"#,
+            6,
+            tokens,
+        );
+        worker.process(item, 6, 0, |_| Ok(())).unwrap();
+        assert_eq!(
+            worker.paper.lock().unwrap().heard[Stream::Book as usize],
+            heard_before,
+            "quiet delta during pending schedule loss must be ignored"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn open_notice_not_overtaken_by_first_message_during_busy_burst() {
+        use metten_engine::sources::Connection;
+        let mut coordinator = Coordinator::new();
+        let worker = super::tests::paper_worker();
+        let k_token = worker.tokens()[metten_engine::sources::Stream::Book as usize];
+        let handle = coordinator.start_sources(worker).unwrap();
+        let kalshi_fence = Fence::new();
+        let k_open = handle.notices[Provider::Kalshi.index()].clone();
+        let c_open = handle.notices[Provider::Coinbase.index()].clone();
+        // Open Kalshi and wait for the snapshot to reflect it.
+        k_open.send_replace(Some((
+            k_token,
+            Connection::Open,
+            Some(kalshi_fence.clone()),
+        )));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if handle.latest.borrow().as_ref().is_some_and(|v| {
+                v.snapshot.sources.iter().any(|(s, c)| {
+                    *s == metten_engine::strategy::Source::Kalshi && *c == Connection::Open
+                })
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Kalshi did not open");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let current_tokens = |handle: &SourceHandle| -> [metten_engine::sources::StreamToken; 6] {
+            let v = handle.latest.borrow().clone().unwrap();
+            metten_engine::sources::STREAMS.map(|stream| {
+                v.snapshot
+                    .streams
+                    .iter()
+                    .find(|(s, ..)| *s == stream)
+                    .map(|(_, _, t)| *t)
+                    .unwrap()
+            })
+        };
+        let k_tokens = current_tokens(&handle);
+        // Subscribe Kalshi book and seed snapshot so quiet deltas flood the intake queue.
+        let send_k = |msg: &str| {
+            let mut item = Intake::new(
+                Provider::Kalshi,
+                &kalshi_fence,
+                handle.memory.copy(msg.as_bytes()).unwrap(),
+                Instant::now(),
+            );
+            item.source_tokens = Some(k_tokens);
+            handle.intake.try_send(item).ok();
+        };
+        send_k(r#"{"type":"subscribed","msg":{"sid":1,"channel":"orderbook_delta"}}"#);
+        send_k(
+            r#"{"type":"orderbook_snapshot","sid":1,"seq":1,"msg":{"market_ticker":"KXBTC15M-0","yes_dollars_fp":[["0.35","10"],["0.40","5"]],"no_dollars_fp":[["0.55","8"],["0.58","4"]]}}"#,
+        );
+        let mut seq = 1_u64;
+        let mut trade_id = 100_u64;
+        let mut dropped = 0_usize;
+        // Background flooder keeps `handle.intake` busy so the worker stays inside its 64-item burst loop.
+        let flood_stop = Arc::new(AtomicBool::new(false));
+        let flood_flag = flood_stop.clone();
+        let flood_tx = handle.intake.clone();
+        let flood_mem = handle.memory.clone();
+        let flood_fence = kalshi_fence.clone();
+        let flooder = tokio::spawn(async move {
+            while !flood_flag.load(Ordering::Relaxed) {
+                seq += 1;
+                let msg = format!(
+                    r#"{{"type":"orderbook_delta","sid":1,"seq":{seq},"msg":{{"market_ticker":"KXBTC15M-0","side":"yes","price_dollars":"0.35","delta_fp":"1"}}}}"#
+                );
+                if let Ok(bytes) = flood_mem.copy(msg.as_bytes()) {
+                    let mut item =
+                        Intake::new(Provider::Kalshi, &flood_fence, bytes, Instant::now());
+                    item.source_tokens = Some(k_tokens);
+                    if flood_tx.send(item).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        for _round in 0..40_u64 {
+            // Send Coinbase Open notice followed immediately (0 ms) by subscriptions + last_match.
+            let cb_fence = Fence::new();
+            let cb_tokens = current_tokens(&handle);
+            let token = cb_tokens[metten_engine::sources::Stream::Coinbase as usize];
+            c_open.send_replace(Some((token, Connection::Open, Some(cb_fence.clone()))));
+            let mut sub_item = Intake::new(
+                Provider::Coinbase,
+                &cb_fence,
+                handle
+                    .memory
+                    .copy(
+                        br#"{"type":"subscriptions","channels":[{"name":"matches","product_ids":["BTC-USD"]},{"name":"heartbeat","product_ids":["BTC-USD"]}]}"#,
+                    )
+                    .unwrap(),
+                Instant::now(),
+            );
+            sub_item.source_tokens = Some(cb_tokens);
+            handle.intake.send(sub_item).await.unwrap();
+            trade_id += 1;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let match_msg = format!(
+                r#"{{"type":"last_match","trade_id":{trade_id},"product_id":"BTC-USD","price":"68000.00","time":"2026-12-30T00:00:00Z"}}"#
+            );
+            let mut match_item = Intake::new(
+                Provider::Coinbase,
+                &cb_fence,
+                handle.memory.copy(match_msg.as_bytes()).unwrap(),
+                Instant::now(),
+            );
+            match_item.source_tokens = Some(cb_tokens);
+            match_item.completion = Some(tx);
+            handle.intake.send(match_item).await.unwrap();
+            let _ = rx.await.unwrap();
+            if cb_fence.cause.lock().unwrap().is_some() {
+                dropped += 1;
+            }
+            // Disconnect Coinbase cleanly before next round.
+            let next_token =
+                current_tokens(&handle)[metten_engine::sources::Stream::Coinbase as usize];
+            c_open.send_replace(Some((next_token, Connection::Disconnected, None)));
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+        flood_stop.store(true, Ordering::Relaxed);
+        let _ = flooder.await;
+        coordinator
+            .shutdown(Instant::now() + SHUTDOWN)
+            .await
+            .unwrap();
+        assert_eq!(
+            dropped, 0,
+            "Coinbase Open notice was overtaken by its first message in {dropped}/40 rounds"
         );
     }
 }

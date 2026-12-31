@@ -275,6 +275,10 @@
     stopping_after_market: "Stopping after this market",
     stopped: "Stopped",
     unresolved: "Needs checking",
+    // Why a run ended (`end_reason`), where no market says it too
+    daily_loss: "Daily loss limit reached",
+    daily_profit: "Daily profit target reached",
+    storage: "Its records could not be saved",
     // How an order went (`attempt_state`)
     full: "Filled",
     partial: "Partly filled",
@@ -392,6 +396,51 @@
     return list;
   }
 
+  // What the page says about a run's end: plain words, and the engine's code when there is one. A
+  // record that does not give the reason, as after a restart, is never explained by a guess.
+  function runEnding(run) {
+    if (run.error) return { ended: "Not known", why: "Records cannot be read", code: run.error };
+    if (!["stopped", "unresolved"].includes(run.control_state)) {
+      return { ended: "Not ended", why: plainWords(run.control_state), code: run.control_state };
+    }
+    const code = run.end_reason || run.control_state;
+    const why = run.end_reason || run.control_state === "unresolved" ? plainWords(code) : "Stopped, reason not saved";
+    return { ended: run.ended_utc_ms, why, code };
+  }
+
+  // The two rows that keep the current run apart from every run together. Null means no figure.
+  function recordRows(data) {
+    const current = data.runs.find((run) => run.run_id === data.current_run_id);
+    const all = data.all_time;
+    if (!current) return [];
+    const over = ["stopped", "unresolved"].includes(current.control_state);
+    const row = (label, note, source, since) => ({
+      label, note, since, net: source.settled_net_usd, settled: source.settled_trades,
+      wins: source.wins, losses: source.losses, fees: source.total_fees_usd, unsettled: source.unsettled_trades,
+    });
+    return [
+      row(over ? "Latest run" : "Current run", `run ${current.run_id}`, current, current.started_utc_ms),
+      row("All runs", all.runs === 1 ? "1 run" : `${all.runs} runs, the ${over ? "latest" : "current"} one included`, all, all.first_started_utc_ms),
+    ];
+  }
+
+  function recordNote(data) {
+    const lost = data.all_time.unreadable_runs;
+    if (lost.length) {
+      return `Incomplete: ${lost.length === 1 ? "run" : "runs"} ${lost.slice(0, 5).join(", ")}${lost.length > 5 ? ` and ${lost.length - 5} more` : ""} cannot be read, so all-run totals leave ${lost.length === 1 ? "it" : "them"} out.`;
+    }
+    if (!data.all_time.runs) return "No runs recorded yet.";
+    return data.all_time.settled_net_usd === null ? "No settled trades yet." : "Settled trades only. Fees include trades not settled yet.";
+  }
+
+  // A newer first page over the rows already shown, so runs loaded earlier stay on screen.
+  function mergeRuns(shown, latest) {
+    if (!shown || !latest.runs.length || !latest.next_cursor) return latest;
+    const oldest = Number(latest.runs[latest.runs.length - 1].run_id);
+    const older = shown.runs.filter((run) => Number(run.run_id) < oldest);
+    return older.length ? { ...latest, runs: [...latest.runs, ...older], next_cursor: shown.next_cursor } : latest;
+  }
+
   const PAUSE_STATE_UNREAD = "The arena's current state could not be read.";
 
   // Null unless every strategy is held; promises a restart keeps the pause only when it is saved.
@@ -432,6 +481,10 @@
     summarizeToday,
     classifySourceConnection,
     filterJournalMarkets,
+    runEnding,
+    recordRows,
+    recordNote,
+    mergeRuns,
   };
 
   if (typeof globalThis !== "undefined") {
@@ -455,6 +508,13 @@
     journalMode: "arena", // "arena" | "replay"
     journalRows: [],
     journalNextCursor: null,
+    journalRun: null, // the past run the journal is asked for; null for the current one
+    shownRun: null, // the run its rows belong to
+    runs: null, // the selected strategy's runs, as last answered, and whose they are
+    runsSlug: "",
+    runsKey: "", // what they were read for
+    runsFailedMs: 0,
+    runsSeq: 0,
     overviewReplayOutcomes: null, // populated when user clicks Run Replay Benchmark in Standby
     overviewReplayMeta: null,
     overviewChartSlug: "",
@@ -486,6 +546,14 @@
     second: "2-digit",
   });
   const dateTimeFormatter = new Intl.DateTimeFormat(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+
+  const runTimeFormatter = new Intl.DateTimeFormat(undefined, {
+    year: "numeric",
     month: "short",
     day: "numeric",
     hour: "2-digit",
@@ -600,6 +668,9 @@
       if (panel) panel.hidden = !active;
       if (tab) tab.setAttribute("aria-selected", active ? "true" : "false");
     }
+    // The overview's chart follows the current run, so its markets are shown again.
+    if (valid === "arena" && state.journalRun) openRun(null);
+    refreshRuns();
     placePanels();
     if (window.location.hash !== `#${valid}`) {
       window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}#${valid}`);
@@ -833,15 +904,16 @@
       $("leaderboard-meta").textContent = state.overviewReplayMeta.recordingPath;
     } else {
       $("leaderboard-title").textContent = "Strategies";
-      $("leaderboard-meta").textContent = "Best result first";
+      $("leaderboard-meta").textContent = "Current run only, best result first";
     }
 
     const settledEl = $("kpi-settled");
     settledEl.textContent = formatUsd1e8(totals.settled, true);
     settledEl.dataset.sign = totals.settled > 0n ? "pos" : totals.settled < 0n ? "neg" : "zero";
+    $("kpi-settled-label").textContent = isReplayPreview ? "Overall" : "Current Run";
     $("kpi-settled-note").textContent = isReplayPreview
       ? "Finished trades in this replay"
-      : "Finished trades since each strategy last started or restarted itself";
+      : "Finished trades since each strategy last started or restarted itself. Earlier runs are in the Journal.";
     renderToday(isReplayPreview ? null : strategies);
 
     $("kpi-pending").textContent = formatUsd1e8(totals.pending, false);
@@ -879,7 +951,7 @@
   }
 
   function strategySignature(s) {
-    return `${s.slug}|${s.markets_seen}|${s.attempts}|${s.settled_net_usd}|${s.pending_holdings_usd}|${s.control_state}`;
+    return `${s.slug}|${s.run_id}|${s.markets_seen}|${s.attempts}|${s.settled_net_usd}|${s.pending_holdings_usd}|${s.control_state}`;
   }
 
   // The status answer has no daily figure, so each strategy's is read from its history when it may
@@ -1054,12 +1126,13 @@
       const active = liveStrategies.find((s) => s.slug === state.selectedSlug);
       if (active) {
         const sig = strategySignature(active);
-        if (state.lastSelectedSignature && sig !== state.lastSelectedSignature) {
+        if (state.lastSelectedSignature && sig !== state.lastSelectedSignature && !state.journalRun) {
           loadStrategyHistory(state.selectedSlug, null);
         }
         state.lastSelectedSignature = sig;
       }
     }
+    refreshRuns();
 
     const serverStamp = data.server_utc_ms
       ? timeFormatter.format(new Date(Number(data.server_utc_ms)))
@@ -1183,6 +1256,7 @@
     if (strategies.length) {
       if (!strategies.some((s) => s.slug === state.selectedSlug)) {
         state.selectedSlug = strategies[0].slug;
+        state.journalRun = null;
         if (state.journalMode === "arena") {
           loadStrategyHistory(state.selectedSlug, null);
         }
@@ -1196,6 +1270,8 @@
     const wrap = $("skip-bar");
     wrap.replaceChildren();
     let skipMap = overrideSkipReasons;
+    // The status answer counts these for the current run only.
+    if (!skipMap && state.journalRun) return;
     if (!skipMap) {
       const strategies = (state.status && state.status.scorecard && state.status.scorecard.strategies) || [];
       const active = strategies.find((s) => s.slug === state.selectedSlug);
@@ -1219,12 +1295,14 @@
     const stratField = $("journal-strategy-select").closest(".field-group");
     if (stratField) stratField.hidden = false;
     state.selectedSlug = slug;
+    state.journalRun = null;
     $("journal-strategy-select").value = slug;
     state.lastArenaRenderKey = "";
     if (state.status && state.status.scorecard) {
       renderArenaTableIfChanged(state.status.scorecard.strategies || [], false);
     }
     renderSkipBar();
+    refreshRuns();
     await loadStrategyHistory(slug, null);
     if (openJournalView) switchView("journal");
   }
@@ -1233,6 +1311,9 @@
     state.journalMode = "replay";
     state.journalRows = Array.isArray(outcome.markets) ? outcome.markets : [];
     state.journalNextCursor = null;
+    state.journalRun = null;
+    state.shownRun = null;
+    refreshRuns();
 
     const badge = $("badge-journal-origin");
     badge.hidden = false;
@@ -1261,9 +1342,9 @@
     state.historyController = controller;
     if (beforeCursor) state.loadingMore = true;
 
-    const url = beforeCursor
-      ? `/api/strategies/${encodeURIComponent(slug)}/history?before=${encodeURIComponent(beforeCursor)}`
-      : `/api/strategies/${encodeURIComponent(slug)}/history`;
+    const run = state.journalRun;
+    const query = [run && `run=${encodeURIComponent(run)}`, beforeCursor && `before=${encodeURIComponent(beforeCursor)}`].filter(Boolean);
+    const url = `/api/strategies/${encodeURIComponent(slug)}/history${query.length ? `?${query.join("&")}` : ""}`;
     try {
       const res = await fetch(url, { headers: { Accept: "application/json" }, signal: controller.signal });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -1280,10 +1361,11 @@
         state.journalRows = incoming;
       }
       state.journalNextCursor = data.next_cursor || null;
+      state.shownRun = run;
       $("journal-subtitle").textContent = `${data.name}, ${data.mode === "live" ? "real money" : "paper money"}`;
       renderJournalTable();
 
-      if (!state.overviewReplayOutcomes) {
+      if (!state.overviewReplayOutcomes && !run) {
         $("overview-chart-title").textContent = `Profit Over Time: ${data.name}`;
         $("overview-chart-meta").textContent = state.journalNextCursor
           ? `Latest ${state.journalRows.length} markets only, counted from $0.00`
@@ -1292,13 +1374,151 @@
       }
     } catch (err) {
       if (err && err.name === "AbortError") return;
+      // The rows still shown are the ones before, so the page must keep naming their run.
+      if (seq === state.historySeq) {
+        state.journalRun = state.shownRun;
+        renderSkipBar();
+      }
       showBanner(`Unable to load journal for ${slug}: ${err.message}`, "loss");
     } finally {
       if (beforeCursor) state.loadingMore = false;
     }
   }
 
+  // Shows the markets of one past run, or of the current run for null.
+  function openRun(run) {
+    state.journalRun = run;
+    renderSkipBar();
+    return loadStrategyHistory(state.selectedSlug, null);
+  }
+
+  // Past runs are read only while the journal shows them, and again only when the current run's
+  // figures changed or the last try failed a while ago.
+  function refreshRuns() {
+    const arena = state.journalMode === "arena";
+    $("record-panel").hidden = $("runs-panel").hidden = !arena;
+    if (!arena || state.activeView !== "journal" || !state.selectedSlug) return;
+    const strategies = (state.status && state.status.scorecard && state.status.scorecard.strategies) || [];
+    const active = strategies.find((s) => s.slug === state.selectedSlug);
+    if (!active) return;
+    const key = strategySignature(active);
+    const retry = state.runsFailedMs && Date.now() - state.runsFailedMs > 30000;
+    if (key !== state.runsKey || retry) loadRuns(key, null);
+  }
+
+  async function loadRuns(key, beforeCursor) {
+    const slug = state.selectedSlug;
+    const seq = ++state.runsSeq;
+    state.runsKey = key;
+    state.runsFailedMs = 0;
+    if (state.runsSlug !== slug) {
+      state.runs = null;
+      state.runsSlug = slug;
+      renderRuns("Loading…");
+    }
+    $("btn-more-runs").disabled = Boolean(beforeCursor);
+    try {
+      const query = beforeCursor ? `?before=${encodeURIComponent(beforeCursor)}` : "";
+      const res = await fetch(`/api/strategies/${encodeURIComponent(slug)}/runs${query}`, { headers: { Accept: "application/json" } });
+      const data = await res.json().catch(() => ({}));
+      if (seq !== state.runsSeq) return;
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      state.runs = beforeCursor && state.runs ? { ...data, runs: [...state.runs.runs, ...data.runs] } : mergeRuns(state.runs, data);
+      renderRuns(recordNote(data));
+    } catch (err) {
+      if (seq !== state.runsSeq) return;
+      state.runsFailedMs = Date.now();
+      renderRuns(`Past runs could not be loaded${state.runs ? ", so these figures may be old" : ""}: ${err.message}`);
+    } finally {
+      if (seq === state.runsSeq) $("btn-more-runs").disabled = false;
+    }
+  }
+
+  const startedText = (ms) => (ms ? runTimeFormatter.format(new Date(ms)) : "Not saved");
+  const signClass = (usd) => {
+    const value = usd === null ? 0n : parseFixed1e8(usd);
+    return value > 0n ? "num num--pos" : value < 0n ? "num num--neg" : "num";
+  };
+
+  function renderRuns(note) {
+    const data = state.runs;
+    if ($("record-note").textContent !== note) $("record-note").textContent = note;
+    const record = $("record-tbody");
+    const list = $("runs-tbody");
+    record.replaceChildren();
+    list.replaceChildren();
+    $("btn-more-runs").hidden = !(data && data.next_cursor);
+    $("runs-count").textContent = data ? `${data.runs.length} of ${data.all_time.runs} runs shown` : "";
+    const count = (value) => (value === null || value === undefined ? "—" : String(value));
+    const empty = (tbody) => {
+      const tr = tableRow();
+      tr.appendChild(el("td", { role: "cell", colspan: "7", class: "empty-cell" }, data ? "No runs recorded yet." : "—"));
+      tbody.appendChild(tr);
+    };
+
+    const rows = data ? recordRows(data) : [];
+    if (!rows.length) empty(record);
+    for (const row of rows) {
+      const tr = tableRow();
+      const name = tableCell("Counted");
+      name.appendChild(el("strong", null, row.label));
+      name.appendChild(el("span", { class: "code-note" }, row.note));
+      tr.appendChild(name);
+      tr.appendChild(tableCell("Profit / loss", formatUsdString(row.net, true), signClass(row.net)));
+      tr.appendChild(tableCell("Settled trades", count(row.settled), "num"));
+      tr.appendChild(tableCell("Won–lost", row.settled ? `${row.wins}–${row.losses}` : "—", "num"));
+      tr.appendChild(tableCell("Fees", formatUsdString(row.fees, false), "num"));
+      tr.appendChild(tableCell("Not settled yet", count(row.unsettled), "num"));
+      tr.appendChild(tableCell("First started", startedText(row.since)));
+      record.appendChild(tr);
+    }
+
+    if (!data || !data.runs.length) return empty(list);
+    for (const run of data.runs) {
+      const current = run.run_id === data.current_run_id;
+      const ending = runEnding(run);
+      const shown = current ? !state.shownRun : state.shownRun === run.run_id;
+      const tr = tableRow({ "data-selected": shown ? "true" : "false" });
+      const name = tableCell("Run");
+      name.appendChild(el("strong", null, `Run ${run.run_id}${current ? (typeof ending.ended === "string" ? ", current" : ", latest") : ""}`));
+      name.appendChild(el("span", { class: "code-note" }, run.strategy_version_id ? `strategy version ${run.strategy_version_id}` : "strategy version not known"));
+      tr.appendChild(name);
+      tr.appendChild(tableCell("Started", startedText(run.started_utc_ms)));
+      tr.appendChild(tableCell("Ended", typeof ending.ended === "string" ? ending.ended : startedText(ending.ended)));
+      const why = tableCell("Why it ended");
+      why.appendChild(withCode(ending.why, ending.code));
+      tr.appendChild(why);
+      tr.appendChild(tableCell("Trades made", run.unsettled_trades ? `${run.trades} (${run.unsettled_trades} not settled)` : count(run.trades), "num"));
+      tr.appendChild(tableCell("Profit / loss", formatUsdString(run.settled_net_usd, true), signClass(run.settled_net_usd)));
+      const act = tableCell("Markets", null, "num");
+      const btn = el("button", { type: "button", class: "btn btn--sm", "aria-label": `Markets of run ${run.run_id}` }, "Markets");
+      btn.disabled = Boolean(run.error);
+      btn.addEventListener("click", async () => {
+        await openRun(current ? null : run.run_id);
+        $("journal-run-title").scrollIntoView({ block: "start" });
+        $("journal-run-title").focus({ preventScroll: true });
+      });
+      act.appendChild(btn);
+      tr.appendChild(act);
+      list.appendChild(tr);
+    }
+  }
+
+  // Marks the run whose markets are shown, without rebuilding the list under the reader's focus.
+  function renderJournalRun() {
+    const replay = state.journalMode !== "arena";
+    $("journal-run-title").textContent = replay ? "Markets in This Replay" : state.shownRun ? `Markets in Run ${state.shownRun}` : "Markets in the Current Run";
+    $("btn-current-run").hidden = replay || !state.shownRun;
+    if (!state.runs) return;
+    const rows = $("runs-tbody").children;
+    state.runs.runs.forEach((run, i) => {
+      const shown = run.run_id === state.runs.current_run_id ? !state.shownRun : state.shownRun === run.run_id;
+      if (rows[i]) rows[i].dataset.selected = shown ? "true" : "false";
+    });
+  }
+
   function renderJournalTable() {
+    renderJournalRun();
     const tbody = $("journal-tbody");
     tbody.replaceChildren();
     const filtered = filterJournalMarkets(state.journalRows, state.filter);
@@ -1308,7 +1528,7 @@
 
     if (!filtered.length) {
       const tr = tableRow();
-      const empty = state.journalRows.length ? "No markets match this filter." : "No markets recorded yet.";
+      const empty = state.journalRows.length ? "No markets match this filter." : state.shownRun ? "No markets recorded in this run." : "No markets recorded yet.";
       tr.appendChild(el("td", { role: "cell", colspan: "9", class: "empty-cell" }, empty));
       tbody.appendChild(tr);
       return;
@@ -1939,6 +2159,14 @@
         renderJournalTable();
       });
     }
+
+    $("btn-current-run").addEventListener("click", async () => {
+      await openRun(null);
+      $("journal-run-title").focus({ preventScroll: true });
+    });
+    $("btn-more-runs").addEventListener("click", () => {
+      if (state.runs && state.runs.next_cursor) loadRuns(state.runsKey, state.runs.next_cursor);
+    });
 
     $("btn-load-more").addEventListener("click", () => {
       if (state.journalMode === "arena" && state.selectedSlug && state.journalNextCursor) {

@@ -17,14 +17,15 @@ use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
-use metten_engine::{Engine, ValidatedStrategy};
+use metten_engine::{Engine, RunReader, ValidatedStrategy};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{net::TcpListener, sync::oneshot};
@@ -59,6 +60,9 @@ pub struct DashboardState {
     allow_save: bool,
     control: RwLock<Option<Arc<ArenaControl>>>,
     recorder: RwLock<Option<Arc<TickRecorder>>>,
+    /// Scored runs by strategy, filled only by requests for past runs. Also makes those requests
+    /// take turns, so several open pages never read the same records at once.
+    kept_runs: Mutex<BTreeMap<String, ledger::KeptRuns>>,
 }
 
 impl DashboardState {
@@ -69,6 +73,7 @@ impl DashboardState {
             allow_save,
             control: RwLock::new(None),
             recorder: RwLock::new(None),
+            kept_runs: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -211,6 +216,70 @@ impl DashboardState {
         }))
     }
 
+    fn arena_database(&self, slug: &str) -> Option<PathBuf> {
+        let db = self
+            .workspace
+            .join("arena")
+            .join(slug)
+            .join("session.sqlite");
+        (is_valid_slug(slug) && db.is_file()).then_some(db)
+    }
+
+    /// Every run's record and their totals, from a read-only view of the strategy's database: a
+    /// running arena's engine is never asked, so it is never kept waiting.
+    fn past_runs(
+        &self,
+        slug: &str,
+        before: Option<i64>,
+    ) -> Result<Option<ledger::RunsPage>, String> {
+        let Some(db) = self.arena_database(slug) else {
+            return Ok(None);
+        };
+        let mut kept = self
+            .kept_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (kept.entry(slug.to_owned()).or_default())
+            .read(&db, before)
+            .map(Some)
+            .map_err(|e| unreadable(slug, &db, &e))
+    }
+
+    /// One page of run `run`'s markets, read as `past_runs` reads.
+    fn past_run_history(
+        &self,
+        slug: &str,
+        run: i64,
+        before: Option<i64>,
+    ) -> Result<Option<StrategyHistoryResponse>, String> {
+        let Some(db) = self.arena_database(slug) else {
+            return Ok(None);
+        };
+        let read = || {
+            let reader = RunReader::open(&db)?;
+            if !reader.run_ids()?.contains(&run) {
+                return Ok(None);
+            }
+            reader.at_once(|reader| Ok(Some((reader.run(run)?, reader.history(run, before)?))))?
+        };
+        let Some((run, page)) = read().map_err(|e: String| unreadable(slug, &db, &e))? else {
+            return Ok(None);
+        };
+        let catalog = match self.control() {
+            Some(control) => control.strategies_catalog(),
+            None => self.standby_catalog(),
+        };
+        let name = catalog.into_iter().find(|s| s.slug == slug);
+        Ok(Some(StrategyHistoryResponse {
+            slug: slug.to_owned(),
+            name: name.map_or_else(|| slug.to_owned(), |s| s.name),
+            mode: "paper",
+            run: Some(run),
+            markets: page.markets,
+            next_cursor: page.next_cursor,
+        }))
+    }
+
     fn recordings_dir(&self) -> PathBuf {
         self.workspace.join("recordings")
     }
@@ -309,6 +378,12 @@ impl DashboardState {
 /// Validates a safe strategy slug: lowercase ASCII alphanumeric + internal hyphens, 1..=48 chars.
 pub fn is_valid_slug(slug: &str) -> bool {
     ledger::is_valid_slug(slug)
+}
+
+/// Names what could not be read, without the host path SQLite puts in its errors.
+fn unreadable(slug: &str, db: &Path, error: &str) -> String {
+    let error = error.replace(&db.display().to_string(), "session.sqlite");
+    format!("the saved records of '{slug}' cannot be read: {error}")
 }
 
 /// Handle to a running HTTP server task; stops cleanly on `shutdown()` or `Drop`.
@@ -892,11 +967,21 @@ async fn handle_request(
                 );
             }
             let before = parse_query_i64(query.as_deref(), "before");
+            let run = parse_query_i64(query.as_deref(), "run").filter(|run| *run > 0);
+            let asked = query.iter().flat_map(|q| q.split('&'));
+            if run.is_none() && asked.into_iter().any(|pair| pair.starts_with("run=")) {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "invalid run" }),
+                    is_head,
+                );
+            }
             let state_bg = state.clone();
             let slug_bg = slug.clone();
-            let result = tokio::task::spawn_blocking(move || match state_bg.control() {
-                Some(ctrl) => ctrl.strategy_history(&slug_bg, before),
-                None => state_bg.standby_history(&slug_bg, before),
+            let result = tokio::task::spawn_blocking(move || match (run, state_bg.control()) {
+                (Some(run), _) => state_bg.past_run_history(&slug_bg, run, before),
+                (None, Some(ctrl)) => ctrl.strategy_history(&slug_bg, before),
+                (None, None) => state_bg.standby_history(&slug_bg, before),
             })
             .await
             .unwrap_or_else(|_| Err("history worker failed".into()));
@@ -904,7 +989,45 @@ async fn handle_request(
                 Ok(Some(history)) => json_response(StatusCode::OK, &json!(history), is_head),
                 Ok(None) => json_response(
                     StatusCode::NOT_FOUND,
-                    &json!({ "error": format!("unknown strategy '{slug}'") }),
+                    &json!({ "error": match run {
+                        Some(run) => format!("no saved run {run} of strategy '{slug}'"),
+                        None => format!("unknown strategy '{slug}'"),
+                    } }),
+                    is_head,
+                ),
+                Err(err) => json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({ "error": err }),
+                    is_head,
+                ),
+            }
+        }
+        p if p.starts_with("/api/strategies/") && p.ends_with("/runs") => {
+            if !is_read {
+                return method_not_allowed("GET, HEAD");
+            }
+            let slug = p
+                .trim_start_matches("/api/strategies/")
+                .trim_end_matches("/runs")
+                .to_owned();
+            if !is_valid_slug(&slug) {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "invalid strategy slug" }),
+                    is_head,
+                );
+            }
+            let before = parse_query_i64(query.as_deref(), "before");
+            let state_bg = state.clone();
+            let slug_bg = slug.clone();
+            let result = tokio::task::spawn_blocking(move || state_bg.past_runs(&slug_bg, before))
+                .await
+                .unwrap_or_else(|_| Err("past runs worker failed".into()));
+            match result {
+                Ok(Some(page)) => json_response(StatusCode::OK, &json!(page), is_head),
+                Ok(None) => json_response(
+                    StatusCode::NOT_FOUND,
+                    &json!({ "error": format!("no saved records of strategy '{slug}'") }),
                     is_head,
                 ),
                 Err(err) => json_response(

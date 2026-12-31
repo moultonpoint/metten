@@ -453,6 +453,13 @@ impl Recorder {
             .map_err(|e| e.to_string())
     }
 
+    /// Lets go of `begin_snapshot`'s snapshot.
+    pub(crate) fn end_snapshot(&self) -> Result<(), String> {
+        self.connection
+            .execute_batch("COMMIT")
+            .map_err(|e| e.to_string())
+    }
+
     pub(crate) fn run_ids(&self) -> Result<Vec<i64>, String> {
         self.connection
             .prepare("SELECT run_id FROM paper_runs ORDER BY run_id")

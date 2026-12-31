@@ -175,16 +175,16 @@ test("dashboard assets self-host Inter, honor strict CSP, token discipline, focu
   assert.match(indexHtml, /<dialog id="overwrite-dialog"/, "overwrite dialog required");
 });
 
-// Runs app.js against stand-in elements: `status()` answers /api/status, `tick(ms)` fires the timers
+// `hash` names the view it opens on. Runs app.js against stand-in elements: `status()` answers /api/status, `tick(ms)` fires the timers
 // that run every `ms`, `deviceNow` is the phone's own clock, and `touch` makes it a touch screen.
-function openPage(fetch, deviceNow = Date.now, touch = false) {
+function openPage(fetch, deviceNow = Date.now, touch = false, hash = "") {
   const elements = new Map();
   const node = () => ({
     textContent: "", className: "", hidden: false, value: "", options: [], selectedOptions: [],
     dataset: {}, style: { setProperty() {} }, classList: { add() {}, remove() {}, toggle() {} }, on: {},
     addEventListener(type, handler) { this.on[type] = handler; },
-    setAttribute() {}, removeAttribute() {}, getAttribute: () => null, appendChild: (child) => child,
-    replaceChildren() {}, querySelectorAll: () => [], querySelector: node, open: false, close() { this.open = false; }, showModal() { this.open = true; }, focus() {},
+    setAttribute() {}, removeAttribute() {}, getAttribute: () => null, children: [],
+    appendChild(child) { this.children.push(child); return child; }, replaceChildren(...next) { this.children = next; }, scrollIntoView() {}, querySelectorAll: () => [], querySelector: node, open: false, close() { this.open = false; }, showModal() { this.open = true; }, focus() {},
   });
   const $ = (id) => elements.get(id) ?? elements.set(id, node()).get(id);
   $("status-banner").hidden = true;
@@ -196,7 +196,7 @@ function openPage(fetch, deviceNow = Date.now, touch = false) {
       createTextNode: node, querySelectorAll: () => [], addEventListener() {}, documentElement: node(), body: node(),
     },
     window: {
-      location: { hash: "", pathname: "/", search: "" }, history: { replaceState() {} }, localStorage,
+      location: { hash, pathname: "/", search: "" }, history: { replaceState() {} }, localStorage,
       setInterval(handler, ms) { timers.push([ms, handler]); },
       matchMedia: (query) => ({ matches: touch && query.includes("coarse"), addEventListener() {} }),
     },
@@ -695,4 +695,106 @@ test("dashboard chart names points by local closing time and thins them so they 
       }
     }
   }
+});
+
+const run = (id, more = {}) => ({
+  run_id: String(id), strategy_version_id: "1", control_state: "stopped", started_utc_ms: id * 86400000,
+  ended_utc_ms: id * 86400000 + 3600000, end_reason: null, trades: 1, settled_trades: 1, unsettled_trades: 0,
+  wins: 1, losses: 0, settled_net_usd: "1.50", total_fees_usd: "0.05", error: null, ...more,
+});
+const allTime = (more = {}) => ({
+  runs: 2, unreadable_runs: [], first_started_utc_ms: 86400000, trades: 2, settled_trades: 2, unsettled_trades: 0,
+  wins: 2, losses: 0, settled_net_usd: "3.00", total_fees_usd: "0.10", ...more,
+});
+const shownText = (node) => [node.textContent, ...node.children.map(shownText)].filter(Boolean).join(" ");
+
+test("dashboard keeps the current run apart from all runs and names what is missing", () => {
+  const { recordRows, recordNote, runEnding, mergeRuns } = loadDashboardHelpers();
+  const plain = (value) => JSON.parse(JSON.stringify(value));
+
+  const open = run(2, { control_state: "active", ended_utc_ms: null, settled_net_usd: null, settled_trades: 0, unsettled_trades: 1, wins: 0 });
+  const [current, all] = plain(recordRows({ current_run_id: "2", runs: [open, run(1)], all_time: allTime() }));
+  assert.deepEqual([current.label, current.note, current.net, current.unsettled], ["Current run", "run 2", null, 1]);
+  assert.deepEqual([all.label, all.note, all.net], ["All runs", "2 runs, the current one included", "3.00"]);
+  assert.equal(recordRows({ current_run_id: "2", runs: [run(2), run(1)], all_time: allTime() })[0].label, "Latest run");
+  assert.equal(recordRows({ current_run_id: null, runs: [], all_time: allTime({ runs: 0 }) }).length, 0);
+
+  assert.equal(recordNote({ all_time: allTime({ runs: 0, settled_net_usd: null }) }), "No runs recorded yet.");
+  assert.equal(recordNote({ all_time: allTime({ settled_net_usd: null }) }), "No settled trades yet.");
+  assert.match(recordNote({ all_time: allTime({ unreadable_runs: ["1"] }) }), /^Incomplete: run 1 cannot be read/);
+  assert.match(recordNote({ all_time: allTime({ unreadable_runs: ["1", "2", "3", "4", "5", "6"] }) }), /runs 1, 2, 3, 4, 5 and 1 more cannot/);
+
+  assert.equal(runEnding(open).ended, "Not ended");
+  assert.equal(runEnding(run(1)).why, "Stopped, reason not saved");
+  assert.equal(runEnding(run(1, { end_reason: "daily_loss" })).why, "Daily loss limit reached");
+  assert.equal(runEnding(run(1, { control_state: "unresolved" })).why, "Needs checking");
+  assert.equal(runEnding(run(1, { error: "damaged" })).why, "Records cannot be read");
+
+  // A refresh keeps the earlier runs that were loaded, each once.
+  const shown = { runs: [run(4), run(3), run(2), run(1)], next_cursor: null };
+  const merged = mergeRuns(shown, { runs: [run(5), run(4), run(3)], next_cursor: "3" });
+  assert.deepEqual(plain(merged.runs.map((r) => r.run_id)), ["5", "4", "3", "2", "1"]);
+  assert.equal(merged.next_cursor, null);
+});
+
+test("dashboard reads past runs only in the journal and only when something changed", async () => {
+  const score = { slug: "a", name: "A", run_id: "2", control_state: "active", settled_net_usd: "1.50" };
+  const answer = (asked, failing = () => false) => async (url) => {
+    asked.push(url);
+    if (url.includes("/runs")) {
+      if (failing()) return reply(500, { error: "the saved records of 'a' cannot be read" });
+      return reply(200, { all_time: allTime(), current_run_id: "2", runs: [run(2, { control_state: "active" }), run(1)], next_cursor: null });
+    }
+    if (url.includes("/history")) return reply(200, { slug: "a", name: "A", markets: [], run: {} });
+    if (url !== "/api/status") return reply(200, { strategies: [], recordings: [] });
+    return reply(200, { mode: "paper", runtime_state: "live_arena", scorecard: { strategies: [{ ...score }] }, sources: {}, controls: {} });
+  };
+  const runsAsked = (asked) => asked.filter((url) => url.includes("/runs")).length;
+
+  const overview = [];
+  const first = openPage(answer(overview));
+  await first.settle();
+  first.tick(2000);
+  await first.settle();
+  assert.equal(runsAsked(overview), 0, "the overview must not read past runs");
+
+  const asked = [];
+  let failing = false;
+  let now = 1e12;
+  const { $, tick, settle } = openPage(answer(asked, () => failing), () => now, false, "#journal");
+  const poll = async () => { tick(2000); await settle(); };
+  await settle();
+  assert.equal(runsAsked(asked), 1);
+  const record = shownText($("record-tbody"));
+  assert.match(record, /Current run .*\+\$1\.50.*All runs .*\+\$3\.00/);
+  assert.match(shownText($("runs-tbody")), /Run 2, current .*Run 1 .*Stopped, reason not saved/);
+  await poll();
+  await poll();
+  assert.equal(runsAsked(asked), 1, "nothing changed, so nothing is read again");
+
+  // Opening a run shows its own markets, and a later status answer does not take them away.
+  const button = $("runs-tbody").children[1].children.at(-1).children[0];
+  await button.on.click();
+  assert.equal(asked.at(-1), "/api/strategies/a/history?run=1");
+  assert.equal($("journal-run-title").textContent, "Markets in Run 1");
+  score.settled_net_usd = "2.00";
+  await poll();
+  assert.equal(runsAsked(asked), 2);
+  assert.equal($("journal-run-title").textContent, "Markets in Run 1");
+  await $("btn-current-run").on.click();
+  assert.equal($("journal-run-title").textContent, "Markets in the Current Run");
+
+  // A restart's new run is noticed even before it has any figures; a failure is named and retried.
+  failing = true;
+  score.run_id = "3";
+  await poll();
+  assert.match($("record-note").textContent, /could not be loaded, so these figures may be old: the saved records of 'a' cannot be read/);
+  const failed = runsAsked(asked);
+  await poll();
+  assert.equal(runsAsked(asked), failed);
+  failing = false;
+  now += 31000;
+  await poll();
+  assert.equal(runsAsked(asked), failed + 1);
+  assert.match($("record-note").textContent, /^Settled trades only/);
 });

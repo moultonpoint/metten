@@ -628,17 +628,23 @@ fn check_post_security(req: &Request<Incoming>) -> Option<Response<Full<Bytes>>>
     None
 }
 
-fn parse_query_i64(query: Option<&str>, key: &str) -> Option<i64> {
-    let query = query?;
-    for pair in query.split('&') {
-        let Some((k, v)) = pair.split_once('=') else {
-            continue;
-        };
-        if k == key {
-            return v.parse::<i64>().ok();
+/// The numbers a query gives for `keys`. `None` for anything else in it, a bad number or a key
+/// given twice: what was asked for in another form must not be answered as if it was not.
+fn page_query<const N: usize>(query: Option<&str>, keys: [&str; N]) -> Option<[Option<i64>; N]> {
+    let mut values = [None; N];
+    for pair in query
+        .filter(|q| !q.is_empty())
+        .iter()
+        .flat_map(|q| q.split('&'))
+    {
+        let (key, value) = pair.split_once('=')?;
+        let slot = &mut values[keys.iter().position(|k| *k == key)?];
+        let number = value.parse::<i64>().ok().filter(|n| *n > 0)?;
+        if slot.replace(number).is_some() {
+            return None;
         }
     }
-    None
+    Some(values)
 }
 
 async fn read_bounded_body(req: Request<Incoming>) -> Result<Bytes, StatusCode> {
@@ -966,23 +972,13 @@ async fn handle_request(
                     is_head,
                 );
             }
-            let before = parse_query_i64(query.as_deref(), "before");
-            let run = parse_query_i64(query.as_deref(), "run").filter(|run| *run > 0);
-            // Anything but one plain `run=` and `before=` could be a run asked for in another
-            // form, and must not be answered with the current run.
-            let count = |key: &str| {
-                let pairs = query.iter().flat_map(|q| q.split('&'));
-                pairs.filter(|pair| pair.starts_with(key)).count()
-            };
-            let (runs, befores, all) = (count("run="), count("before="), count(""));
-            let unknown = query.as_deref().is_some_and(|q| !q.is_empty()) && runs + befores != all;
-            if unknown || runs > 1 || runs == 1 && run.is_none() {
+            let Some([run, before]) = page_query(query.as_deref(), ["run", "before"]) else {
                 return json_response(
                     StatusCode::BAD_REQUEST,
                     &json!({ "error": "expected run=<number> or before=<number> only" }),
                     is_head,
                 );
-            }
+            };
             let state_bg = state.clone();
             let slug_bg = slug.clone();
             let result = tokio::task::spawn_blocking(move || match (run, state_bg.control()) {
@@ -1024,7 +1020,13 @@ async fn handle_request(
                     is_head,
                 );
             }
-            let before = parse_query_i64(query.as_deref(), "before");
+            let Some([before]) = page_query(query.as_deref(), ["before"]) else {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "expected before=<number> only" }),
+                    is_head,
+                );
+            };
             let state_bg = state.clone();
             let slug_bg = slug.clone();
             let result = tokio::task::spawn_blocking(move || state_bg.past_runs(&slug_bg, before))

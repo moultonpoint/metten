@@ -226,8 +226,8 @@ fn a_late_result_and_a_reopened_run_count_once_under_their_own_run() {
     assert_eq!(reopened["runs"][0]["ended_utc_ms"], Value::Null);
 }
 
-/// The `n`th run, which a $1 profit ends for good at the next market.
-fn start_limited(engine: &Engine, n: u8) -> Driver<'_> {
+/// The `n`th run, which a $1 profit ends for good at the next market unless it resumes the next day.
+fn start_limited(engine: &Engine, n: u8, resume_next_day: bool) -> Driver<'_> {
     let mut start = scenario(saved(engine));
     start.start_uuid = format!("00000000-0000-4000-8000-{n:012}");
     start.scenario_revision = OBSERVED_REVISION.into();
@@ -235,51 +235,12 @@ fn start_limited(engine: &Engine, n: u8) -> Driver<'_> {
     start.settings.limits = Some(DailyLimits {
         maximum_loss: 50 * DOLLAR,
         profit_target: Some(DOLLAR),
-        resume_next_day: false,
+        resume_next_day,
     });
     Driver::from_start(engine, start)
 }
-
-/// A reason is shown only where the records prove it ended the run: a limit reached by a result
-/// that came after the end, or before a restart that ended the run first, is not one.
-#[test]
-fn a_reason_is_named_only_when_it_ended_the_run() {
-    let page = Page::new();
-    let ended = |run: usize| {
-        let row = page.runs()["runs"][0].clone();
-        assert_eq!(row["run_id"], run.to_string());
-        assert!(row["ended_utc_ms"].is_i64(), "{row}");
-        (row["control_state"].clone(), row["end_reason"].clone())
-    };
-    let limit = |engine: &Engine, run| {
-        let risk = engine.paper_summary(run).unwrap().daily_risk.unwrap();
-        risk.stop_reason
-    };
-
-    // Ended by a restart; the result that reaches the target comes later.
-    let engine = page.open();
-    buy(&mut start_limited(&engine, 1));
-    drop(engine);
-    let engine = page.open();
-    assert_eq!(ended(1), ("stopped".into(), Value::Null));
-    engine
-        .paper_check_settlement_with(1, vec![result(true)])
-        .unwrap();
-    assert_eq!(limit(&engine, 1).as_deref(), Some("daily_profit"));
-    assert_eq!(ended(1), ("stopped".into(), Value::Null));
-
-    // The target was reached while it ran, but a restart ended it before the limit did.
-    let mut driver = start_limited(&engine, 2);
-    buy(&mut driver);
-    driver.input(901000, Payload::Settlement(result(true)));
-    assert_eq!(limit(&engine, 2).as_deref(), Some("daily_profit"));
-    drop(engine);
-    let engine = page.open();
-    assert_eq!(ended(2), ("stopped".into(), Value::Null));
-
-    // The limit refused the next market, which is how it ends a run.
-    let mut driver = start_limited(&engine, 3);
-    buy(&mut driver);
+/// Settles the market bought in as won, which reaches the $1 target, and offers the next market.
+fn win_and_go_on(driver: &mut Driver) {
     let token = driver.context.tokens[src::Stream::Metadata as usize];
     let next = "KXBTC15M-PAPER-THIRD";
     let descriptor = rules::MarketDescriptor {
@@ -307,6 +268,49 @@ fn a_reason_is_named_only_when_it_ended_the_run() {
         let market_id = next.into();
         driver.source(901000, src::SourceEvent::Boundary { market_id });
     }
+}
+
+/// A reason is shown only where the records prove it ended the run: a limit reached by a result
+/// that came after the end, or before a restart that ended the run first, is not one.
+#[test]
+fn a_reason_is_named_only_when_it_ended_the_run() {
+    let page = Page::new();
+    let ended = |run: usize| {
+        let row = page.runs()["runs"][0].clone();
+        assert_eq!(row["run_id"], run.to_string());
+        assert!(row["ended_utc_ms"].is_i64(), "{row}");
+        (row["control_state"].clone(), row["end_reason"].clone())
+    };
+    let limit = |engine: &Engine, run| {
+        let risk = engine.paper_summary(run).unwrap().daily_risk.unwrap();
+        risk.stop_reason
+    };
+
+    // Ended by a restart; the result that reaches the target comes later.
+    let engine = page.open();
+    buy(&mut start_limited(&engine, 1, false));
+    drop(engine);
+    let engine = page.open();
+    assert_eq!(ended(1), ("stopped".into(), Value::Null));
+    engine
+        .paper_check_settlement_with(1, vec![result(true)])
+        .unwrap();
+    assert_eq!(limit(&engine, 1).as_deref(), Some("daily_profit"));
+    assert_eq!(ended(1), ("stopped".into(), Value::Null));
+
+    // The target was reached while it ran, but a restart ended it before the limit did.
+    let mut driver = start_limited(&engine, 2, false);
+    buy(&mut driver);
+    driver.input(901000, Payload::Settlement(result(true)));
+    assert_eq!(limit(&engine, 2).as_deref(), Some("daily_profit"));
+    drop(engine);
+    let engine = page.open();
+    assert_eq!(ended(2), ("stopped".into(), Value::Null));
+
+    // The limit refused the next market, which is how it ends a run.
+    let mut driver = start_limited(&engine, 3, false);
+    buy(&mut driver);
+    win_and_go_on(&mut driver);
     assert_eq!(ended(3), ("stopped".into(), "daily_profit".into()));
 
     // A conflicting report blocks a run for good whenever it comes, so it proves no ending. This
@@ -323,6 +327,21 @@ fn a_reason_is_named_only_when_it_ended_the_run() {
            revision=revision+1 WHERE run_id=3",
     );
     assert_eq!(ended(3).1, "input_gap");
+
+    // A run that resumes the next day carries on after a refusal, so the limit is not its end.
+    let mut driver = start_limited(&engine, 4, true);
+    buy(&mut driver);
+    win_and_go_on(&mut driver);
+    let markets = engine.paper_history(Some(4), None).unwrap().markets;
+    assert!(
+        (markets.iter()).any(|m| m.risk_block.as_deref() == Some("daily_entry_block")),
+        "nothing was refused"
+    );
+    assert_ne!(driver.summary.control_state, "stopped");
+    assert_eq!(limit(&engine, 4).as_deref(), Some("daily_profit"));
+    drop(engine);
+    drop(page.open());
+    assert_eq!(ended(4), ("stopped".into(), Value::Null));
 }
 
 #[test]
@@ -352,13 +371,25 @@ fn a_past_run_opens_to_its_own_markets() {
         "r%75n=1",
         "run=2&run=1",
         "before=9&run",
+        "before=x",
+        "before=2&before=1",
+        "other=1",
     ] {
-        let path = format!("/api/strategies/buyer/history?{bad}");
-        assert_eq!(
-            page.get(&path).0,
-            400,
-            "{bad:?} must not read as the current run"
-        );
+        // Neither list answers it, so none passes for the run or page that was asked for.
+        for list in ["history", "runs"] {
+            let path = format!("/api/strategies/buyer/{list}?{bad}");
+            assert_eq!(page.get(&path).0, 400, "{path}");
+        }
+    }
+    assert_eq!(page.get("/api/strategies/buyer/runs?run=1").0, 400);
+    for good in [
+        "history",
+        "history?",
+        "history?run=1&before=9",
+        "runs?before=2",
+    ] {
+        let path = format!("/api/strategies/buyer/{good}");
+        assert_eq!(page.get(&path).0, 200, "{path}");
     }
 }
 

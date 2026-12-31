@@ -192,16 +192,17 @@ function openPage(fetch, deviceNow = Date.now, touch = false, hash = "") {
       if (this.children.includes(child)) this.removeChild(child);
       this.children.splice(next ? this.children.indexOf(next) : this.children.length, 0, child);
     },
-    closest: () => null, scrollIntoView() {}, querySelectorAll: () => [], querySelector: node, open: false, close() { this.open = false; }, showModal() { this.open = true; }, focus() {},
+    closest: () => null, scrollIntoView() {}, querySelectorAll: () => [], querySelector: node, open: false, close() { this.open = false; }, showModal() { this.open = true; }, focus() { sandbox.document.activeElement = this; },
   });
   const $ = (id) => elements.get(id) ?? elements.set(id, node()).get(id);
   $("status-banner").hidden = true;
   const timers = [];
+  const tabs = ["arena", "lab", "journal"].map((view) => Object.assign(node(), { dataset: { view } }));
   const localStorage = { getItem: () => null, setItem() {} };
   const sandbox = {
     document: {
       hidden: false, readyState: "complete", getElementById: $, createElement: node, createElementNS: node,
-      createTextNode: node, querySelectorAll: () => [], addEventListener() {}, documentElement: node(), body: node(),
+      createTextNode: node, querySelectorAll: (query) => (query === ".nav-tab" ? tabs : []), addEventListener() {}, documentElement: node(), body: node(),
     },
     window: {
       location: { hash, pathname: "/", search: "" }, history: { replaceState() {} }, localStorage,
@@ -214,6 +215,8 @@ function openPage(fetch, deviceNow = Date.now, touch = false, hash = "") {
   vm.runInNewContext(fs.readFileSync(path.join(dashboardDir, "app.js"), "utf8"), sandbox);
   return {
     $,
+    view: (name) => tabs.find((tab) => tab.dataset.view === name).on.click(),
+    focused: () => sandbox.document.activeElement,
     tick: (every) => timers.forEach(([ms, handler]) => { if (ms === every) handler(); }),
     settle: () => new Promise((resolve) => setTimeout(resolve, 5)),
   };
@@ -735,6 +738,8 @@ test("dashboard keeps the current run apart from all runs and names what is miss
   assert.equal(runEnding(open).ended, "Not ended");
   assert.equal(runEnding(run(1)).why, "Stopped, reason not saved");
   assert.equal(runEnding(run(1, { end_reason: "daily_loss" })).why, "Daily loss limit reached");
+  // The run may have been reopened after the error and ended later, so the error is not called its end.
+  assert.equal(runEnding(run(1, { end_reason: "unavailable_evidence" })).why, "Error saved: Price data was missing");
   assert.equal(runEnding(run(1, { control_state: "unresolved" })).why, "Needs checking");
   assert.equal(runEnding(run(1, { error: "damaged" })).why, "Records cannot be read");
 
@@ -825,7 +830,12 @@ function twoStrategies(hash = "#journal") {
     if (url.includes("/history") && !options.signal) return Promise.resolve(reply(200, { run: {} }));
     if (url.includes("/history") || url.includes("/runs")) {
       asked.push(url);
-      return new Promise((resolve) => open.push({ url, resolve }));
+      const request = { url, gone: false };
+      options.signal?.addEventListener("abort", () => { request.gone = true; });
+      return new Promise((resolve) => open.push(Object.assign(request, { resolve })));
+    }
+    if (url === "/api/strategies/replay") {
+      return Promise.resolve(reply(200, { result: { report: { slug: "r", name: "Replayed", error: "made up" }, markets: [] }, recording: { path: "p" } }));
     }
     if (url !== "/api/status") return Promise.resolve(reply(200, { strategies: [], recordings: [] }));
     return Promise.resolve(reply(200, {
@@ -834,7 +844,9 @@ function twoStrategies(hash = "#journal") {
   }, () => now, false, hash);
   const { $, tick, settle } = page;
   const answer = async (part, status, body) => {
-    const at = open.findIndex((request) => request.url.endsWith(part));
+    // A request the page gave up on is answered only when no other is open: a late answer.
+    const live = open.findIndex((request) => request.url.endsWith(part) && !request.gone);
+    const at = live === -1 ? open.findIndex((request) => request.url.endsWith(part)) : live;
     assert.notEqual(at, -1, `nothing asked for ${part}; open: ${open.map((o) => o.url)}`);
     open.splice(at, 1)[0].resolve(reply(status, body));
     await settle();
@@ -848,9 +860,9 @@ function twoStrategies(hash = "#journal") {
     runs: Array.from({ length: from - to + 1 }, (_, i) => run(from - i, from - i === current ? { control_state: "active", ended_utc_ms: null } : {})),
   });
   return {
-    $, settle, asked, answer, markets, runs, scores,
+    $, settle, asked, answer, markets, runs, scores, view: page.view, focused: page.focused,
     poll: async (ms = 2000) => { now += ms; tick(2000); await settle(); },
-    waiting: (part) => open.filter((request) => request.url.endsWith(part)).length,
+    waiting: (part) => open.filter((request) => request.url.endsWith(part) && !request.gone).length,
     choose: async (slug) => { $("journal-strategy-select").on.change({ target: { value: slug } }); await settle(); },
     press: async (id) => { $(id).on.click(); await settle(); },
     openRun: async (id) => {
@@ -932,9 +944,12 @@ test("dashboard never shows one run's markets under another's name", async () =>
   await answer("a/history?run=8", 500, { error: "damaged" });
   assert.equal($("journal-run-title").textContent, "Markets in Run 8");
   assert.match(rows(), /could not be loaded/);
+  // The current run's own rows are still there, and are read again because the figures changed.
   await press("btn-current-run");
-  assert.equal(rows(), "Loading…");
-  await answer("a/history", 200, markets("a", 31, ["A-NOW"]));
+  assert.equal($("journal-run-title").textContent, "Markets in the Current Run");
+  assert.match(rows(), /^A-NOW /);
+  await answer("a/history", 200, markets("a", 31, ["A-NEXT"]));
+  assert.match(rows(), /^A-NEXT /);
 
   // A restart: the ended run's markets do not stand under the new current run.
   scores[0].run_id = "32";
@@ -1031,4 +1046,346 @@ test("dashboard labels the overview's result as the current run's", async () => 
   const { $, settle } = twoStrategies("");
   await settle();
   assert.equal($("kpi-settled-label").textContent, "Current Run");
+});
+
+test("dashboard keeps the warning on old figures until they are read again", async () => {
+  // With the press after the failed refresh, and with the press already waiting during it.
+  for (const waiting of [false, true]) {
+    const { $, settle, answer, runs, scores, poll, press, asked } = twoStrategies();
+    const note = () => $("record-note").textContent;
+    await settle();
+    await answer("a/runs", 200, runs(31, 7, "7"));
+    scores[0].settled_net_usd = "9.00";
+    await poll();
+    if (waiting) await press("btn-more-runs");
+    await answer("a/runs", 500, { error: "broken" });
+    assert.match(note(), /may be old: broken/);
+    if (!waiting) await press("btn-more-runs");
+    else await poll(31000);
+    assert.equal(asked.at(-1), "/api/strategies/a/runs", "the old figures are read again before earlier runs");
+    assert.match(note(), /may be old/);
+    const fresh = runs(31, 7, "7");
+    fresh.runs[0].settled_net_usd = "9.00";
+    await answer("a/runs", 200, fresh);
+    assert.doesNotMatch(note(), /may be old/);
+    assert.match(shownText($("record-tbody")), /Current run run 31 \+\$9\.00/);
+    await answer("a/runs?before=7", 500, { error: "broken" });
+    assert.match(note(), /^Earlier runs could not be loaded: broken/, "the figures shown are not old");
+    await poll(31000);
+    await answer("a/runs?before=7", 200, runs(6, 1, null, 31));
+    assert.match(note(), /^Settled trades only/);
+  }
+});
+
+test("dashboard's chart loads after a past run and a replay, and retries after one", async () => {
+  const { $, settle, answer, markets, runs, poll, openRun, press, view } = twoStrategies();
+  const chart = () => shownText($("overview-chart-wrap"));
+  const replay = async () => { view("lab"); $("inspector-json").value = "{}"; await press("btn-replay"); };
+  const settled = (names) => {
+    const page = markets("a", 31, names);
+    for (const row of page.markets) row.settled_net = "100000000";
+    return page;
+  };
+  await settle();
+  await answer("a/runs", 200, runs(31, 1, null));
+  await openRun(9);
+  await replay();
+  assert.equal($("journal-run-title").textContent, "Markets in This Replay");
+  view("arena");
+  await poll();
+  await answer("a/history", 200, settled(["A-NOW"]));
+  assert.match(chart(), /A-NOW/);
+
+  // A load that failed before the replay is tried again on the overview.
+  const other = twoStrategies("");
+  await other.settle();
+  await other.answer("a/history", 500, {});
+  assert.match(shownText(other.$("overview-chart-wrap")), /could not be loaded/);
+  assert.equal(other.$("status-banner").hidden, false);
+  other.$("btn-dismiss-banner").on.click();
+  await other.poll(31000);
+  await other.answer("a/history", 500, {});
+  assert.ok(other.$("status-banner").hidden, "a failed retry brings the closed message back");
+  other.view("lab");
+  other.$("inspector-json").value = "{}";
+  await other.press("btn-replay");
+  other.view("arena");
+  await other.poll(31000);
+  await other.answer("a/history", 200, markets("a", 31, []));
+  assert.match(shownText(other.$("overview-chart-wrap")), /No finished trades yet/);
+});
+
+test("dashboard loses neither a Refresh nor a Load Earlier press, in any order", async () => {
+  const { $, settle, answer, markets, runs, press, waiting } = twoStrategies();
+  await settle();
+  await answer("a/runs", 200, runs(31, 1, null));
+  await answer("a/history", 200, markets("a", 31, ["M3"], "3"));
+  await press("btn-refresh");
+  await press("btn-load-more");
+  await press("btn-refresh");
+  assert.equal(waiting("a/history"), 1, "the second Refresh replaces the first");
+  await answer("a/history", 200, markets("a", 31, ["M4", "M3"], "3"));
+  await answer("a/history?before=3", 200, markets("a", 31, ["M3", "M2"], "2"));
+  assert.match(shownText($("journal-tbody")), /M4.*M3.*M2/);
+  assert.equal(shownText($("journal-tbody")).match(/M3/g).length, 1, "a market was doubled");
+  assert.equal(waiting("a/history?before=2"), 0, "one press loads one page");
+});
+
+test("dashboard gives up on a request that is never answered, and Refresh frees it at once", async () => {
+  const { $, settle, answer, markets, runs, scores, poll, press, waiting, asked } = twoStrategies();
+  await settle();
+  await answer("a/history", 200, markets("a", 31, []));
+  await answer("a/runs", 200, runs(31, 1, null));
+  for (let change = 2; change < 25; change += 1) {
+    scores[0].settled_net_usd = `${change}.00`;
+    await poll();
+  }
+  assert.equal(waiting("a/runs"), 1, "changes piled up requests");
+  await press("btn-refresh");
+  assert.equal(waiting("a/runs"), 1);
+  assert.equal(asked.filter((url) => url.endsWith("/runs")).length, 3, "Refresh asked nothing new");
+  await poll(61000);
+  assert.match($("record-note").textContent, /may be old: no answer within a minute/);
+  await poll(31000);
+  await answer("a/runs", 200, runs(31, 1, null));
+  assert.match($("record-note").textContent, /^Settled trades only/);
+});
+
+test("dashboard's list never marks an ended run as the current one", async () => {
+  const { $, settle, answer, markets, runs, scores, poll } = twoStrategies();
+  const row = (i) => $("runs-tbody").children[i];
+  await settle();
+  await answer("a/history", 200, markets("a", 31, []));
+  await answer("a/runs", 200, runs(31, 30, null));
+  assert.match(shownText(row(0)), /^Run 31, current/);
+  assert.deepEqual([row(0).dataset.selected, row(1).dataset.selected], ["true", "false"]);
+  scores[0].run_id = "32";
+  await poll();
+  for (const status of [null, 500]) {
+    if (status) await answer("a/runs", status, { error: "broken" });
+    assert.match(shownText(row(0)), /^Run 31 /);
+    assert.equal(row(0).dataset.selected, "false");
+    assert.match(shownText($("record-tbody")), /^Previous run run 31 .* All runs 31 runs, the previous one included/);
+  }
+});
+
+test("dashboard's run buttons: focus goes on after the last page, and a damaged run cannot be opened", async () => {
+  const { $, settle, answer, runs, press, focused, waiting } = twoStrategies();
+  const button = (i) => $("runs-tbody").children[i].children.at(-1).children[0];
+  await settle();
+  const page = runs(31, 7, "7");
+  page.runs[1].error = "damaged";
+  await answer("a/runs", 200, page);
+  assert.deepEqual([button(0).disabled, button(1).disabled], [false, true]);
+  $("btn-more-runs").focus();
+  await press("btn-more-runs");
+  await press("btn-more-runs");
+  assert.equal(waiting("a/runs?before=7"), 1, "one press at a time");
+  await answer("a/runs?before=7", 200, runs(6, 1, null, 31));
+  assert.ok($("btn-more-runs").hidden && focused() === button(25));
+
+  const none = twoStrategies();
+  await none.settle();
+  await none.answer("a/runs", 200, { all_time: allTime({ runs: 0 }), current_run_id: null, runs: [], next_cursor: null });
+  assert.match(shownText(none.$("runs-tbody")), /^No runs recorded yet\.$/);
+});
+
+// A made-up server and reader for the random test below. A market is named strategy|run|number, the
+// newest having the highest number, which is also the figure in the status answer.
+function randomPage(seed) {
+  let random = seed;
+  const below = (n) => {
+    random = (Math.imul(random, 1103515245) + 12345) >>> 0;
+    return (random >>> 8) % n;
+  };
+  const truth = { a: { run: 30, n: 2 }, b: { run: 40, n: 3 } };
+  let seen = null; // the last status answer the page got
+  let now = 1e12;
+  const open = [];
+  const history = (slug, id, before) => {
+    const last = id === truth[slug].run ? truth[slug].n : 6;
+    const from = before ? before - 1 : last;
+    const ids = Array.from({ length: Math.min(from, 3) }, (_, i) => from - i);
+    return {
+      slug, name: `Strategy ${slug}`, mode: "paper", run: { run_id: String(id) }, next_cursor: from > 3 ? String(from - 2) : null,
+      markets: ids.map((n) => ({ paper_market_id: n, source_market_id: `${slug}|${id}|${n}`, reason: "x", settled_net: "100000000", open_utc_ms: n })),
+    };
+  };
+  const list = (slug, before) => {
+    const { run: current, n } = truth[slug];
+    const from = before ? before - 1 : current;
+    const ids = Array.from({ length: Math.min(from, 25) }, (_, i) => from - i);
+    return {
+      all_time: allTime({ runs: current, settled_net_usd: `${1000 + n}.00` }), current_run_id: String(current),
+      next_cursor: from > 25 ? String(from - 24) : null,
+      runs: ids.map((id) => run(id, { strategy_version_id: slug, settled_net_usd: `${id === current ? n : 6}.00`, control_state: id === current ? "active" : "stopped" })),
+    };
+  };
+  const page = openPage((url, options = {}) => {
+    if (url === "/api/status") {
+      seen = structuredClone(truth);
+      return Promise.resolve(reply(200, {
+        mode: "paper", runtime_state: "live_arena", sources: {}, controls: {},
+        scorecard: { strategies: ["a", "b"].map((slug) => ({ slug, name: `Strategy ${slug}`, run_id: String(truth[slug].run), control_state: "active", settled_net_usd: `${truth[slug].n}.00` })) },
+      }));
+    }
+    if (url === "/api/strategies/replay") {
+      const markets = [{ paper_market_id: 1, source_market_id: "replay|0|1", reason: "x" }];
+      return Promise.resolve(reply(200, { result: { report: { slug: "r", name: "Replayed", error: "made up" }, markets }, recording: { path: "p" } }));
+    }
+    const [, slug, what, query] = /strategies\/([ab])\/(runs|history)\??(.*)$/.exec(url) || [];
+    if (!slug) return Promise.resolve(reply(200, { strategies: [], recordings: [] }));
+    if (what === "history" && !options.signal) return Promise.resolve(reply(200, { run: {} }));
+    const asked = new URLSearchParams(query);
+    const id = Number(asked.get("run")) || truth[slug].run;
+    const body = what === "runs" ? list(slug, Number(asked.get("before"))) : history(slug, id, Number(asked.get("before")));
+    return new Promise((resolve, reject) => {
+      const request = { what, slug, past: asked.get("run"), body, resolve, gone: false };
+      open.push(request);
+      // A browser fails an aborted request at once, but an answer already on its way can still come.
+      if (options.signal) options.signal.addEventListener("abort", () => {
+        request.gone = true;
+        if (below(2)) reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+      });
+    });
+  }, () => now, false, ["", "#journal"][below(2)]);
+  const { $ } = page;
+  const settle = async () => { for (let i = 0; i < 6; i += 1) await new Promise(setImmediate); };
+  const user = { view: "arena", slug: "a", past: null, replay: false };
+  const answer = (at, status) => {
+    const [request] = open.splice(at, 1);
+    request.resolve(status === 200 ? reply(200, request.body) : reply(status, { error: "broken" }));
+  };
+  const poll = (ms) => { now += ms; page.tick(2000); };
+  const go = (view) => {
+    page.view(view);
+    user.view = view;
+    if (view === "arena") user.past = null;
+  };
+  const choose = (slug) => {
+    $("journal-strategy-select").on.change({ target: { value: slug } });
+    Object.assign(user, { slug, past: null, replay: false });
+  };
+  const steps = {
+    poll: () => poll(2000),
+    wait: () => poll([10000, 31000, 61000][below(3)]),
+    trade: () => { truth[["a", "b"][below(2)]].n += 1; poll(2000); },
+    restart: () => { const own = truth[["a", "b"][below(2)]]; own.run += 1; own.n = 1; if (below(2)) poll(2000); },
+    answer: () => { if (open.length) answer(below(open.length), 200); },
+    fail: () => { if (open.length) answer(below(open.length), 500); },
+    choose: () => choose(["a", "b"][below(2)]),
+    view: () => go(["arena", "lab", "journal"][below(3)]),
+    refresh: () => $("btn-refresh").on.click(),
+    moreRuns: () => { if (user.view === "journal" && !user.replay && !$("btn-more-runs").hidden) $("btn-more-runs").on.click(); },
+    moreMarkets: () => { if (user.view === "journal" && !$("btn-load-more").hidden) $("btn-load-more").on.click(); },
+    openRun: () => {
+      const rows = $("runs-tbody").children.filter((tr) => /^Run/.test(shownText(tr)));
+      if (user.view !== "journal" || user.replay || !rows.length) return;
+      const row = rows[below(Math.min(rows.length, 3))];
+      const [, id, marked] = /^Run (\d+)(, current)?/.exec(shownText(row));
+      row.children.at(-1).children[0].on.click();
+      user.past = marked ? null : id;
+    },
+    currentRun: () => { if (user.view === "journal" && !$("btn-current-run").hidden) { $("btn-current-run").on.click(); user.past = null; } },
+    replay: () => {
+      if (user.view !== "lab") return;
+      $("inspector-json").value = "{}";
+      $("btn-replay").on.click();
+      Object.assign(user, { past: null, replay: true });
+    },
+  };
+
+  // What must hold after every step. `rested`: everything was answered and had time to be retried.
+  const check = (rested) => {
+    const known = seen[user.slug];
+    const live = open.filter((request) => !request.gone);
+    const loads = (what, past = null) => live.some((request) => request.what === what && request.slug === user.slug && request.past === past);
+    assert.ok(live.length <= 3, `${live.length} requests open`);
+    // `text` shows the markets of `run` (null: the current one), `warning` stands beside them.
+    const markets = (text, warning, past, name) => {
+      if (/Loading|Not loaded/.test(text)) assert.ok(loads("history", past), `${name} says "${text}" and nothing is asked`);
+      const shown = [...text.matchAll(/([ab]|replay)\|(\d+)\|(\d+)/g)].map(([, slug, id, n]) => ({ slug, id: Number(id), n: Number(n) }));
+      const newest = Math.max(0, ...shown.map((row) => row.n));
+      for (const row of shown) {
+        assert.equal(row.slug, user.slug, `${name} shows another strategy`);
+        assert.ok(past ? row.id === Number(past) : row.id >= known.run, `${name} shows run ${row.id}`);
+        assert.equal(row.id, shown[0].id, `${name} mixes runs`);
+      }
+      assert.equal(new Set(shown.map((row) => row.n)).size, shown.length, `${name} doubles a market`);
+      if (shown.length) assert.equal(newest - shown.length + 1, Math.min(...shown.map((row) => row.n)), `${name} misses a market`);
+      if (past) return assert.ok(!rested || shown.length, `${name} never came`);
+      const old = shown.length && shown[0].id === known.run && newest < known.n;
+      if (old && !loads("history")) assert.match(warning, /may be old/, `${name} is old without a warning`);
+      if (rested) assert.deepEqual([shown[0]?.id, newest, /could not|old/.test(warning)], [known.run, known.n, false], `${name} never caught up`);
+    };
+    if (user.view === "arena") {
+      assert.equal($("overview-chart-title").textContent, `Profit Over Time: Strategy ${user.slug}`);
+      markets(shownText($("overview-chart-wrap")), $("overview-chart-meta").textContent, null, "chart");
+    }
+    if (user.view !== "journal") return;
+    const title = $("journal-run-title").textContent;
+    assert.equal(title, user.replay ? "Markets in This Replay" : user.past ? `Markets in Run ${user.past}` : "Markets in the Current Run");
+    if (user.replay) return assert.match(shownText($("journal-tbody")), /^replay\|0\|1 /);
+    assert.match($("journal-subtitle").textContent, new RegExp(`^Strategy ${user.slug}`));
+    markets(shownText($("journal-tbody")), $("journal-subtitle").textContent, user.past, "journal");
+
+    const note = $("record-note").textContent;
+    const rows = $("runs-tbody").children.map(shownText).filter((text) => /^Run/.test(text));
+    if (/Loading|Not loaded/.test(note)) assert.ok(loads("runs"), `runs say "${note}" and nothing is asked`);
+    if (!rows.length) return assert.ok(!rested, "runs never came");
+    assert.doesNotMatch(note, /Loading|No runs/);
+    const ids = rows.map((text) => Number(/^Run (\d+)/.exec(text)[1]));
+    assert.deepEqual(ids, ids.map((_, i) => ids[0] - i), "a run is missing, doubled or out of order");
+    for (const text of rows) assert.match(text, new RegExp(`strategy version ${user.slug}`));
+    const record = shownText($("record-tbody"));
+    const [, label, id, own, all] = /^(\w+) run run (\d+) \+\$(\d+)\.00.*\+\$1,?0*(\d+)\.00/.exec(record);
+    assert.equal(own, all, "the current run and the total are of different times");
+    assert.equal(label, Number(id) < known.run ? "Previous" : "Current");
+    rows.forEach((text, i) => assert.equal(/^Run \d+, current/.test(text), ids[i] >= Math.max(known.run, ids[0]), `${text} beside run ${known.run}`));
+    const old = Number(id) < known.run || (Number(id) === known.run && Number(own) < known.n);
+    if (old && !loads("runs")) assert.match(note, /may be old/, "the runs are old without a warning");
+    if (rested) {
+      assert.ok(!old, "the runs never caught up");
+      assert.match(note, /^Settled trades only/);
+    }
+  };
+  const names = Object.keys(steps).flatMap((name) => Array(({ answer: 5, trade: 3, fail: 2, poll: 2, view: 2 })[name] || 1).fill(name));
+  return {
+    done: [],
+    async start() { await settle(); if ($("view-arena").hidden) user.view = "journal"; },
+    async step() {
+      const name = names[below(names.length)];
+      this.done.push(name);
+      steps[name]();
+      await settle();
+      if (seen) check(false);
+    },
+    // Nothing more happens, every request is answered: all there is to show must be shown.
+    async rest() {
+      this.done.push("rest");
+      for (let i = 0; i < 6; i += 1) {
+        poll([2000, 31000][i % 2]);
+        await settle();
+        while (open.length) { answer(0, 200); await settle(); }
+      }
+      check(true);
+    },
+  };
+}
+
+test("dashboard stays right in any order of answers, failures, choices, restarts and presses", async () => {
+  const failures = [];
+  for (let seed = 1; seed <= (Number(process.env.DASHBOARD_SEEDS) || 60); seed += 1) {
+    const page = randomPage(seed);
+    try {
+      await page.start();
+      for (let round = 0; round < 6; round += 1) {
+        for (let i = 0; i < 30; i += 1) await page.step();
+        await page.rest();
+      }
+    } catch (error) {
+      failures.push(`seed ${seed}, after ${page.done.slice(-12).join(", ")}: ${error.message.split("\n")[0]}`);
+    }
+  }
+  assert.deepEqual(failures, []);
 });

@@ -1859,6 +1859,12 @@ impl SourceView {
         paper.reader = Arc::downgrade(&reader);
         Ok(reader)
     }
+    /// Marks `provider` failed as its connection does, before the worker hears of it.
+    #[cfg(test)]
+    pub fn fail_provider(&self, provider: Provider) {
+        let mut paper = self.paper.lock().unwrap();
+        paper.lose_provider(provider, "stream", Failure::Transport);
+    }
     #[cfg(test)]
     pub fn during_next_read(&self, event: impl FnOnce() + Send + 'static) {
         self.paper.lock().unwrap().during_read = Some(Box::new(event));

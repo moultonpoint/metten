@@ -5156,6 +5156,8 @@ struct Trouble {
     list_unreadable: bool,
     /// Market reads get no answer.
     reads_hang: bool,
+    /// One lifecycle message, about another market, never arrives.
+    lifecycle_gap: bool,
 }
 const INDEX: &str = "cfbenchmarks_value";
 const TRADES: &str = "trade";
@@ -5274,7 +5276,7 @@ impl Exchange {
         asked.lock().unwrap().push("connected".into());
         let mut tick = tokio::time::interval(Duration::from_millis(200));
         let (mut open, mut seq) = ([false; 5], [0_u64; 5]);
-        let (mut refusals, mut rose) = (Vec::new(), false);
+        let (mut refusals, mut rose, mut skipped) = (Vec::new(), false, false);
         let mut quoted = String::from("KXBTC15M-0");
         loop {
             let mut frames = Vec::new();
@@ -5293,6 +5295,11 @@ impl Exchange {
                             for (side, price, change) in [("no", "0.64", "-1"), ("no", "0.30", "1"), ("yes", "0.60", "1")] {
                                 frames.push(format!(r#"{{"type":"orderbook_delta","sid":1,"seq":{},"msg":{{"market_ticker":"KXBTC15M-0","side":"{side}","price_dollars":"{price}","delta_fp":"{change}"}}}}"#, next(1)));
                             }
+                        }
+                    }
+                    if open[4] && trouble.borrow().lifecycle_gap && !std::mem::replace(&mut skipped, true) {
+                        for seq in [1, 3] {
+                            frames.push(format!(r#"{{"type":"market_lifecycle_v2","sid":4,"seq":{seq},"msg":{{"market_ticker":"KXBTC15M-OTHER"}}}}"#));
                         }
                     }
                     if open[2] {
@@ -6362,6 +6369,41 @@ async fn a_closure_does_not_outlive_its_connection() {
     }
     let asked = exchange.asked.lock().unwrap().join(" ");
     assert_eq!(asked.matches("connected").count(), 2, "{asked}");
+    tokio::task::spawn_blocking(move || feed.shutdown().unwrap())
+        .await
+        .unwrap();
+}
+/// A lifecycle message Kalshi numbered but never delivered, through the real connection and worker:
+/// the book's counter moves more than the metadata's, which a notice never does, and the book comes
+/// back with a new snapshot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missed_lifecycle_message_never_looks_like_a_notice() {
+    use metten_engine::sources::Stream;
+    let exchange = Exchange::start(Trouble::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let feed = exchange.feed(dir.path());
+    connect(&feed, &[BOOK]);
+    let observe = feed.observe(Default::default());
+    let quoted = |f: &crate::paper::Frame| f.seeds.iter().any(|s| s.1 == Stream::Book as usize);
+    let asked = |what: &str| exchange.asked.lock().unwrap().iter().any(|a| a == what);
+    let last = std::cell::Cell::new([0; 6]);
+    let keep = |f: &crate::paper::Frame| last.set(f.epochs);
+    seen(&observe, |f| {
+        keep(f);
+        quoted(f) && asked("market_lifecycle_v2")
+    })
+    .await;
+    let before = last.get();
+    exchange.set(|t| t.lifecycle_gap = true);
+    let moved = |f: &crate::paper::Frame, s: Stream| f.epochs[s as usize] - before[s as usize];
+    seen(&observe, |f| moved(f, Stream::Metadata) > 0).await;
+    seen(&observe, |f| {
+        keep(f);
+        quoted(f)
+    })
+    .await;
+    let moved = |s: Stream| last.get()[s as usize] - before[s as usize];
+    assert!(moved(Stream::Book) > moved(Stream::Metadata));
     tokio::task::spawn_blocking(move || feed.shutdown().unwrap())
         .await
         .unwrap();

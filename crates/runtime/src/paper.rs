@@ -3894,18 +3894,23 @@ pub(crate) mod tests {
         assert_eq!(h.disconnects(), 1);
         assert_eq!(h.bought(0), ("10".into(), "1".into()));
     }
+    /// `yes_at_most_50` with market 0 listed, its YES ask at 40, and Kalshi's lifecycle channel.
+    fn one_market_with_lifecycle() -> Live {
+        let mut h = Live::new(Some(&yes_at_most_50()));
+        h.sources.list(&[0], None, 0);
+        h.sources.kalshi(
+            r#"{"type":"subscribed","msg":{"sid":4,"channel":"market_lifecycle_v2"}}"#,
+            0,
+        );
+        h.sources.book(0, (40, "100"), (70, "100"), 0);
+        h
+    }
     /// A missed book message just before an opening is no lifecycle notice: the read that crosses
     /// the opening reports it, once, and nothing is bought at the price from before it (issue #180).
     #[test]
     fn a_gap_just_before_an_opening_is_lost_in_the_crossing_read() {
         for notice in [false, true] {
-            let mut h = Live::new(Some(&yes_at_most_50()));
-            h.sources.list(&[0], None, 0);
-            h.sources.kalshi(
-                r#"{"type":"subscribed","msg":{"sid":4,"channel":"market_lifecycle_v2"}}"#,
-                0,
-            );
-            h.sources.book(0, (40, "100"), (70, "100"), 0);
+            let mut h = one_market_with_lifecycle();
             h.read(open(0) - 1000);
             h.sources.book_gap(0, open(0) - 50);
             if notice {
@@ -3947,6 +3952,89 @@ pub(crate) mod tests {
         assert_eq!(h.bought(0), ("10".into(), "1".into()));
         h.read(open(0) + 400);
         assert_eq!(h.disconnects(), 1);
+    }
+    /// A missed lifecycle message moves the same three counters as a notice, but says nothing of
+    /// what it was and leaves the book unread until a new snapshot: a gap, never a notice.
+    #[test]
+    fn a_missed_lifecycle_message_before_an_opening_is_lost_in_the_crossing_read() {
+        let mut h = one_market_with_lifecycle();
+        // Notices about a market this feed does not list change nothing.
+        h.sources.notice(9, 1, 0);
+        h.read(open(0) - 1000);
+        h.sources.notice(9, 3, open(0) - 60);
+        h.read(open(0) + 200);
+        assert_eq!(h.bought(0), ("0".into(), "0".into()));
+        assert_eq!(h.disconnects(), 1);
+        h.read(open(0) + 400);
+        assert_eq!(h.disconnects(), 1, "the one gap was reported again");
+    }
+    /// Kalshi's connection ends with no logged reason and a new one opens, all within the read that
+    /// crosses an opening: nothing is bought at the old connection's price.
+    #[test]
+    fn a_reconnect_inside_a_crossing_read_is_lost_in_it() {
+        let mut h = one_market_with_lifecycle();
+        h.read(open(0) - 1000);
+        h.sources.fences[0].revoke();
+        h.sources.worker.observe_stops(open(0) - 60).unwrap();
+        h.sources.kalshi_open(open(0) - 50);
+        h.read(open(0) + 200);
+        assert_eq!(h.bought(0), ("0".into(), "0".into()));
+        assert_eq!(h.disconnects(), 1);
+        h.read(open(0) + 400);
+        assert_eq!(h.disconnects(), 1, "the one loss was reported again");
+    }
+    /// Discovery finds another opening time for a listed market. Its book starts again, so the read
+    /// that crosses the old opening buys nothing at the price from before.
+    #[test]
+    fn a_market_replaced_before_its_opening_is_lost_in_the_crossing_read() {
+        let mut h = one_market_with_lifecycle();
+        h.read(open(0) - 1000);
+        let mut moved = descriptor(0);
+        moved.open_ms += 60_000;
+        moved.close_ms += 60_000;
+        let token = h.sources.worker.tokens()[source::Stream::Metadata as usize];
+        let at = open(0) - 60;
+        assert!(
+            h.sources
+                .worker
+                .install_markets(&[moved], token, at, |_| Ok(()))
+                .is_err()
+        );
+        h.read(open(0) + 200);
+        assert_eq!(h.bought(0), ("0".into(), "0".into()));
+        assert_eq!(h.disconnects(), 1);
+    }
+    /// A provider's failure is marked before the source worker revokes its view. A read in between
+    /// reports the loss and hands over none of that provider's prices, to buy or to sell at.
+    #[test]
+    fn a_failure_read_before_its_view_is_revoked_carries_no_old_price() {
+        for holding in [false, true] {
+            let mut h = if holding {
+                Live::new(Some(&with_a_stop_loss().replace(
+                    r#""id":"stop_loss","#,
+                    r#""id":"stop_loss","during":{"start_seconds":60,"end_seconds":900},"#,
+                )))
+            } else {
+                Live::new(Some(&yes_at_most_50_after_a_minute()))
+            };
+            h.sources.list(&[0], None, 0);
+            h.sources.book(0, (40, "100"), (61, "100"), 0);
+            h.read(open(0) - 1000);
+            h.read(open(0) + 200);
+            h.sources
+                .book(0, (40, "100"), (70, "100"), open(0) + 58_000);
+            h.read(open(0) + 59_000);
+            let view = h.sources.worker.snapshot(open(0) + 59_000).unwrap();
+            view.fail_provider(Provider::Kalshi);
+            h.read_with(open(0) + 60_100, |frame| {
+                let book = source::Stream::Book as usize;
+                assert!(frame.lost[book]);
+                assert!(frame.seeds.iter().all(|(_, stream, _)| *stream != book));
+            });
+            let receipt = h.receipt(0).unwrap();
+            assert!(receipt.exit.is_none(), "sold after the failure");
+            assert_eq!(h.bought(0).1, if holding { "1" } else { "0" });
+        }
     }
     /// A gap that lands inside a read belongs to the next one, whose view shows it: the old price
     /// is dropped there and buys nothing at the opening that follows (issue #180).
@@ -7325,6 +7413,54 @@ pub(crate) mod tests {
             ms(&first["go_utc_ms"]) + ms(&first["last_evaluated_through_ms"]),
             ms(&market["close_utc_ms"])
         );
+    }
+    /// A reopened run's first read is deferred, and Kalshi's book is lost before the second: the bid
+    /// queued before that gap never sells its holding.
+    #[test]
+    fn a_reopened_run_never_sells_at_a_bid_from_before_a_gap() {
+        let workspace = Workspace::new();
+        let (command, all) = (std::thread::current().id(), rolling(strategy::Side::Yes));
+        let state = Mutex::new((0, true));
+        let gap: Observe = Arc::new(move |wanted| {
+            let (begun, queued) = &mut *state.lock().unwrap();
+            // The command's thread makes each playback's first read; the second one reopens run 1.
+            if wanted == Some(&[]) && std::thread::current().id() == command {
+                *begun += 1;
+                if *begun == 2 {
+                    return Some(Frame {
+                        deferred: true,
+                        ..Frame::default()
+                    });
+                }
+            }
+            let mut frame = all(wanted)?;
+            if *begun == 2 && wanted.is_some() {
+                let book = source::Stream::Book as usize;
+                frame.epochs[book] += 1;
+                frame.seeds.retain(|(_, stream, _)| *stream != book);
+                if !std::mem::take(queued) {
+                    frame.changes.retain(|(_, stream, _)| *stream != book);
+                }
+            }
+            Some(frame)
+        });
+        let (engine, observe) = losing(&workspace.0, 1, true, gap);
+        let (outcome, _, _) = headless(
+            &engine,
+            &workspace.0,
+            [&with_a_stop_loss(), RUN_SETTINGS],
+            observe,
+            |_| Ok(()),
+            None,
+            0,
+            |s| s["run"]["run_id"] == "2",
+        );
+        let report = outcome.unwrap();
+        let (_, market) = markets(&report)
+            .into_iter()
+            .find(|(id, _)| id == "1")
+            .unwrap();
+        assert!(market.get("exit").is_none(), "{market}");
     }
     /// A run that ends on a feed failure and then settles past its daily profit target, with
     /// `resume_next_day` true, restarts the same UTC day still stopped for that day, with the

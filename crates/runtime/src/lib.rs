@@ -414,6 +414,9 @@ impl ContainerSession {
             .observe = Some(match self.sink.clone() {
             Some(sink) => Arc::new(move |wanted| {
                 let frame = base_observe(wanted);
+                if let Some(reader) = frame.as_ref().and_then(|f| f.reader.as_ref()) {
+                    reader.recorded();
+                }
                 if wanted.is_some()
                     && let Some(ref f) = frame
                     && !f.deferred

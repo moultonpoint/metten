@@ -64,6 +64,7 @@ struct HubState {
 /// Fans out a single upstream `Observe` source to multiple independent paper runners.
 pub struct FeedHub {
     upstream: Observe,
+    /// What the strategies read; with a frame sink the hub reads every stream.
     read_streams: [bool; 6],
     state: Mutex<HubState>,
     hub_wake: Arc<IntakeWake>,
@@ -224,15 +225,13 @@ impl FeedHub {
                 if let Some(w) = frame.wake.take() {
                     wake = Some(w);
                 }
-                if let Some(ref reader) = frame.reader {
-                    reader.reads(self.read_streams);
-                }
                 // The payload carries no claim on the source owner's memory or subscription.
                 let (reader, charge) = (frame.reader.take(), frame.charge.take());
                 let payload = Arc::new(frame);
                 let sink = {
                     let mut state = self.state.lock().unwrap();
                     if let Some(reader) = reader {
+                        reader.shared(self.read_streams, state.frame_sink.is_some());
                         state.reader = Some(reader);
                     }
                     if !payload.deferred {
@@ -908,7 +907,7 @@ fn run_arena_inner(
     // One hub per series: its frames reach only the strategies trading that series.
     let mut hubs = BTreeMap::new();
     for series in series_of(&entries) {
-        let mut union_streams = [frame_sink.is_some(); 6];
+        let mut union_streams = [false; 6];
         for entry in entries.iter().filter(|e| e.series == series) {
             for (read, needed) in union_streams.iter_mut().zip(entry.streams) {
                 *read |= needed;

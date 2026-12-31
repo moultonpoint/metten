@@ -58,8 +58,9 @@ pub struct SourceWorker {
 }
 /// Accepted changes a stream may hold for the observed paper run between its reads.
 const PAPER_CHANGES: usize = 128;
-/// Kalshi trades' own limit, one record per trade: 2.4 times the largest burst measured between
-/// two reads, 213 trades in 40 ms (issue #99, fourth live run).
+/// The limit of Kalshi trades and of Kraken, one record per trade: 2.4 times the largest burst
+/// measured between two reads, 213 Kalshi trades in 40 ms (issue #99, fourth live run). Kraken's
+/// largest was 180 in 58 ms (issue #177).
 const PAPER_TRADE_CHANGES: usize = 512;
 /// The order book's own limit. A full queue is a feed loss, so it holds the 10-second dead-reader
 /// window at 330 changes a second, the top of the observed all-source average (issue #99).
@@ -78,11 +79,11 @@ const PAPER_READER: Duration = Duration::from_secs(10);
 /// Quiet book receipts keep one timestamp per millisecond, separately from quote changes.
 const PAPER_BOOK_RECEIPTS: usize = PAPER_READER.as_millis() as usize + 1;
 /// Quiet receipts allow growth of both their timestamps and the confirmations built from them.
-/// About 7.4 MiB in all (the 512-trade queue adds 0.75 MiB); a read briefly holds two, 14.9 MiB of
+/// About 8.2 MiB in all (each 512-trade queue adds 0.75 MiB); a read briefly holds two, 16.4 MiB of
 /// the adapters' 64 MiB. With three sockets and their readers, both books, decoder scratch,
-/// discovery and views, every bounded charge at once is 46.4 MiB; eight full raw slots on top (54.4
-/// MiB) now fit.
-const PAPER_QUEUE_BYTES: usize = (4 * PAPER_CHANGES + PAPER_TRADE_CHANGES) * PAPER_CHANGE_BYTES
+/// discovery and views, every bounded charge at once is 47.9 MiB; eight full raw slots on top (55.9
+/// MiB) still fit.
+const PAPER_QUEUE_BYTES: usize = (3 * PAPER_CHANGES + 2 * PAPER_TRADE_CHANGES) * PAPER_CHANGE_BYTES
     + PAPER_BOOK_CHANGES * PAPER_BOOK_CHANGE_BYTES
     + 64 * PAPER_BOOK_RECEIPTS;
 /// What an observed paper run reads beside the published view, under one lock with the worker.
@@ -111,7 +112,7 @@ pub struct Paper {
     heard: [Option<u64>; 6],
     /// Every accepted change since the last read, oldest first, with its receipt (worker ms); at
     /// most `PAPER_CHANGES` per stream (`PAPER_BOOK_CHANGES` for the order book and
-    /// `PAPER_TRADE_CHANGES` for Kalshi trades).
+    /// `PAPER_TRADE_CHANGES` for Kalshi trades and Kraken).
     changes: Vec<(u64, usize, Vec<crate::paper::FrameValue>)>,
     counts: [usize; 6],
     /// Per stream, the records refused since the last read; the next read logs the loss with them.
@@ -121,6 +122,11 @@ pub struct Paper {
     lost: [bool; 6],
     /// Streams the reader's rules do not read: their changes are not queued for it.
     unread: [bool; 6],
+    /// Who reads, for the loss lines: the streams a strategy uses, and whether the frames are also
+    /// recorded.
+    strategy: [bool; 6],
+    recorder: bool,
+    series: &'static str,
     /// View fences for rollovers or scoped absence, without a lost paper stream.
     view_revocations: [u64; 6],
     /// The stream counters the last read that took changes reported.
@@ -166,6 +172,25 @@ impl PaperReader {
             && paper.reader_id == self.id
         {
             paper.unread = streams.map(|read| !read);
+            paper.strategy = streams;
+        }
+    }
+    /// A shared reader: strategies use `strategies`, and with `recorder` every stream is recorded.
+    pub fn shared(&self, strategies: [bool; 6], recorder: bool) {
+        if let Ok(mut paper) = self.paper.lock()
+            && paper.reader_id == self.id
+        {
+            paper.unread = strategies.map(|read| !read && !recorder);
+            paper.strategy = strategies;
+            paper.recorder = recorder;
+        }
+    }
+    /// What this one run reads is also recorded.
+    pub fn recorded(&self) {
+        if let Ok(mut paper) = self.paper.lock()
+            && paper.reader_id == self.id
+        {
+            paper.recorder = true;
         }
     }
 }
@@ -215,7 +240,26 @@ impl Paper {
         self.clear_changes();
         self.lost = [false; 6];
         self.unread = [false; 6];
+        self.strategy = [false; 6];
+        self.recorder = false;
         self.read_epochs = None;
+    }
+    /// Who loses what these streams carried.
+    fn readers(&self, streams: &[metten_engine::sources::Stream]) -> &'static str {
+        let any = |used: &dyn Fn(usize) -> bool| streams.iter().any(|s| used(*s as usize));
+        match (
+            any(&|s| self.strategy[s]),
+            self.recorder && any(&|s| !self.unread[s]),
+        ) {
+            (true, true) => "strategy and recorder",
+            (true, false) => "strategy",
+            (false, true) => "recorder",
+            (false, false) => "no reader",
+        }
+    }
+    /// Logs one loss of `streams`, naming the series and who was reading them.
+    fn log_loss(&self, streams: &[metten_engine::sources::Stream], why: std::fmt::Arguments) {
+        print_loss(self.series, self.readers(streams), why);
     }
     /// Kalshi's outage, for a view that shows it disconnected. A lost connection on which Kalshi
     /// refused something is no outage until a new one fails: replacing it is part of the refusal.
@@ -295,7 +339,7 @@ impl Paper {
         if streams.iter().any(|s| !self.lost[*s as usize]) {
             #[cfg(test)]
             self.logged.push(why.to_string());
-            print_loss(why);
+            self.log_loss(streams, why);
         }
         for s in streams {
             self.lost[*s as usize] = true;
@@ -309,7 +353,7 @@ impl Paper {
     ) {
         #[cfg(test)]
         self.logged.push(why.to_string());
-        print_loss(why);
+        self.log_loss(streams, why);
         for s in streams {
             self.lost[*s as usize] = true;
         }
@@ -344,7 +388,9 @@ impl Paper {
         }
         let limit = match metten_engine::sources::STREAMS[stream] {
             metten_engine::sources::Stream::Book => PAPER_BOOK_CHANGES,
-            metten_engine::sources::Stream::Trades => PAPER_TRADE_CHANGES,
+            metten_engine::sources::Stream::Trades | metten_engine::sources::Stream::Kraken => {
+                PAPER_TRADE_CHANGES
+            }
             _ => PAPER_CHANGES,
         };
         if self.counts[stream] == limit {
@@ -375,6 +421,7 @@ impl SourceWorker {
         let view = state.snapshot(0).map_err(|_| Failure::InvalidRequest)?;
         let requirements = state.requirements().into();
         let asset = state.series().asset;
+        let series = state.series().ticker;
         let tickers = view
             .markets
             .iter()
@@ -413,7 +460,10 @@ impl SourceWorker {
             sids: [None; 6],
             #[cfg(test)]
             lease: None,
-            paper: Arc::default(),
+            paper: Arc::new(std::sync::Mutex::new(Paper {
+                series,
+                ..Paper::default()
+            })),
         })
     }
     /// A frame accepted by transport now and still decoding, until the returned value drops.
@@ -461,12 +511,11 @@ impl SourceWorker {
                 .snapshot(at)
                 .map_err(|_| Failure::InvalidRequest)?,
             fences: self.links.clone(),
-            paper_view_revocations: {
+            paper: {
                 let mut paper = self.paper.lock().map_err(|_| Failure::Stopped)?;
                 paper.epoch_utc_ms = Some(self.epoch_utc_ms);
-                paper.view_revocations
+                self.paper.clone()
             },
-            paper: self.paper.clone(),
             memory: self.memory.clone(),
             epoch: self.epoch,
             epochs: self.gates.each_ref().map(|g| g.load(Ordering::SeqCst)),
@@ -1248,7 +1297,6 @@ pub struct SourceView {
     epochs: [u64; 6],
     gates: [Arc<AtomicU64>; 6],
     paper: Arc<std::sync::Mutex<Paper>>,
-    paper_view_revocations: [u64; 6],
     memory: memory::Memory,
     #[cfg_attr(test, allow(dead_code))]
     epoch: Instant,
@@ -1866,22 +1914,21 @@ impl SourceView {
         let snapshot = match self.snapshot() {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                // View-only fences preserve queued paper changes until the next publication.
-                let view_only = self.schedule.borrow().is_none()
-                    && !self.worker_signal.as_ref().is_some_and(|s| *s.borrow())
-                    && self.fences.iter().flatten().all(|(f, g)| f.current(*g))
-                    && self.gates.iter().enumerate().all(|(i, gate)| {
-                        gate.load(Ordering::SeqCst).checked_sub(self.epochs[i])
-                            == paper.view_revocations[i].checked_sub(self.paper_view_revocations[i])
-                    });
-                if view_only {
-                    return deferred(&mut paper);
-                }
-                if !view_only {
+                // A stopped owner never publishes again: that loses every stream.
+                if self.worker_signal.as_ref().is_some_and(|s| *s.borrow())
+                    || self
+                        .gates
+                        .iter()
+                        .any(|gate| gate.load(Ordering::SeqCst) == u64::MAX)
+                {
                     paper.clear_changes();
                     paper.lose_all("source owner failed");
+                    return Err(error);
                 }
-                return Err(error);
+                // Otherwise the owner revoked a view it has yet to replace. Take nothing and keep
+                // the queue: the next view's connections and stream counters, with the losses
+                // already marked, name exactly the streams that were lost (issue #177).
+                return deferred(&mut paper);
             }
         };
         // Never pass a frame accepted by transport but still awaiting its decoding slot.
@@ -2027,14 +2074,17 @@ impl SourceView {
         let previous = std::mem::replace(&mut paper.listening, next);
         for stream in (0..6).filter(|&s| paper.refused[s] > 0) {
             // Each record is one change or one confirmation; the count is the whole burst.
-            print_loss(format_args!(
-                "{:?} queue full: {} records in {} ms since the last read",
-                STREAMS[stream],
-                paper.counts[stream] + paper.refused[stream],
-                previous
-                    .as_ref()
-                    .map_or(0, |(_, read)| read.elapsed().as_millis())
-            ));
+            paper.log_loss(
+                &[STREAMS[stream]],
+                format_args!(
+                    "{:?} queue full: {} records in {} ms since the last read",
+                    STREAMS[stream],
+                    paper.counts[stream] + paper.refused[stream],
+                    previous
+                        .as_ref()
+                        .map_or(0, |(_, read)| read.elapsed().as_millis())
+                ),
+            );
         }
         paper.refused = [0; 6];
         frame.charge = previous.map(|(charge, _)| charge);
@@ -3374,8 +3424,13 @@ impl Coordinator {
                     Ok(connection) => connection,
                     Err(error) => {
                         use metten_engine::sources::Connection;
-                        if error != Failure::Stopped {
-                            print_loss(format_args!("{provider:?} connect failed: {error:?}"));
+                        if error != Failure::Stopped
+                            && let Ok(paper) = paper.lock()
+                        {
+                            paper.log_loss(
+                                provider_streams(provider),
+                                format_args!("{provider:?} connect failed: {error:?}"),
+                            );
                         }
                         match error {
                             // The deadline can pass between tries, which says nothing new.
@@ -4155,12 +4210,15 @@ pub(super) fn utc_text(ms: i64) -> String {
         ms % 1000
     )
 }
-/// Prints one feed loss, stamped with the UTC time it was found.
-pub fn print_loss(what: std::fmt::Arguments) {
+/// Prints one feed loss: when it was found (UTC), in which series and who was reading.
+pub fn print_loss(series: &str, readers: &str, what: std::fmt::Arguments) {
     use std::io::Write;
     let at = utc_now_ms().map_or_else(|_| "an unknown time".into(), utc_text);
     // Runs under the lock every feed read shares: a closed stderr must not panic it.
-    let _ = writeln!(std::io::stderr(), "paper feed lost at {at}: {what}");
+    let _ = writeln!(
+        std::io::stderr(),
+        "paper feed lost at {at}: {series} ({readers}): {what}"
+    );
 }
 fn utc_now_ms() -> Result<i64, Failure> {
     i64::try_from(
@@ -4246,6 +4304,52 @@ mod tests {
         let read = worker.snapshot(2).unwrap().paper_frame(Some(&[])).unwrap();
         let kalshi = provider_streams(Provider::Kalshi);
         assert_eq!(read.lost, STREAMS.map(|s| kalshi.contains(&s)));
+    }
+    /// A loss line names who loses: with the recorder on, a stream no strategy uses costs only the
+    /// recording.
+    #[test]
+    fn a_loss_names_the_strategy_or_the_recorder() {
+        use metten_engine::sources::{STREAMS, Stream};
+        let worker = paper_worker();
+        let kraken = [Stream::Kraken];
+        let named = |streams: &[Stream]| worker.paper.lock().unwrap().readers(streams);
+        assert_eq!(worker.paper.lock().unwrap().series, "KXBTC15M");
+        assert_eq!(named(&STREAMS), "no reader");
+        let frame = worker.snapshot(0).unwrap().paper_frame(Some(&[])).unwrap();
+        let reader = frame.reader.as_ref().unwrap();
+        let book = STREAMS.map(|s| s == Stream::Book);
+        reader.shared(book, true);
+        assert_eq!(named(&kraken), "recorder");
+        assert_eq!(named(&STREAMS), "strategy and recorder");
+        assert_eq!(worker.paper.lock().unwrap().unread, [false; 6]);
+        reader.shared(book, false);
+        assert_eq!(named(&kraken), "no reader");
+        assert_eq!(named(&STREAMS), "strategy");
+        assert_eq!(
+            worker.paper.lock().unwrap().unread,
+            book.map(|read| !read),
+            "a stream nobody uses takes no queue"
+        );
+        // One run that is also recorded: only what it reads is on its recording.
+        reader.reads(book);
+        reader.recorded();
+        assert_eq!(named(&kraken), "no reader");
+        assert_eq!(named(&STREAMS), "strategy and recorder");
+    }
+    /// A source owner that has stopped never publishes again: every stream is lost, at once.
+    #[test]
+    fn a_stopped_source_owner_loses_every_stream() {
+        let mut worker = paper_worker();
+        let stop = watch::channel(false).0;
+        worker.worker_signal = Some(stop.clone());
+        let view = worker.snapshot(0).unwrap();
+        let _listening = view.paper_frame(Some(&[])).unwrap();
+        worker.paper.lock().unwrap().changes.push((0, 0, vec![]));
+        stop.send_replace(true);
+        assert!(matches!(view.paper_frame(Some(&[])), Err(Failure::Stopped)));
+        let paper = worker.paper.lock().unwrap();
+        assert_eq!(paper.lost, [true; 6]);
+        assert!(paper.changes.is_empty());
     }
     fn paper_feed(worker: &mut SourceWorker, fence: &Fence, bytes: &str, at: u64) {
         let mut item = Intake::new(

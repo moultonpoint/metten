@@ -248,9 +248,11 @@ impl NativePaper {
                                 _ => None,
                             };
                             if frame.is_none() && !silent {
-                                crate::providers::print_loss(format_args!(
-                                    "all streams, source owner silent"
-                                ));
+                                crate::providers::print_loss(
+                                    observed.series.ticker,
+                                    "strategy",
+                                    format_args!("all streams, source owner silent"),
+                                );
                             }
                             silent = frame.is_none();
                             let frame = frame.unwrap_or_else(|| {
@@ -1566,14 +1568,17 @@ impl Observed {
                                 .filter(|&s| self.epochs.is_some_and(|old| old[s] != epochs[s]))
                                 .map(|s| format!("{:?}", source::STREAMS[s]))
                                 .collect::<Vec<_>>();
-                            crate::providers::print_loss(format_args!(
-                                "{provider:?} {} stream restarted",
-                                moved.join("+")
-                            ));
+                            crate::providers::print_loss(
+                                self.series.ticker,
+                                "strategy",
+                                format_args!("{provider:?} {} stream restarted", moved.join("+")),
+                            );
                         } else {
-                            crate::providers::print_loss(format_args!(
-                                "{provider:?} disconnected: no reason recorded"
-                            ));
+                            crate::providers::print_loss(
+                                self.series.ticker,
+                                "strategy",
+                                format_args!("{provider:?} disconnected: no reason recorded"),
+                            );
                         }
                     }
                     driver.event(
@@ -3754,6 +3759,117 @@ pub(crate) mod tests {
         h.read(open(1) + 900);
         assert_eq!(h.disconnects(), 1);
     }
+    /// Kalshi's notice about the market that just opened revokes its market views. A read before
+    /// the worker publishes again still holds the older view (issue #177). Kalshi's book, trades
+    /// and metadata start again; BRTI and Coinbase kept working, and the opening is still entered.
+    #[test]
+    fn a_read_during_the_notice_after_an_opening_loses_no_working_stream() {
+        let mut h = Live::new(None);
+        h.sources.list(&[0, 1], None, 0);
+        h.sources.kalshi(
+            r#"{"type":"subscribed","msg":{"sid":4,"channel":"market_lifecycle_v2"}}"#,
+            0,
+        );
+        h.sources.book(0, (35, "100"), (70, "100"), 0);
+        h.sources.book(1, (35, "100"), (70, "100"), 0);
+        h.read(open(0) - 1000);
+        h.read(open(0) + 200);
+        h.hold(open(0) + 200, open(1) - 800, 4000, |s, at| {
+            s.book(1, (35, "100"), (70, "100"), at)
+        });
+        h.sources.brti(open(1) - 600);
+        h.sources.coinbase("97000", open(1) - 600);
+        h.sources.book(1, (35, "100"), (70, "100"), open(1) - 500);
+        h.read(open(1) - 100);
+        // The arena's shared reader takes every stream while it records.
+        h.observed.reader.as_ref().unwrap().reads([true; 6]);
+        h.sources.worker.advance(open(1) + 200, |_| Ok(())).unwrap();
+        h.sources.tick("97001", open(1) + 210);
+        h.sources.matched("97001", open(1) + 220);
+        let published = h.sources.worker.snapshot(open(1) + 250).unwrap();
+        let notice = format!(
+            r#"{{"type":"market_lifecycle_v2","sid":4,"seq":1,"msg":{{"market_ticker":"{}"}}}}"#,
+            ticker(1)
+        );
+        h.sources.kalshi(&notice, open(1) + 300);
+        // The worker publishes its next view only after the notice is processed.
+        let raced = published.paper_frame(Some(&[]));
+        h.read_with(open(1) + 600, |frame| {
+            assert_eq!(frame.lost, [false; 6]);
+            for stream in [source::Stream::Brti, source::Stream::Coinbase] {
+                assert!(frame.changes.iter().any(|c| c.1 == stream as usize));
+            }
+        });
+        assert!(raced.unwrap().deferred);
+        assert!(h.participated(1));
+        assert_eq!(h.disconnects(), 0);
+        // The notice itself is still a loss, and the book needs a new snapshot.
+        h.read_with(open(1) + 900, |frame| {
+            let book = source::Stream::Book as usize;
+            assert!(frame.seeds.iter().all(|(_, stream, _)| *stream != book));
+        });
+        assert_eq!(h.disconnects(), 1);
+    }
+    /// A real loss in that same moment is not hidden: after a missed Kalshi message the price sent
+    /// before it is never bought at, and buying waits for a new book snapshot.
+    #[test]
+    fn a_gap_during_a_read_is_still_a_loss() {
+        let mut h = Live::new(Some(&yes_at_most_50()));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (60, "100"), (70, "100"), 0);
+        h.read(open(0) - 1000);
+        h.read(open(0) + 200);
+        assert!(h.participated(0));
+        h.sources.book(0, (40, "100"), (70, "100"), open(0) + 300);
+        let published = h.sources.worker.snapshot(open(0) + 300).unwrap();
+        let delta = |seq: u64| {
+            format!(
+                r#"{{"type":"orderbook_delta","sid":1,"seq":{seq},"msg":{{"market_ticker":"{}","side":"no","price_dollars":"0.60","delta_fp":"1"}}}}"#,
+                ticker(0)
+            )
+        };
+        h.sources.seq[0] += 2;
+        let missed = delta(h.sources.seq[0]);
+        h.sources.kalshi(&missed, open(0) + 310);
+        assert!(published.paper_frame(Some(&[])).unwrap().deferred);
+        h.read(open(0) + 400);
+        assert_eq!(h.disconnects(), 1);
+        assert_eq!(h.bought(0), ("0".into(), "0".into()));
+        h.sources.book(0, (40, "100"), (70, "100"), open(0) + 1000);
+        h.read(open(0) + 1200);
+        assert_eq!(h.disconnects(), 1);
+        assert_eq!(h.bought(0), ("10".into(), "1".into()));
+    }
+    /// Kraken's largest burst seen between two reads was 180 records (issue #177): it is kept
+    /// whole, while more than the queue holds is still a loss.
+    #[test]
+    fn a_kraken_burst_of_the_size_seen_live_is_kept() {
+        let kraken = source::Stream::Kraken as usize;
+        for (burst, lost) in [(180_u64, false), (513, true)] {
+            let mut sources = Sources::new();
+            let _reading = sources.frame(0, Some(&[]));
+            sources.connect(Provider::Kraken, 100);
+            sources.feed(Provider::Kraken, r#"{"method":"subscribe","success":true,"result":{"channel":"trade","symbol":"BTC/USD","snapshot":true}}"#, 100).unwrap();
+            let mut trades = |kind: &str, ids: std::ops::RangeInclusive<u64>, at| {
+                let rows: Vec<_> = ids
+                    .map(|id| format!(r#"{{"symbol":"BTC/USD","price":97000,"trade_id":{id},"timestamp":"2026-12-31T00:00:00Z"}}"#))
+                    .collect();
+                let bytes = format!(
+                    r#"{{"channel":"trade","type":"{kind}","data":[{}]}}"#,
+                    rows.join(",")
+                );
+                sources.feed(Provider::Kraken, &bytes, at).unwrap();
+            };
+            trades("snapshot", 1..=1, 100);
+            for id in 2..=burst {
+                trades("update", id..=id, 200);
+            }
+            let frame = sources.frame(300, Some(&[]));
+            assert_eq!(frame.lost[kraken], lost);
+            let kept = frame.changes.iter().filter(|c| c.1 == kraken).count();
+            assert_eq!(kept as u64, if lost { 0 } else { burst });
+        }
+    }
     #[test]
     fn book_burst_observes_the_temporary_ask() {
         for (messages, expected_fill) in [(129_u64, false), (132, true)] {
@@ -4689,10 +4805,10 @@ pub(crate) mod tests {
         assert_ne!(h.state(), "stopped");
     }
     /// A read of an unreadable view (here a provider's failed connection not yet observed as
-    /// stopped) fails, clears the buffer and marks every stream lost, so the next read drops
-    /// nothing silently and mixes no changes across the hole.
+    /// stopped) takes nothing. The next read reports that provider's stream lost and drops its
+    /// changes, and keeps what the other providers sent meanwhile.
     #[test]
-    fn an_unreadable_view_loses_the_buffer() {
+    fn an_unreadable_view_loses_only_the_failed_provider() {
         let mut h = Live::new(Some(&yes_at_most_50()));
         h.sources.list(&[0], None, 0);
         h.sources.book(0, (40, "100"), (60, "100"), 0);
@@ -4702,10 +4818,14 @@ pub(crate) mod tests {
         assert!(h.sources.trade("match", "97001", 1200).is_err());
         h.sources.book(0, (45, "100"), (55, "100"), 1300);
         let view = h.sources.worker.snapshot(1300).unwrap();
-        assert!(view.paper_frame(Some(&[])).is_err());
+        let unread = view.paper_frame(Some(&[]));
         let frame = h.sources.frame(1400, Some(&[]));
-        assert_eq!(frame.lost, [true; 6]);
-        assert!(frame.changes.is_empty());
+        let coinbase = source::Stream::Coinbase;
+        assert_eq!(frame.lost, source::STREAMS.map(|s| s == coinbase));
+        assert!(unread.unwrap().deferred);
+        assert_eq!(frame.changes.len(), 1);
+        assert_eq!(frame.changes[0].1, source::Stream::Book as usize);
+        assert!(!frame.open[strategy::Source::Coinbase as usize]);
     }
     /// BRTI stalls while Kalshi book changes keep arriving: BRTI is heard on its own stream,
     /// so its price lapses and a rule needing it cannot buy until BRTI is heard again.

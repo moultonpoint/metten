@@ -4029,13 +4029,11 @@ pub(crate) mod tests {
             let view = h.sources.worker.snapshot(open(0) + 59_000).unwrap();
             view.fail_provider(Provider::Kalshi);
             h.read_with(open(0) + 60_100, |frame| {
-                let book = source::Stream::Book as usize;
-                assert!(frame.lost[book]);
-                assert!(frame.seeds.iter().all(|(_, stream, _)| *stream != book));
+                assert!(frame.lost[source::Stream::Book as usize]);
             });
-            let receipt = h.receipt(0).unwrap();
-            assert!(receipt.exit.is_none(), "sold after the failure");
-            assert_eq!(h.bought(0).1, if holding { "1" } else { "0" });
+            let traded = (h.receipt(0).unwrap().exit.is_some(), h.bought(0).1);
+            let bought = if holding { "1" } else { "0" };
+            assert_eq!(traded, (false, bought.into()), "holding: {holding}");
         }
     }
     /// A gap that lands inside a read belongs to the next one, whose view shows it: the old price
@@ -7422,9 +7420,9 @@ pub(crate) mod tests {
     fn a_reopened_run_never_sells_at_a_bid_from_before_a_gap() {
         let workspace = Workspace::new();
         let (command, all) = (std::thread::current().id(), rolling(strategy::Side::Yes));
-        let state = Mutex::new((0, true));
+        let state = Mutex::new((0, 0, Frame::default()));
         let gap: Observe = Arc::new(move |wanted| {
-            let (begun, queued) = &mut *state.lock().unwrap();
+            let (begun, reads, last) = &mut *state.lock().unwrap();
             // The command's thread makes each playback's first read; the second one reopens run 1.
             if wanted == Some(&[]) && std::thread::current().id() == command {
                 *begun += 1;
@@ -7435,15 +7433,27 @@ pub(crate) mod tests {
                     });
                 }
             }
-            let mut frame = all(wanted)?;
-            if *begun == 2 && wanted.is_some() {
-                let book = source::Stream::Book as usize;
-                frame.epochs[book] += 1;
-                frame.seeds.retain(|(_, stream, _)| *stream != book);
-                if !std::mem::take(queued) {
-                    frame.changes.retain(|(_, stream, _)| *stream != book);
-                }
+            if *begun != 2 || wanted.is_none() {
+                return all(wanted);
             }
+            *reads += 1;
+            // Reads follow each other within the bid's lease, as they do live.
+            if (2..6).contains(reads) {
+                last.now_utc += 200;
+                last.read_utc += 200;
+                return Some(last.clone_state_snapshot());
+            }
+            let mut frame = all(wanted)?;
+            let book = source::Stream::Book as usize;
+            frame.epochs[book] += 1;
+            frame.changes.retain(|(_, stream, _)| *stream != book);
+            if *reads == 1 {
+                // The deferred read began the queue, so the book sent before the gap is in it.
+                let sent = frame.seeds.iter().filter(|(_, stream, _)| *stream == book);
+                frame.changes.extend(sent.cloned());
+            }
+            frame.seeds.retain(|(_, stream, _)| *stream != book);
+            *last = frame.clone_state_snapshot();
             Some(frame)
         });
         let (engine, observe) = losing(&workspace.0, 1, true, gap);

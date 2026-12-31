@@ -6379,31 +6379,34 @@ async fn a_closure_does_not_outlive_its_connection() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_missed_lifecycle_message_never_looks_like_a_notice() {
     use metten_engine::sources::Stream;
-    let exchange = Exchange::start(Trouble::default()).await;
+    let opened = second_in(-60_000);
+    let exchange = Exchange::start(Trouble {
+        markets: Some(vec![(1, opened), (2, opened + 900_000)]),
+        ..Trouble::default()
+    })
+    .await;
     let dir = tempfile::tempdir().unwrap();
-    let feed = exchange.feed(dir.path());
+    let feed = exchange.feed_of_listed(dir.path());
     connect(&feed, &[BOOK]);
     let observe = feed.observe(Default::default());
     let quoted = |f: &crate::paper::Frame| f.seeds.iter().any(|s| s.1 == Stream::Book as usize);
     let asked = |what: &str| exchange.asked.lock().unwrap().iter().any(|a| a == what);
     let last = std::cell::Cell::new([0; 6]);
-    let keep = |f: &crate::paper::Frame| last.set(f.epochs);
     seen(&observe, |f| {
-        keep(f);
+        last.set(f.epochs);
         quoted(f) && asked("market_lifecycle_v2")
     })
     .await;
     let before = last.get();
     exchange.set(|t| t.lifecycle_gap = true);
-    let moved = |f: &crate::paper::Frame, s: Stream| f.epochs[s as usize] - before[s as usize];
-    seen(&observe, |f| moved(f, Stream::Metadata) > 0).await;
     seen(&observe, |f| {
-        keep(f);
-        quoted(f)
+        last.set(f.epochs);
+        f.epochs[Stream::Metadata as usize] != before[Stream::Metadata as usize]
     })
     .await;
     let moved = |s: Stream| last.get()[s as usize] - before[s as usize];
     assert!(moved(Stream::Book) > moved(Stream::Metadata));
+    seen(&observe, quoted).await;
     tokio::task::spawn_blocking(move || feed.shutdown().unwrap())
         .await
         .unwrap();

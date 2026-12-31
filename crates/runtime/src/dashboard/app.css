@@ -1991,6 +1991,8 @@ textarea:focus-visible,
     text-align: center;
   }
   .data-table td[data-label="Strategy"],
+  .data-table td[data-label="Counted"],
+  .data-table td[data-label="Run"],
   .data-table td[data-label="Opened"] {
     grid-area: 1 / 1 / auto / span 3;
   }
@@ -2001,6 +2003,9 @@ textarea:focus-visible,
     text-align: right;
   }
   .data-table td[data-label="Strategy"]::before,
+  .data-table td[data-label="Counted"]::before,
+  .data-table td[data-label="Run"]::before,
+  .data-table td[data-label="Markets"]::before,
   .data-table td[data-label="Profit / loss"]::before,
   .data-table td[data-label="Opened"]::before,
   .data-table td[data-label="What happened"]::before,
@@ -2009,6 +2014,7 @@ textarea:focus-visible,
     display: none;
   }
   .data-table td[data-label="Usual reason not bought"],
+  .data-table td[data-label="Why it ended"],
   .data-table td[data-label="What happened"],
   .data-table td[data-label="Market"] {
     grid-column: 1 / -1;
@@ -2016,10 +2022,12 @@ textarea:focus-visible,
   .data-table td[data-label="Usual reason not bought"] {
     order: 1;
   }
-  .data-table td[data-label="Trades"] {
+  .data-table td[data-label="Trades"],
+  .data-table td[data-label="Markets"] {
     align-self: end;
   }
-  .data-table td[data-label="Trades"] .btn {
+  .data-table td[data-label="Trades"] .btn,
+  .data-table td[data-label="Markets"] .btn {
     width: 100%;
   }
   .data-table td[data-label="Opened"] {

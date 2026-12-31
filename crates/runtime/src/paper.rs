@@ -4179,9 +4179,88 @@ pub(crate) mod tests {
         }
     }
 
+    /// What the calling thread did that makes reading slow, counted rather than timed.
+    mod cost {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+        #[derive(Clone, Copy, Debug, Default)]
+        pub struct Cost {
+            /// Disk waits (a synced commit is one, a log checkpoint two or three) and sleeps.
+            pub waits: u64,
+            pub allocations: u64,
+            pub bytes: u64,
+        }
+        thread_local!(static SPENT: Cell<Cost> = const {
+            Cell::new(Cost { waits: 0, allocations: 0, bytes: 0 })
+        });
+        fn spend(waits: u64, allocations: u64, bytes: usize) {
+            let _ = SPENT.try_with(|spent| {
+                let mut cost = spent.get();
+                cost.waits += waits;
+                cost.allocations += allocations;
+                cost.bytes += bytes as u64;
+                spent.set(cost);
+            });
+        }
+        /// What `work` cost on this thread; other tests' threads do not count.
+        pub fn of(work: impl FnOnce()) -> Cost {
+            SPENT.set(Cost::default());
+            work();
+            SPENT.get()
+        }
+        struct Counting;
+        #[global_allocator]
+        static ALLOCATOR: Counting = Counting;
+        // SAFETY: every call goes to the system allocator unchanged; counting allocates nothing.
+        unsafe impl GlobalAlloc for Counting {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                spend(0, 1, layout.size());
+                unsafe { System.alloc(layout) }
+            }
+            unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+                spend(0, 1, layout.size());
+                unsafe { System.alloc_zeroed(layout) }
+            }
+            unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+                unsafe { System.dealloc(pointer, layout) }
+            }
+            unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+                spend(0, 1, size);
+                unsafe { System.realloc(pointer, layout, size) }
+            }
+        }
+        // SQLite and the standard library in this test binary call these instead of libc's own.
+        // SAFETY: the same system call libc makes, with its result and `errno`.
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn fsync(fd: libc::c_int) -> libc::c_int {
+            spend(1, 0, 0);
+            unsafe { libc::syscall(libc::SYS_fsync, fd) as libc::c_int }
+        }
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn fdatasync(fd: libc::c_int) -> libc::c_int {
+            spend(1, 0, 0);
+            unsafe { libc::syscall(libc::SYS_fdatasync, fd) as libc::c_int }
+        }
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn clock_nanosleep(
+            clock: libc::clockid_t,
+            flags: libc::c_int,
+            time: *const libc::timespec,
+            left: *mut libc::timespec,
+        ) -> libc::c_int {
+            spend(1, 0, 0);
+            // Unlike the others it returns its error instead of leaving it in `errno`.
+            match unsafe { libc::syscall(libc::SYS_clock_nanosleep, clock, flags, time, left) } {
+                0 => 0,
+                _ => std::io::Error::last_os_error().raw_os_error().unwrap(),
+            }
+        }
+    }
+
     /// The busy end of a live market (issue #99): every quote flips a condition, so every input
     /// changes the decision's evidence. The reader must take in the burst faster than it arrives;
-    /// a synced commit per changed decision held it seconds behind.
+    /// a synced commit per changed decision held it seconds behind. What a change costs is counted,
+    /// not timed, so the machine's speed and load do not matter (issue #183).
     #[test]
     fn a_burst_of_changed_decisions_is_read_as_fast_as_it_arrives() {
         let text = rules(
@@ -4210,13 +4289,16 @@ pub(crate) mod tests {
                 start + 6 * n,
             );
         }
-        let arrived = Duration::from_millis(6 * changes);
         let inputs = h.driver.log.len();
-        let read = Instant::now();
-        h.read(start + 6 * changes);
-        let read = read.elapsed();
+        let cost = cost::of(|| h.read(start + 6 * changes));
         assert!(h.driver.log.len() - inputs >= changes as usize);
-        assert!(read < arrived, "{read:?} to read {arrived:?} of changes");
+        // The checkpoint each second of run time waits for the disk, 12 times in all when this was
+        // written; a changed decision does not. Zero would mean that nothing is counted.
+        assert!((1..changes / 10).contains(&cost.waits), "{cost:?}");
+        // Each change then took 516 allocations of 56 kB in all. Twice that is a real slowdown,
+        // such as a pass that copies the queue for every change in it.
+        assert!(cost.allocations < 1000 * changes, "{cost:?}");
+        assert!(cost.bytes < 110_000 * changes, "{cost:?}");
         assert_eq!(h.disconnects(), 0);
         assert_eq!(h.bought(0), ("0".into(), "0".into()));
     }

@@ -446,6 +446,8 @@ pub struct StrategyScore {
     pub name: String,
     pub strategy_file: String,
     pub mode: &'static str,
+    /// The run every figure here belongs to; the page reads past runs again when it changes.
+    pub run_id: Option<String>,
     pub control_state: String,
     pub cash_usd: String,
     pub starting_balance_usd: String,
@@ -509,6 +511,7 @@ pub fn score_from_parts(
         name: entry.name.clone(),
         strategy_file: entry.path.display().to_string(),
         mode: "paper",
+        run_id: run.map(|run| run.run_id.clone()),
         control_state: m.control_state,
         cash_usd: ledger::format_usd_1e8(m.cash),
         starting_balance_usd: ledger::format_usd_1e8(m.starting_balance),
@@ -923,17 +926,9 @@ fn run_arena_inner(
     let watcher = thread::Builder::new()
         .name("metten-arena-stop-watch".into())
         .spawn(move || {
-            while !watcher_done_flag.load(Ordering::SeqCst) {
-                if watcher_stop.load(Ordering::SeqCst) {
-                    paper::save_stop(&root);
-                    break;
-                }
-                if !finishing && root.join(paper::STOP_FILE).exists() {
-                    watcher_stop.store(true, Ordering::SeqCst);
-                    break;
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
+            watch_stop(&root, finishing, &watcher_stop, &watcher_done_flag, || {
+                thread::sleep(Duration::from_millis(50))
+            })
         })
         .expect("failed to spawn arena stop watcher");
 
@@ -1005,6 +1000,34 @@ fn run_arena_inner(
         let _ = std::fs::rename(&tmp_path, &scorecard_path);
     }
     Ok(scorecard)
+}
+
+/// Until the strategies have ended (`done`): turns the root stop file into the stop signal, and a
+/// stop signal into the stop file, calling `wait` between two looks. The last look for a signal
+/// comes after that end, so none is missed however fast the strategies stop (issue #182).
+fn watch_stop(
+    root: &Path,
+    finishing: bool,
+    stop: &AtomicBool,
+    done: &AtomicBool,
+    mut wait: impl FnMut(),
+) {
+    loop {
+        // Read before the signal: an end seen here leaves no signal of this arena unread.
+        let ended = done.load(Ordering::SeqCst);
+        if stop.load(Ordering::SeqCst) {
+            paper::save_stop(root);
+            break;
+        }
+        if ended {
+            break;
+        }
+        if !finishing && root.join(paper::STOP_FILE).exists() {
+            stop.store(true, Ordering::SeqCst);
+            break;
+        }
+        wait();
+    }
 }
 
 /// Runs a live observed Strategy Arena on one shared `SourceFeed`, connecting every series its
@@ -1863,6 +1886,23 @@ mod tests {
         assert_eq!(first.attempt_count, "1", "bought more while paused");
         let next = &card.strategies[0];
         assert_eq!((next.markets_seen, next.attempts), (1, 0), "{next:?}");
+        // Killed, reopened to sell and only then ended, run 1 is still one run with one trade.
+        let path = ws.join("arena/01-seller/session.sqlite");
+        let past = ledger::KeptRuns::default().read(&path, None).unwrap();
+        let ids: Vec<_> = past.runs.iter().map(|r| r.run_id.as_str()).collect();
+        assert_eq!(ids, ["2", "1"]);
+        let all = &past.all_time;
+        assert_eq!((all.runs, all.settled_trades), (2, Some(1)));
+        assert_eq!(
+            (past.runs[0].trades, past.runs[1].losses),
+            (Some(0), Some(1))
+        );
+        let export = crate::backup::export(&ws, Some("01-seller"), &[]).unwrap();
+        let sold = &export["databases"][0]["runs"][0]["accounting"]["settled_net_sum"];
+        assert_eq!(
+            past.all_time.settled_net_usd,
+            sold.as_i64().map(ledger::format_usd_1e8)
+        );
         let _ = std::fs::remove_dir_all(&ws);
     }
 
@@ -2038,6 +2078,36 @@ mod tests {
             assert!(traded.iter().all(|e| e.contains("no usable data")));
             assert!(!file.exists());
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Issue #182: the strategies can end between two looks of the stop watcher. A stop asked for in
+    /// that moment is still saved, and nothing else is.
+    #[test]
+    fn a_stop_between_the_watchers_last_two_looks_is_saved() {
+        let root = temp_workspace("stop-watch");
+        let file = root.join(paper::STOP_FILE);
+        // What happens while the watcher waits after its first look, just before the last strategy
+        // ends; then whether the file is there and whether the signal is set.
+        let watch = |finishing: bool, meanwhile: &dyn Fn(&AtomicBool)| {
+            let (stop, done) = (AtomicBool::new(false), AtomicBool::new(false));
+            watch_stop(&root, finishing, &stop, &done, || {
+                assert!(!done.load(Ordering::SeqCst), "it waited after the end");
+                meanwhile(&stop);
+                done.store(true, Ordering::SeqCst);
+            });
+            (file.exists(), stop.into_inner())
+        };
+        let nothing: &dyn Fn(&AtomicBool) = &|_| ();
+        let signal: &dyn Fn(&AtomicBool) = &|stop| stop.store(true, Ordering::SeqCst);
+        assert_eq!(watch(false, nothing), (false, false), "nobody asked");
+        assert_eq!(watch(false, signal), (true, true), "a stop was lost");
+        // The file of an earlier stop is no new signal, and stays; a new signal keeps it too.
+        assert_eq!(watch(true, nothing), (true, false));
+        assert_eq!(watch(true, signal), (true, true));
+        // A touched file is the signal. Seen, it is not written again.
+        let unseen: &dyn Fn(&AtomicBool) = &|_| panic!("the file was not seen at once");
+        assert_eq!(watch(false, unseen), (true, true));
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -205,6 +205,46 @@ pub struct StrategyRecord {
     pub qualification: Option<paper::Qualification>,
 }
 
+/// Reads a workspace's runs one at a time, for a caller that needs only some of what
+/// `Engine::inspect_readonly_workspace` reads. Strictly read-only and without the workspace lock,
+/// so a live run is neither blocked nor changed.
+pub struct RunReader(Recorder);
+
+impl RunReader {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
+        let (recorder, _) = Engine::readonly_snapshot(path.as_ref())?;
+        recorder.end_snapshot()?;
+        Ok(Self(recorder))
+    }
+    /// Runs `read` on one snapshot. Keep it short: while a snapshot is held SQLite cannot fold its
+    /// log, and the live run's own writes then pay for the longer one.
+    pub fn at_once<T>(&self, read: impl FnOnce(&Self) -> T) -> Result<T, String> {
+        self.0.begin_snapshot()?;
+        let result = read(self);
+        self.0.end_snapshot()?;
+        Ok(result)
+    }
+    /// Every recorded run, oldest first.
+    pub fn run_ids(&self) -> Result<Vec<i64>, String> {
+        self.0.run_ids()
+    }
+    pub fn run(&self, id: i64) -> Result<paper::RunSummary, String> {
+        self.0
+            .paper_summary(id)
+            .map_err(|e| format!("failed to read strategy run: {}", e.code))
+    }
+    /// All of a run's markets, newest first.
+    pub fn markets(&self, id: i64) -> Result<Vec<paper::MarketReceipt>, String> {
+        Engine::readonly_markets(&self.0, &id.to_string())
+    }
+    /// One page of a run's markets, as `Engine::paper_history`.
+    pub fn history(&self, id: i64, before: Option<i64>) -> Result<paper::HistoryPage, String> {
+        self.0
+            .paper_history(Some(id), before, None)
+            .map_err(|e| format!("failed to read strategy history: {}", e.code))
+    }
+}
+
 static EPHEMERAL_DB_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -413,10 +453,8 @@ impl Engine {
         }
     }
 
-    /// Reads every strategy version, run and market from one snapshot, strictly read-only and
-    /// without the workspace lock, so a live run is neither blocked nor changed.
-    pub fn inspect_readonly_workspace(path: impl AsRef<Path>) -> Result<WorkspaceHistory, String> {
-        let recorder = Recorder::open_readonly(path.as_ref())?;
+    fn readonly_snapshot(path: &Path) -> Result<(Recorder, DatabaseSummary), String> {
+        let recorder = Recorder::open_readonly(path)?;
         recorder.begin_snapshot()?;
         let summary = recorder.database_summary()?;
         if summary.schema_version != storage::SCHEMA_VERSION {
@@ -425,6 +463,13 @@ impl Engine {
                 summary.schema_version
             ));
         }
+        Ok((recorder, summary))
+    }
+
+    /// Reads every strategy version, run and market from one snapshot, strictly read-only and
+    /// without the workspace lock, so a live run is neither blocked nor changed.
+    pub fn inspect_readonly_workspace(path: impl AsRef<Path>) -> Result<WorkspaceHistory, String> {
+        let (recorder, summary) = Self::readonly_snapshot(path.as_ref())?;
         let strategy_error = |e: StrategyFailure| format!("failed to read strategies: {}", e.code);
         let mut strategies = Vec::new();
         let mut before = None;

@@ -5,7 +5,7 @@
 //! can never drift across code paths.
 
 use metten_engine::{
-    Engine, RuleError, ValidatedStrategy,
+    Engine, RuleError, RunReader, ValidatedStrategy,
     paper::{DOLLAR, MarketReceipt, RunSummary},
     sources as engine_sources, strategy,
 };
@@ -465,6 +465,208 @@ pub fn score_markets(run: Option<&RunSummary>, rows: &[MarketReceipt]) -> Scored
         losses,
         win_rate_pct,
         skip_reasons,
+    }
+}
+
+/// Runs listed in one answer; the rest follow through `next_cursor`.
+const RUNS_PER_PAGE: usize = 25;
+
+/// One run in a strategy's list. Money is absent, never zero, while there is none to report.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct RunRecord {
+    pub run_id: String,
+    pub strategy_version_id: Option<String>,
+    pub control_state: Option<String>,
+    pub started_utc_ms: Option<i64>,
+    /// The last moment the run evaluated; absent while it is open or if it never did.
+    pub ended_utc_ms: Option<i64>,
+    /// The error or daily limit that ended it; absent unless the records prove that it did.
+    pub end_reason: Option<String>,
+    /// Markets bought in: settled, or still unsettled.
+    pub trades: Option<u64>,
+    pub settled_trades: Option<u64>,
+    pub unsettled_trades: Option<u64>,
+    pub wins: Option<u64>,
+    pub losses: Option<u64>,
+    /// Realized results, as `ScoredMetrics::settled_net_sum`.
+    pub settled_net_usd: Option<String>,
+    pub total_fees_usd: Option<String>,
+    /// Why this run's records could not be read; every other figure is then absent.
+    pub error: Option<String>,
+}
+
+/// A strategy's settled results over every readable run, the current one included. Balances are
+/// left out: each run starts again from its own. Counts are absent, as money is, when there are
+/// runs but none can be read.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct AllTimeRecord {
+    pub runs: usize,
+    /// Runs counted in `runs` but in no other figure here.
+    pub unreadable_runs: Vec<String>,
+    pub first_started_utc_ms: Option<i64>,
+    pub trades: Option<u64>,
+    pub settled_trades: Option<u64>,
+    pub unsettled_trades: Option<u64>,
+    pub wins: Option<u64>,
+    pub losses: Option<u64>,
+    pub settled_net_usd: Option<String>,
+    pub total_fees_usd: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RunsPage {
+    pub all_time: AllTimeRecord,
+    /// The latest run, which the scorecard and the plain history show.
+    pub current_run_id: Option<String>,
+    /// Newest first.
+    pub runs: Vec<RunRecord>,
+    pub next_cursor: Option<String>,
+}
+
+struct KeptRun {
+    /// The run's whole summary when it was scored. Every write that changes a run's results also
+    /// changes its `revision` or `history_revision`, so an equal summary means equal results: a
+    /// late result, a reopening or a new input reads the run again.
+    summary: String,
+    record: RunRecord,
+    net: i64,
+    fees: i64,
+}
+
+/// One strategy's scored runs, kept so a run is read again only once it changed.
+#[derive(Default)]
+pub struct KeptRuns(BTreeMap<i64, KeptRun>);
+
+impl KeptRuns {
+    /// Totals over every run of the database at `path`, and the page of runs older than `before`.
+    pub fn read(&mut self, path: &Path, before: Option<i64>) -> Result<RunsPage, String> {
+        let reader = RunReader::open(path)?;
+        let ids = reader.run_ids()?;
+        self.0.retain(|id, _| ids.binary_search(id).is_ok());
+        let mut all = AllTimeRecord {
+            runs: ids.len(),
+            ..Default::default()
+        };
+        let (mut net, mut fees) = (0i64, 0i64);
+        let mut unreadable = BTreeMap::new();
+        for &id in &ids {
+            // One short snapshot per run, never one for all of them.
+            let read = reader.at_once(|reader| self.refresh(reader, id));
+            if let Err(error) = read.and_then(|done| done) {
+                self.0.remove(&id);
+                all.unreadable_runs.push(id.to_string());
+                unreadable.insert(id, error);
+                continue;
+            }
+            let run = &self.0[&id];
+            let add = |all: &mut Option<u64>, one: Option<u64>| {
+                *all = Some(all.unwrap_or(0) + one.unwrap_or(0));
+            };
+            add(&mut all.trades, run.record.trades);
+            add(&mut all.settled_trades, run.record.settled_trades);
+            add(&mut all.unsettled_trades, run.record.unsettled_trades);
+            add(&mut all.wins, run.record.wins);
+            add(&mut all.losses, run.record.losses);
+            net = net.saturating_add(run.net);
+            fees = fees.saturating_add(run.fees);
+        }
+        // Only the first run can say when the record began.
+        all.first_started_utc_ms = (ids.first())
+            .and_then(|id| self.0.get(id))
+            .and_then(|run| run.record.started_utc_ms);
+        if ids.is_empty() {
+            let none = Some(0);
+            (all.trades, all.settled_trades, all.unsettled_trades) = (none, none, none);
+            (all.wins, all.losses) = (none, none);
+        }
+        all.settled_net_usd = settled_usd(all.settled_trades.unwrap_or(0), net);
+        all.total_fees_usd = (all.trades > Some(0)).then(|| format_usd_1e8(fees));
+
+        let older = ids
+            .iter()
+            .rev()
+            .filter(|id| before.is_none_or(|b| **id < b));
+        let mut page: Vec<i64> = older.copied().take(RUNS_PER_PAGE + 1).collect();
+        let more = page.len() > RUNS_PER_PAGE;
+        page.truncate(RUNS_PER_PAGE);
+        Ok(RunsPage {
+            all_time: all,
+            current_run_id: ids.last().map(i64::to_string),
+            next_cursor: page.last().filter(|_| more).map(i64::to_string),
+            runs: page
+                .iter()
+                .map(|id| match self.0.get(id) {
+                    Some(run) => run.record.clone(),
+                    None => RunRecord {
+                        run_id: id.to_string(),
+                        error: unreadable.remove(id),
+                        ..Default::default()
+                    },
+                })
+                .collect(),
+        })
+    }
+
+    /// Scores run `id` unless it is unchanged since it was last scored.
+    fn refresh(&mut self, reader: &RunReader, id: i64) -> Result<(), String> {
+        let run = reader.run(id)?;
+        let summary = serde_json::to_string(&run).map_err(|e| e.to_string())?;
+        if self.0.get(&id).is_some_and(|kept| kept.summary == summary) {
+            return Ok(());
+        }
+        let markets = reader.markets(id)?;
+        let scored = score_markets(Some(&run), &markets);
+        let kept = KeptRun {
+            record: run_record(&run, &markets, &scored),
+            net: scored.settled_net_sum,
+            fees: scored.total_fees,
+            summary,
+        };
+        self.0.insert(id, kept);
+        Ok(())
+    }
+}
+
+/// Absent until something settled or sold: a zero would read as a result.
+fn settled_usd(settled_trades: u64, net: i64) -> Option<String> {
+    (settled_trades > 0 || net != 0).then(|| format_usd_1e8(net))
+}
+
+/// What ended a stopped run, as far as its records prove it.
+fn end_reason(run: &RunSummary, markets: &[MarketReceipt]) -> Option<String> {
+    // A conflicting report is recorded on a run whenever it comes, so also long after the end.
+    let error = (run.error_code.clone()).filter(|code| code != "report_conflict");
+    // A limit reached is not yet an ending: its result may have come after the run stopped, or a
+    // restart before the limit did anything. It ends a run by refusing its next market, for good
+    // unless the run resumes the next day, and that market's record says so.
+    let refused = |m: &MarketReceipt| m.risk_block.as_deref() == Some("daily_entry_block");
+    let limit = (run.daily_risk.as_ref())
+        .filter(|risk| !risk.resume_next_day && markets.iter().any(refused))
+        .and_then(|risk| risk.stop_reason.clone());
+    error.or(limit)
+}
+
+fn run_record(run: &RunSummary, markets: &[MarketReceipt], scored: &ScoredMetrics) -> RunRecord {
+    let go = run.go_utc_ms.parse::<i64>().ok();
+    let evaluated = run.last_evaluated_through_ms.parse::<i64>().ok();
+    let over = matches!(run.control_state.as_str(), "stopped" | "unresolved");
+    let settled = scored.markets_traded - scored.unsettled_markets;
+    RunRecord {
+        run_id: run.run_id.clone(),
+        strategy_version_id: Some(run.strategy_version_id.clone()),
+        control_state: Some(run.control_state.clone()),
+        started_utc_ms: go,
+        ended_utc_ms: (go.zip(evaluated.filter(|ms| over && *ms > 0)))
+            .and_then(|(go, ms)| go.checked_add(ms)),
+        end_reason: over.then(|| end_reason(run, markets)).flatten(),
+        trades: Some(scored.markets_traded),
+        settled_trades: Some(settled),
+        unsettled_trades: Some(scored.unsettled_markets),
+        wins: Some(scored.wins),
+        losses: Some(scored.losses),
+        settled_net_usd: settled_usd(settled, scored.settled_net_sum),
+        total_fees_usd: (scored.markets_traded > 0).then(|| format_usd_1e8(scored.total_fees)),
+        error: None,
     }
 }
 

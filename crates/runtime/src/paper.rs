@@ -4006,10 +4006,33 @@ pub(crate) mod tests {
         assert_eq!(h.bought(0), ("0".into(), "0".into()));
         assert_eq!(h.disconnects(), 1);
     }
+    /// A clock check held up for more than 2 s discards the book even when the clock is right. Just
+    /// before an opening that is no lifecycle notice either; a check on time loses nothing.
+    #[test]
+    fn a_late_clock_check_before_an_opening_is_lost_in_the_crossing_read() {
+        for (passed, bought, losses) in [(2000, "10", 0), (2001, "0", 1)] {
+            let mut h = one_market_with_lifecycle();
+            h.read(open(0) - 1000);
+            h.sources.worker.clock_check(passed, open(0) - 60);
+            h.read(open(0) + 200);
+            assert_eq!(h.bought(0).0, bought, "{passed} ms");
+            assert_eq!(h.disconnects(), losses, "{passed} ms");
+            h.read(open(0) + 400);
+            assert_eq!(h.disconnects(), losses, "{passed} ms: reported again");
+        }
+    }
     /// A provider's failure is marked before the source worker revokes its view. A read in between
     /// reports the loss and hands over none of that provider's prices, to buy or to sell at.
     #[test]
     fn a_failure_read_before_its_view_is_revoked_carries_no_old_price() {
+        nothing_trades_after(false);
+    }
+    /// The same for a stream Kalshi refuses.
+    #[test]
+    fn a_refusal_read_before_its_view_is_revoked_carries_no_old_price() {
+        nothing_trades_after(true);
+    }
+    fn nothing_trades_after(refused: bool) {
         for holding in [false, true] {
             let mut h = if holding {
                 Live::new(Some(&with_a_stop_loss().replace(
@@ -4027,7 +4050,11 @@ pub(crate) mod tests {
                 .book(0, (40, "100"), (70, "100"), open(0) + 58_000);
             h.read(open(0) + 59_000);
             let view = h.sources.worker.snapshot(open(0) + 59_000).unwrap();
-            view.fail_provider(Provider::Kalshi);
+            if refused {
+                view.refuse_market_streams();
+            } else {
+                view.fail_provider(Provider::Kalshi);
+            }
             h.read_with(open(0) + 60_100, |frame| {
                 assert!(frame.lost[source::Stream::Book as usize]);
             });

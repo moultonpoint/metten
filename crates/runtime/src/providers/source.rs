@@ -1893,6 +1893,12 @@ impl SourceView {
         let mut paper = self.paper.lock().unwrap();
         paper.lose_provider(provider, "stream", Failure::Transport);
     }
+    /// Marks Kalshi's market streams refused as the worker does, before it revokes its view.
+    #[cfg(test)]
+    pub fn refuse_market_streams(&self) {
+        let mut paper = self.paper.lock().unwrap();
+        paper.stop_streams(&MARKET_STREAMS, format_args!("refused"));
+    }
     #[cfg(test)]
     pub fn during_next_read(&self, event: impl FnOnce() + Send + 'static) {
         self.paper.lock().unwrap().during_read = Some(Box::new(event));
@@ -2241,6 +2247,18 @@ impl SourceView {
     }
 }
 impl SourceWorker {
+    /// Kalshi's clock check at `at`, `passed` ms after its last look, on a clock that is right.
+    #[cfg(test)]
+    pub fn clock_check(&mut self, passed: i64, at: u64) {
+        if clock_discontinuity(passed, passed, true) {
+            self.snapshot(at).unwrap().schedule_loss(ScheduleLoss {
+                epoch: Some(self.epoch_utc_ms),
+                reason: metten_engine::sources::Unavailable::MetadataChanged,
+                terminal: false,
+            });
+        }
+        self.observe_schedule_loss(at).unwrap();
+    }
     fn observe_schedule_loss(&mut self, at: u64) -> Result<(), Failure> {
         let pending = { *self.schedule.borrow() };
         let Some(loss) = pending else { return Ok(()) };

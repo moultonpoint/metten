@@ -2303,7 +2303,58 @@ pub fn check_entry() -> Option<i32> {
 
 /// Touching this file in the workspace stops a `--paper-run` after the current market.
 pub const STOP_FILE: &str = "stop-after-market";
+/// There while a bot is at work in the workspace, so a start can tell who came before it. Only the
+/// command's end without an error removes it: next to the stop file it means that a stop was asked
+/// for and never finished, so Docker, not a person, may have started this one.
+const WORKING_FILE: &str = "not-finished";
 const RUN_POLL: Duration = Duration::from_millis(250);
+
+/// Whether this start follows a stop that never finished (true), and so may start no run. If not,
+/// a person started it: the old stop file goes.
+pub(crate) fn begin(workspace: &std::path::Path) -> Result<bool, String> {
+    // Only a file known to be absent counts as absent: when in doubt the stop holds.
+    let there = |name| workspace.join(name).try_exists().unwrap_or(true);
+    if there(STOP_FILE) && there(WORKING_FILE) {
+        eprintln!(
+            "STOPPED: a stop was asked for and the bot ended before finishing it (an error, a crash or a kill), so this start buys nothing and starts no run. It settles what is left and ends. To trade again, start Metten once more after that"
+        );
+        return Ok(true);
+    }
+    // In this order: a kill in between must not leave both.
+    remove_stop(workspace)?;
+    crate::backup::write_synced(&workspace.join(WORKING_FILE), b"")?;
+    crate::backup::sync_dir(workspace)?;
+    Ok(false)
+}
+pub(crate) fn remove_stop(workspace: &std::path::Path) -> Result<(), String> {
+    let stop = workspace.join(STOP_FILE);
+    match std::fs::remove_file(&stop) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("cannot remove {}: {e}", stop.display()))
+        }
+        _ => crate::backup::sync_dir(workspace),
+    }
+}
+/// Leaves the stop file, as touching it does, so a stop asked for in another way outlives this
+/// process too.
+pub(crate) fn save_stop(workspace: &std::path::Path) {
+    if let Err(e) = crate::backup::write_synced(&workspace.join(STOP_FILE), b"")
+        .and_then(|()| crate::backup::sync_dir(workspace))
+    {
+        eprintln!("stopping, but a restart may undo it: {e}");
+    }
+}
+/// The command's last act before it ends without an error: from here on the next start trades.
+pub fn finished(workspace: &std::path::Path) -> Result<(), String> {
+    let _lock = crate::arena::WorkspaceLock::acquire(workspace)?;
+    let working = workspace.join(WORKING_FILE);
+    match std::fs::remove_file(&working) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("cannot remove {}: {e}", working.display()))
+        }
+        _ => crate::backup::sync_dir(workspace),
+    }
+}
 /// How long Go may keep naming the same disconnected source before `--paper-run` gives up. Time in
 /// a Kalshi outage or closure does not count.
 pub(crate) const LATE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 8 } else { 60 });
@@ -2367,8 +2418,41 @@ pub fn paper_run(
 pub fn paper_run_with_stop(
     workspace: &std::path::Path,
     engine: &Result<Arc<Engine>, String>,
+    files: &[std::path::PathBuf; 2],
+    stop_signal: &AtomicBool,
+    connect: &mut dyn FnMut(
+        &'static strategy::MarketSeries,
+        strategy::Source,
+    ) -> Result<(), String>,
+    refused: &dyn Fn() -> Option<String>,
+    paper: &mut dyn FnMut(Request) -> Result<Value, Failure>,
+) -> Result<Value, String> {
+    let finishing = begin(workspace)?;
+    if stop_signal.load(Ordering::SeqCst) {
+        // It came before the old stop file went.
+        save_stop(workspace);
+    }
+    run_or_finish(
+        workspace,
+        engine,
+        files,
+        stop_signal,
+        finishing,
+        connect,
+        refused,
+        paper,
+    )
+}
+
+/// `paper_run_with_stop` after `begin`. `finishing` a stop, it settles the last run's holding and
+/// starts no run.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_or_finish(
+    workspace: &std::path::Path,
+    engine: &Result<Arc<Engine>, String>,
     [strategy, settings]: &[std::path::PathBuf; 2],
     stop_signal: &AtomicBool,
+    finishing: bool,
     connect: &mut dyn FnMut(
         &'static strategy::MarketSeries,
         strategy::Source,
@@ -2380,11 +2464,6 @@ pub fn paper_run_with_stop(
         .as_ref()
         .map_err(|e| format!("workspace unavailable: {e}"))?;
     let stop = workspace.join(STOP_FILE);
-    if let Err(e) = std::fs::remove_file(&stop)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(format!("cannot remove {}: {e}", stop.display()));
-    }
     let text =
         std::fs::read_to_string(strategy).map_err(|e| format!("strategy file unreadable: {e}"))?;
     let mut settings: Value = std::fs::read(settings)
@@ -2458,13 +2537,16 @@ pub fn paper_run_with_stop(
                     id,
                     &mut latest,
                     GO_SETTLE_LIMIT,
-                    Some(&stop),
+                    (!finishing).then_some(stop.as_path()),
                     Some(stop_signal),
                     connect,
                     paper,
                 )
                 .map_err(not_started)?;
-                if waited.is_some() && stop_requested() {
+                if let Some(why) = waited.filter(|_| finishing || stop_requested()) {
+                    eprintln!(
+                        "paper run {id}'s holding is left open ({why}); the next start settles it"
+                    );
                     return Ok(None);
                 }
                 if let Some(why) = waited {
@@ -2474,6 +2556,9 @@ pub fn paper_run_with_stop(
                     ));
                 }
                 eprintln!("paper run {id}'s holding settled");
+            }
+            if finishing {
+                return Ok(None);
             }
             // A restarted run carries on with the money the run before it ended with.
             // shortcut: a balance of 0 or $1M and more fails as "settings file rejected", give it
@@ -2540,7 +2625,15 @@ pub fn paper_run_with_stop(
                             code => (code, None),
                         };
                         if shown != e.code {
-                            eprintln!("paper run waiting: {}", e.code);
+                            let why = match e.code {
+                                // Also when only the index is silent: it shares the connection.
+                                OUTAGE | OUTAGE_AFTER_REFUSAL => {
+                                    ": Kalshi did not answer, or sent nothing for a stream it was asked for"
+                                }
+                                CLOSED => ": Kalshi lists no open market",
+                                _ => "",
+                            };
+                            eprintln!("paper run waiting: {}{why}", e.code);
                             shown = e.code;
                         }
                         if e.code == OUTAGE {
@@ -2623,9 +2716,15 @@ pub fn paper_run_with_stop(
             } else {
                 Duration::ZERO
             };
+            let mut key_refused = None;
             let waited = if wait.is_zero() {
                 None
             } else {
+                // Connecting again clears a refusal until it is refused again.
+                let connect = &mut |source| {
+                    key_refused = refused();
+                    connect(source)
+                };
                 let interrupt = unasked.then_some(stop.as_path());
                 let signal = unasked.then_some(stop_signal);
                 settle(
@@ -2672,6 +2771,18 @@ pub fn paper_run_with_stop(
                     stop.display()
                 );
                 None
+            } else if let Some(why) = waited.filter(|why| {
+                clean
+                    && *why != NOT_ENDED
+                    && (*why != NOT_CONNECTED || refused().or(key_refused.take()).is_none())
+                    && stop_requested()
+            }) {
+                // Only the result is missing. An error would only have Docker start the bot again.
+                eprintln!(
+                    "paper run {run_id} stopped; its last market's result was not out after {} minutes ({why}), so its holding is left open: the next start settles it",
+                    wait.as_secs() / 60
+                );
+                None
             } else if let Some(why) = waited {
                 Some(format!(
                     "paper run {run_id} stopped, but its last market's result was not out after {} minutes: {why}",
@@ -2703,7 +2814,11 @@ pub fn paper_run_with_stop(
         let why = match outcome {
             // Only a run the engine stopped restarts: never an unresolved one or one asked to stop.
             Ok(None) => {
-                eprintln!("no paper run started: stop requested ({})", stop.display());
+                if finishing {
+                    eprintln!("no paper run started: this start only finished the earlier stop");
+                } else {
+                    eprintln!("no paper run started: stop requested ({})", stop.display());
+                }
                 return Ok(document(reports));
             }
             Ok(Some((report, why, error))) => {
@@ -2734,9 +2849,11 @@ pub fn paper_run_with_stop(
     }
 }
 
+const NOT_ENDED: &str = "the run had not ended";
+const NOT_CONNECTED: &str = "Kalshi not connected";
 /// Asks for stopped run `run_id`'s pending results as the window's Check remaining outcomes does,
 /// until `run` (its summary) holds none, `limit` passes or the `interrupt` file appears; then,
-/// what it was waiting on. For a wait that can be interrupted, a Kalshi outage or closure does not
+/// what it was waiting on. For a wait the file can interrupt, a Kalshi outage or closure does not
 /// count against `limit`.
 /// Results are read by Kalshi's source task, which reconnects by itself but ends for good when
 /// access is refused; while Kalshi is down the wait connects it again, as the window's Connect does
@@ -2762,8 +2879,8 @@ fn settle(
         }
         if Instant::now() >= settle_by {
             return Ok(Some(match refused {
-                Some("run_active") => "the run had not ended",
-                Some(code) if code != CLOSED => "Kalshi not connected",
+                Some("run_active") => NOT_ENDED,
+                Some(code) if code != CLOSED => NOT_CONNECTED,
                 _ => "Kalshi had not published it",
             }));
         }
@@ -5754,6 +5871,9 @@ pub(crate) mod tests {
             },
         );
         state.stop(Instant::now() + Duration::from_secs(5));
+        if result.is_ok() {
+            finished(workspace).unwrap();
+        }
         (result, connected, requests)
     }
     /// The stop file, once touched, ended a wait for a result before it asked again.
@@ -6126,31 +6246,253 @@ pub(crate) mod tests {
         assert!(!market["settled_net"].is_null());
         assert!(requests.iter().any(|r| r == "CheckSettlement"));
     }
-    /// A last result still missing at the deadline: the summary is printed with the holding
-    /// pending and the command fails, so nobody reads it as final.
-    #[test]
-    fn paper_run_fails_when_the_last_result_is_not_out() {
-        let workspace = Workspace::new();
-        let engine = Engine::open(workspace.0.join("session.sqlite")).map(Arc::new);
-        let text = yes_at_most_50();
-        let (result, _, _) = headless(
+    /// One process on `workspace`, from opening its engine to its end as the command ends. `change`
+    /// sees the name of each request and its reply, and gives the reply the command gets.
+    fn process(
+        workspace: &std::path::Path,
+        signal: &AtomicBool,
+        observe: Observe,
+        refused: &dyn Fn() -> Option<String>,
+        mut change: impl FnMut(&str, Result<Value, Failure>) -> Result<Value, Failure>,
+    ) -> (Result<Value, String>, Vec<String>) {
+        let files = ["strategy.json", "settings.json"].map(|name| workspace.join(name));
+        std::fs::write(&files[0], yes_at_most_50()).unwrap();
+        std::fs::write(&files[1], RUN_SETTINGS).unwrap();
+        let engine = Engine::open(workspace.join("session.sqlite")).map(Arc::new);
+        let state = Mutex::new(NativePaper {
+            observe: Some(observe),
+            ..NativePaper::default()
+        });
+        let mut requests = Vec::new();
+        let result = paper_run_with_stop(
+            workspace,
             &engine,
+            &files,
+            signal,
+            &mut |_, _| Ok(()),
+            refused,
+            &mut |request| {
+                let name = format!("{request:?}");
+                let name = name.split([' ', '{']).next().unwrap().to_owned();
+                let reply = route_request(engine.as_ref().unwrap(), &state, request);
+                requests.push(name);
+                change(requests.last().unwrap(), reply)
+            },
+        );
+        NativePaper::stop_owner(&state, Instant::now() + Duration::from_secs(5));
+        engine.unwrap().stop_and_save().unwrap();
+        if result.is_ok() {
+            finished(workspace).unwrap();
+        }
+        (result, requests)
+    }
+    fn holds(reply: &Result<Value, Failure>) -> bool {
+        let reply = reply.as_ref();
+        reply.is_ok_and(|r| r["run"]["pending_holdings"] == true)
+    }
+    /// Run 1 of `workspace` and the last run's id.
+    fn runs(workspace: &std::path::Path) -> (RunSummary, String) {
+        let engine = Engine::open(workspace.join("session.sqlite")).unwrap();
+        let last = engine.paper_latest().unwrap().unwrap().run_id;
+        (engine.paper_summary(1).unwrap(), last)
+    }
+    /// A start a person makes: it settles run 1's holding, trades in run `run`, and is stopped.
+    fn trades_again(workspace: &std::path::Path, run: &str) -> RunSummary {
+        let stop = workspace.join(STOP_FILE);
+        let (result, requests) = process(
+            workspace,
+            &AtomicBool::new(false),
+            moving(1),
+            &|| None,
+            |name, reply| {
+                if name == "Start" {
+                    assert!(!stop.exists());
+                }
+                if name == "Snapshot" {
+                    std::fs::write(&stop, "").unwrap();
+                }
+                reply
+            },
+        );
+        assert_eq!(result.unwrap()["summary"]["run"]["run_id"], run);
+        assert!(requests.iter().any(|r| r == "Start"));
+        let (first, last) = runs(workspace);
+        assert!(!first.pending_holdings);
+        assert_eq!(last, run);
+        first
+    }
+    /// Issue #142: a stop whose last result is still missing at the deadline ends without an error,
+    /// so Docker does not start the bot again: asked for by the file or a signal, in an outage, in
+    /// a closure, or while Kalshi answers but has no result. The next start settles the holding,
+    /// once.
+    #[test]
+    fn a_stop_with_only_the_last_result_missing_is_final() {
+        let case = |signalled: bool, wait: Option<&'static str>| {
+            let workspace = Workspace::new();
+            let stop = workspace.0.join(STOP_FILE);
+            let signal = AtomicBool::new(false);
+            let (result, requests) = process(
+                &workspace.0,
+                &signal,
+                moving(u64::MAX),
+                &|| None,
+                |name, reply| match name {
+                    "Snapshot" if signalled => {
+                        signal.store(true, Ordering::SeqCst);
+                        reply
+                    }
+                    "Snapshot" => {
+                        std::fs::write(&stop, "").unwrap();
+                        reply
+                    }
+                    "CheckSettlement" => wait.map_or(reply, |code| Err(Failure::new(code))),
+                    _ => reply,
+                },
+            );
+            let report = result.unwrap();
+            assert_eq!(report["summary"]["run"]["pending_holdings"], true);
+            assert_eq!(report["summary"]["run"]["control_state"], "stopped");
+            assert!(requests.iter().any(|r| r == "CheckSettlement"));
+            assert_eq!(stop.exists(), !signalled, "the command's handler leaves it");
+            assert!(runs(&workspace.0).0.pending_holdings);
+            let settled = trades_again(&workspace.0, "2");
+            assert_eq!(trades_again(&workspace.0, "3").cash, settled.cash);
+        };
+        let case = &case;
+        thread::scope(|all| {
+            for signalled in [false, true] {
+                for wait in [None, Some(OUTAGE), Some(OUTAGE_AFTER_REFUSAL), Some(CLOSED)] {
+                    all.spawn(move || case(signalled, wait));
+                }
+            }
+        });
+    }
+    /// The same wait still ends as an error for a refused key, a database fault, or without a stop.
+    #[test]
+    fn a_missing_last_result_hides_no_fault() {
+        for fault in ["key", "storage", "no stop"] {
+            let workspace = Workspace::new();
+            let stop = workspace.0.join(STOP_FILE);
+            let refused = std::cell::Cell::new(false);
+            let (result, _) = process(
+                &workspace.0,
+                &AtomicBool::new(false),
+                moving(u64::MAX),
+                &|| refused.get().then(|| "key refused".into()),
+                |name, reply| match name {
+                    "Snapshot" if fault == "no stop" => {
+                        // Its daily loss limit ended the day.
+                        let mut reply = reply?;
+                        reply["run"]["control_state"] = "stopped".into();
+                        reply["run"]["pending_holdings"] = true.into();
+                        reply["run"]["daily_risk"] =
+                            json!({"stop_reason":"maximum_loss","resume_next_day":false});
+                        Ok(reply)
+                    }
+                    "Snapshot" => {
+                        std::fs::write(&stop, "").unwrap();
+                        reply
+                    }
+                    "CheckSettlement" if fault == "no stop" => Err(Failure::new(CLOSED)),
+                    "CheckSettlement" if fault == "key" => {
+                        refused.set(true);
+                        Err(Failure::new("kalshi_disconnected"))
+                    }
+                    "CheckSettlement" => Err(Failure::new("storage")),
+                    _ => reply,
+                },
+            );
+            let error = result.unwrap_err();
+            let expected = match fault {
+                "key" => "result was not out after 0 minutes: Kalshi not connected",
+                "storage" => "paper run 1: storage",
+                _ => "result was not out after 0 minutes: Kalshi had not published it",
+            };
+            assert!(error.ends_with(expected), "{error}");
+            assert_eq!(stop.exists(), fault != "no stop");
+        }
+    }
+    /// Issue #142: a stop is final. After an error or a crash that follows it, the start Docker
+    /// makes opens no run: it settles the holding, or leaves it, and ends without an error. The
+    /// start after that is a person's, and trades.
+    #[test]
+    fn a_stop_outlives_an_error_after_it() {
+        for published in [true, false] {
+            let workspace = Workspace::new();
+            let stop = workspace.0.join(STOP_FILE);
+            let signal = AtomicBool::new(false);
+            let start = |observe, fails: bool| {
+                process(&workspace.0, &signal, observe, &|| None, |name, reply| {
+                    assert!(fails || name != "Start", "a new run");
+                    if !holds(&reply) || !fails {
+                        return reply;
+                    }
+                    std::fs::write(&stop, "").unwrap();
+                    Err(Failure::new("storage"))
+                })
+            };
+            let (result, _) = start(moving(u64::MAX), true);
+            assert_eq!(result.unwrap_err(), "paper run 1: storage");
+            // Docker's start fails too, and its next one does not.
+            let (result, requests) = start(moving(u64::MAX), true);
+            assert_eq!(result.unwrap_err(), "paper run not started: storage");
+            assert_eq!(requests, ["CheckSettlement"]);
+            let began = Instant::now();
+            let (result, requests) = start(moving(if published { 1 } else { u64::MAX }), false);
+            assert_eq!(result.unwrap(), json!({"earlier_runs": []}));
+            assert!(requests.iter().all(|r| r == "CheckSettlement"));
+            assert!(published || began.elapsed() >= GO_SETTLE_LIMIT);
+            assert!(stop.exists());
+            let (first, last) = runs(&workspace.0);
+            assert_eq!((first.pending_holdings, last.as_str()), (!published, "1"));
+            let settled = trades_again(&workspace.0, "2");
+            assert!(!published || settled.cash == first.cash);
+        }
+    }
+    /// An error without a stop: the next start trades, as Docker's restarts always did. So does a
+    /// start on a workspace an older version stopped, which leaves only the stop file.
+    #[test]
+    fn a_start_trades_unless_an_unfinished_stop_came_before_it() {
+        let workspace = Workspace::new();
+        let (result, _) = process(
             &workspace.0,
-            [&text, RUN_SETTINGS],
+            &AtomicBool::new(false),
             moving(u64::MAX),
-            |_| Ok(()),
-            None,
-            0,
-            any,
+            &|| None,
+            |_, reply| {
+                if holds(&reply) {
+                    return Err(Failure::new("storage"));
+                }
+                reply
+            },
         );
-        let error = result.unwrap_err();
-        assert!(
-            error.ends_with("result was not out after 0 minutes: Kalshi had not published it"),
-            "{error}"
-        );
-        let run = engine.as_ref().unwrap().paper_latest().unwrap().unwrap();
-        assert_eq!(run.control_state, "stopped");
-        assert!(run.pending_holdings);
+        assert_eq!(result.unwrap_err(), "paper run 1: storage");
+        assert!(workspace.0.join(WORKING_FILE).exists());
+        trades_again(&workspace.0, "2");
+        // Whatever moment a kill comes at, `begin` or `finished` leaves one of these.
+        for (stopped, working, finishing) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, false),
+            (true, true, true),
+        ] {
+            for (name, there) in [(STOP_FILE, stopped), (WORKING_FILE, working)] {
+                let _ = std::fs::remove_file(workspace.0.join(name));
+                if there {
+                    std::fs::write(workspace.0.join(name), "").unwrap();
+                }
+            }
+            assert_eq!(begin(&workspace.0), Ok(finishing));
+            assert_eq!(workspace.0.join(STOP_FILE).exists(), finishing);
+            assert!(workspace.0.join(WORKING_FILE).exists());
+        }
+        // A signal that came before the old stop file went is kept.
+        std::fs::remove_file(workspace.0.join(STOP_FILE)).unwrap();
+        let signal = AtomicBool::new(true);
+        let (result, requests) = process(&workspace.0, &signal, moving(1), &|| None, |_, r| r);
+        result.unwrap();
+        assert!(!requests.iter().any(|r| r == "Start"));
+        assert!(workspace.0.join(STOP_FILE).exists());
     }
     /// A holding the last run's wait left pending blocks every new start, so the next command
     /// asks for it first: settled, the new run starts; still pending, nothing starts.
@@ -6173,7 +6515,7 @@ pub(crate) mod tests {
                     |s| s.get("playback_error").is_some(),
                 )
             };
-            assert!(run(moving(u64::MAX)).0.is_err());
+            run(moving(u64::MAX)).0.unwrap();
             let (outcome, _, requests) = run(moving(result));
             let engine = engine.as_ref().unwrap();
             let first = engine.paper_summary(1).unwrap();
@@ -6211,7 +6553,7 @@ pub(crate) mod tests {
                 stop_when,
             )
         };
-        assert!(run(any).0.is_err());
+        run(any).0.unwrap();
         // A settlement check's reply has no playback error field.
         let (outcome, _, requests) =
             run(|s| s.get("playback_error").is_none() && s["run"]["pending_holdings"] == true);
@@ -6235,7 +6577,7 @@ pub(crate) mod tests {
             0,
             any,
         );
-        assert!(result.is_err());
+        drop(result);
         let engine = engine.unwrap();
         let go: i64 = engine.paper_summary(1).unwrap().go_utc_ms.parse().unwrap();
         let held = engine.paper_unsettled(1, i64::MAX, None).unwrap();
@@ -6254,10 +6596,10 @@ pub(crate) mod tests {
         })
     }
     /// Kalshi's stream drops before the close. Its result, read over HTTP, still settles the
-    /// holding; without one, the command says it was waiting on Kalshi. Connect is asked at most
-    /// once per 30 s, and one that fails does not end the wait.
+    /// holding; without one, the holding is left open and the stop still ends without an error.
+    /// Connect is asked at most once per 30 s, and one that fails does not end the wait.
     #[test]
-    fn paper_run_settles_with_kalshi_down_or_says_it_waited_on_kalshi() {
+    fn paper_run_settles_with_kalshi_down_or_leaves_the_holding() {
         let text = yes_at_most_50();
         for result in [18, u64::MAX] {
             let workspace = Workspace::new();
@@ -6289,8 +6631,8 @@ pub(crate) mod tests {
                 assert_eq!(market["filled_quantity"], "1");
                 assert!(!market["settled_net"].is_null());
             } else {
-                let error = outcome.unwrap_err();
-                assert!(error.ends_with(": Kalshi not connected"), "{error}");
+                let report = outcome.unwrap();
+                assert_eq!(report["summary"]["run"]["pending_holdings"], true);
                 assert!(run.pending_holdings);
                 // Go's connect, then one reconnect across the whole wait.
                 assert_eq!(connected, [strategy::Source::Kalshi; 2]);

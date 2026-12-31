@@ -5154,6 +5154,8 @@ struct Trouble {
     markets: Option<Vec<(u32, i64)>>,
     /// The list of markets arrives but cannot be read.
     list_unreadable: bool,
+    /// Market reads get no answer.
+    reads_hang: bool,
 }
 const INDEX: &str = "cfbenchmarks_value";
 const TRADES: &str = "trade";
@@ -5209,6 +5211,9 @@ impl Exchange {
         let path = request.split_whitespace().nth(1).unwrap_or_default();
         let live = path == "/trade-api/ws/v2";
         let failed = if live { now.handshake } else { now.reads };
+        if !live && now.reads_hang {
+            return std::future::pending().await;
+        }
         if !live || failed.is_some() {
             let detail = path.split_once("/markets/").map(|(_, ticker)| ticker);
             let at = now_ms();
@@ -5230,8 +5235,10 @@ impl Exchange {
                         r#"{{"market":{{"ticker":"{ticker}","close_time":"{close}","status":"{status}","result":"{result}"}}}}"#
                     )
                 }
-                (_, Some(_)) if path.ends_with("/exchange/status") => {
-                    r#"{"exchange_active":true}"#.into()
+                (_, Some(rows)) if path.ends_with("/exchange/status") => {
+                    // As Kalshi answered in its closure of 31 December 2026.
+                    let trading = rows.iter().any(|(_, row)| row.contains("active"));
+                    format!(r#"{{"exchange_active":true,"trading_active":{trading}}}"#)
                 }
                 (_, Some(_)) if path.contains("/series/") => {
                     r#"{"series":{"ticker":"KXBTC15M"}}"#.into()
@@ -5516,6 +5523,9 @@ impl Bot {
         })
         .await
         .unwrap();
+        if !card.failed() {
+            crate::paper::finished(&self.dir.path().join("data")).unwrap();
+        }
         let error = card.strategies[0].error.clone();
         self.ends.push((began.elapsed(), error));
         started
@@ -6302,4 +6312,87 @@ async fn failed_market_reads_after_a_closure_still_end_the_start() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unreadable_market_list_after_a_closure_still_ends_the_start() {
     a_closure_hides_no_refusal(closure(), |t| t.list_unreadable = true, "Kalshi").await;
+}
+/// Only a market for later is listed, as Kalshi does shortly before it opens again: still a closure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_waits_out_a_closure_that_lists_only_a_future_market() {
+    let exchange = Exchange::start(Trouble {
+        markets: Some(vec![(5, second_in(20 * 60_000))]),
+        ..Trouble::default()
+    })
+    .await;
+    let mut bot = Bot::new(&reading(&[INDEX, BOOK]));
+    let feed = exchange.feed_of_listed(bot.dir.path());
+    exchange.reopens_after(LIMIT * 5 / 2);
+    assert!(bot.arena(feed).await, "{:?}", bot.ends);
+    assert_eq!(bot.ends[0].1, None);
+    assert!(bot.ends[0].0 > LIMIT * 5 / 2);
+    let asked = exchange.asked.lock().unwrap();
+    assert!(asked.iter().filter(|a| *a == "listed 1").count() > 5);
+}
+/// The next frame `wanted` accepts, read every 20 ms for 40 s at most.
+async fn seen(observe: &crate::paper::Observe, wanted: impl Fn(&crate::paper::Frame) -> bool) {
+    tokio::time::timeout(Duration::from_secs(40), async {
+        while !observe(None).is_some_and(|f| !f.deferred && wanted(&f)) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+/// A new connection has not read the list yet, so an earlier closure says nothing about it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closure_does_not_outlive_its_connection() {
+    use crate::paper::Outage;
+    let exchange = Exchange::start(closure()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let feed = exchange.feed_of_listed(dir.path());
+    connect(&feed, &[BOOK]);
+    let observe = feed.observe(Default::default());
+    seen(&observe, |f| f.outage == Some(Outage::Closed)).await;
+    exchange.set(|t| (t.down, t.reads_hang) = (true, true));
+    seen(&observe, |f| !f.open[0]).await;
+    exchange.set(|t| t.down = false);
+    seen(&observe, |f| f.open[0]).await;
+    let opened = Instant::now();
+    while opened.elapsed() < Duration::from_secs(2) {
+        let frame = observe(None).filter(|f| !f.deferred && f.open[0]);
+        assert!(frame.is_none_or(|f| f.outage.is_none()));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let asked = exchange.asked.lock().unwrap().join(" ");
+    assert_eq!(asked.matches("connected").count(), 2, "{asked}");
+    tokio::task::spawn_blocking(move || feed.shutdown().unwrap())
+        .await
+        .unwrap();
+}
+/// An outage says whether something was refused before it: only one after a clean connection starts
+/// the limit afresh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_outage_after_a_refusal_is_told_apart() {
+    use crate::paper::Outage;
+    for (refused, outage) in [
+        (vec![], Outage::Clean),
+        (vec![(INDEX, 9)], Outage::AfterRefusal),
+        (vec![(INDEX, 18)], Outage::AfterRefusal),
+    ] {
+        let exchange = Exchange::start(Trouble {
+            refused: refused.clone(),
+            ..Trouble::default()
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let feed = exchange.feed(dir.path());
+        connect(&feed, &[INDEX, BOOK]);
+        let observe = feed.observe(Default::default());
+        // Everything has been asked for, and refused, by then.
+        seen(&observe, |f| f.open[0]).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        exchange.set(|t| t.down = true);
+        seen(&observe, |f| f.outage.is_some()).await;
+        assert_eq!(observe(None).unwrap().outage, Some(outage), "{refused:?}");
+        tokio::task::spawn_blocking(move || feed.shutdown().unwrap())
+            .await
+            .unwrap();
+    }
 }

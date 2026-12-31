@@ -4175,6 +4175,25 @@ fn utc_now_ms() -> Result<i64, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A provider task that ends, however it does, takes the outage it reported with it: nothing
+    /// connects again, so no start may wait for it.
+    #[test]
+    fn an_outage_ends_with_the_task_that_reported_it() {
+        let paper = Arc::new(std::sync::Mutex::new(Paper::default()));
+        for refused in [false, true] {
+            paper.lock().unwrap().kalshi_refused = refused;
+            let end = ProviderEnd {
+                series: "KXBTC15M",
+                provider: Provider::Kalshi,
+                why: "cancelled or panicked".into(),
+                paper: paper.clone(),
+            };
+            end.link(Link::Unreachable);
+            assert!(paper.lock().unwrap().outage().is_some());
+            drop(end);
+            assert_eq!(paper.lock().unwrap().outage(), None);
+        }
+    }
     #[test]
     fn a_new_result_page_is_not_already_tried() {
         let worker =

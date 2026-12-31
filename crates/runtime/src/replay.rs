@@ -1402,6 +1402,49 @@ mod tests {
     }
 
     #[test]
+    fn a_strategy_that_stops_early_still_checks_the_file_it_was_reading() {
+        let sample = include_str!("../../../examples/btc15m-reversal-sample.jsonl");
+        let settings = include_str!("../../../examples/paper-settings.example.json");
+        let mut settings: Value = serde_json::from_str(settings).unwrap();
+        settings["profit_target"] = json!("0.1");
+        settings["resume_next_day"] = json!(false);
+        let strategy = include_str!("../../../examples/reversal-2tick.json");
+        let dir = tempfile::tempdir().unwrap();
+        let path = |n| dir.path().join(format!("frames-{n}.jsonl"));
+        let (first, second) = sample.split_at(sample.match_indices('\n').nth(50).unwrap().0 + 1);
+        fs::write(path(1), first).unwrap();
+        fs::write(path(2), second).unwrap();
+
+        let tape = open_recording(dir.path()).unwrap();
+        assert_eq!(tape.info(usize::MAX).unwrap().frames_loaded, 85);
+        let replay = || {
+            let (_, outcome) = replay_strategy_json("s", "s", "s", strategy, &settings, &tape);
+            outcome.report
+        };
+        let before = replay();
+        assert_eq!(before.error, None);
+        assert_eq!(before.control_state, "stopped");
+        assert!(before.frames_replayed < 51, "{}", before.frames_replayed);
+
+        // It never opened the second file, so nothing there can have changed its result.
+        fs::write(path(2), second.replace('5', "6")).unwrap();
+        let after = replay();
+        assert_eq!(after.error, None);
+        assert_eq!(after.frames_replayed, before.frames_replayed);
+        assert_eq!(after.settled_net_usd, before.settled_net_usd);
+
+        // Other bytes in the file it stopped in, beyond where it stopped.
+        let last = first.trim_end().rfind('\n').unwrap() + 1;
+        fs::write(
+            path(1),
+            first[..last].to_owned() + &first[last..].replace('5', "6"),
+        )
+        .unwrap();
+        let error = replay().error.expect("a changed file is noticed");
+        assert!(error.contains("frames-1.jsonl changed"), "{error}");
+    }
+
+    #[test]
     fn segment_writer_enforces_size_caps_after_restart_and_failed_write() {
         let dir = tempfile::tempdir().unwrap();
         let make_writer = |max_segment_bytes, max_total_bytes| {

@@ -810,7 +810,7 @@ impl Segment {
 
 /// Reads a segment's noted bytes and no more.
 struct Noted {
-    file: Take<File>,
+    file: Take<Box<dyn Read>>,
     crc: Crc,
 }
 impl Read for Noted {
@@ -885,7 +885,7 @@ impl Frames {
     fn open(&mut self, segment: Arc<Segment>) -> std::io::Result<()> {
         let empty = segment.bytes == 0;
         let noted = Rc::new(RefCell::new(Noted {
-            file: File::open(&segment.path)?.take(segment.bytes),
+            file: (Box::new(File::open(&segment.path)?) as Box<dyn Read>).take(segment.bytes),
             crc: Crc::new(),
         }));
         self.segment = Some((segment, noted.clone()));
@@ -1559,6 +1559,56 @@ mod tests {
             let error = pass.error.expect(name);
             assert!(error.contains("frames-"), "{name}: {error}");
             assert!(tape.info(usize::MAX).is_err(), "{name}");
+        }
+    }
+
+    /// A disk that refuses one read and works again after it.
+    struct FailsOnce(bool, Box<dyn Read>);
+    impl Read for FailsOnce {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if !std::mem::replace(&mut self.0, true) {
+                return Err(std::io::Error::other("disk fault"));
+            }
+            self.1.read(buffer)
+        }
+    }
+
+    /// Damage is in the file for every pass to see; a failed read is one pass's alone.
+    #[test]
+    fn a_failed_disk_read_fails_the_pass_and_names_the_file() {
+        let frames = feed(Default::default(), 31, 1);
+        let packed = record(&frames, 1 << 20);
+        let packed = fs::read(&segments(packed.path())[0]).unwrap();
+        let mut encoder = Encoder::default();
+        let mut plain = vec![];
+        for frame in &frames {
+            plain.extend_from_slice(encoder.line(frame).unwrap());
+        }
+        for (name, bytes) in [("frames-1.jsonl", plain), ("frames-1.jsonl.gz", packed)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(name);
+            fs::write(&path, bytes).unwrap();
+            let tape = open_recording(dir.path()).unwrap();
+            for summed_up in [false, true] {
+                if summed_up {
+                    tape.info(usize::MAX).unwrap();
+                }
+                let mut pass = tape.lines.frames();
+                assert!(pass.next().is_some());
+                {
+                    let (_, noted) = pass.segment.as_ref().unwrap();
+                    let mut noted = noted.borrow_mut();
+                    assert!(noted.file.limit() > 0, "{name} fits in the read buffer");
+                    let disk = noted.file.get_mut();
+                    let works = std::mem::replace(disk, Box::new(std::io::empty()));
+                    *disk = Box::new(FailsOnce(false, works));
+                }
+                let read = 1 + pass.by_ref().count();
+                assert!(read < frames.len(), "{name}: {read}");
+                let error = pass.error.expect(name);
+                assert!(error.contains(name), "{error}");
+                assert!(error.contains("disk fault"), "{error}");
+            }
         }
     }
 

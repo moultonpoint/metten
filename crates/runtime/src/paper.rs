@@ -248,9 +248,11 @@ impl NativePaper {
                                 _ => None,
                             };
                             if frame.is_none() && !silent {
-                                crate::providers::print_loss(format_args!(
-                                    "all streams, source owner silent"
-                                ));
+                                crate::providers::print_loss(
+                                    observed.series.ticker,
+                                    "strategy",
+                                    format_args!("all streams, source owner silent"),
+                                );
                             }
                             silent = frame.is_none();
                             let frame = frame.unwrap_or_else(|| {
@@ -1566,14 +1568,17 @@ impl Observed {
                                 .filter(|&s| self.epochs.is_some_and(|old| old[s] != epochs[s]))
                                 .map(|s| format!("{:?}", source::STREAMS[s]))
                                 .collect::<Vec<_>>();
-                            crate::providers::print_loss(format_args!(
-                                "{provider:?} {} stream restarted",
-                                moved.join("+")
-                            ));
+                            crate::providers::print_loss(
+                                self.series.ticker,
+                                "strategy",
+                                format_args!("{provider:?} {} stream restarted", moved.join("+")),
+                            );
                         } else {
-                            crate::providers::print_loss(format_args!(
-                                "{provider:?} disconnected: no reason recorded"
-                            ));
+                            crate::providers::print_loss(
+                                self.series.ticker,
+                                "strategy",
+                                format_args!("{provider:?} disconnected: no reason recorded"),
+                            );
                         }
                     }
                     driver.event(
@@ -3804,6 +3809,66 @@ pub(crate) mod tests {
             assert!(frame.seeds.iter().all(|(_, stream, _)| *stream != book));
         });
         assert_eq!(h.disconnects(), 1);
+    }
+    /// A real loss in that same moment is not hidden: after a missed Kalshi message the price sent
+    /// before it is never bought at, and buying waits for a new book snapshot.
+    #[test]
+    fn a_gap_during_a_read_is_still_a_loss() {
+        let mut h = Live::new(Some(&yes_at_most_50()));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (60, "100"), (70, "100"), 0);
+        h.read(open(0) - 1000);
+        h.read(open(0) + 200);
+        assert!(h.participated(0));
+        h.sources.book(0, (40, "100"), (70, "100"), open(0) + 300);
+        let published = h.sources.worker.snapshot(open(0) + 300).unwrap();
+        let delta = |seq: u64| {
+            format!(
+                r#"{{"type":"orderbook_delta","sid":1,"seq":{seq},"msg":{{"market_ticker":"{}","side":"no","price_dollars":"0.60","delta_fp":"1"}}}}"#,
+                ticker(0)
+            )
+        };
+        h.sources.seq[0] += 2;
+        let missed = delta(h.sources.seq[0]);
+        h.sources.kalshi(&missed, open(0) + 310);
+        assert!(published.paper_frame(Some(&[])).unwrap().deferred);
+        h.read(open(0) + 400);
+        assert_eq!(h.disconnects(), 1);
+        assert_eq!(h.bought(0), ("0".into(), "0".into()));
+        h.sources.book(0, (40, "100"), (70, "100"), open(0) + 1000);
+        h.read(open(0) + 1200);
+        assert_eq!(h.disconnects(), 1);
+        assert_eq!(h.bought(0), ("10".into(), "1".into()));
+    }
+    /// Kraken's largest burst seen between two reads was 180 records (issue #177): it is kept
+    /// whole, while more than the queue holds is still a loss.
+    #[test]
+    fn a_kraken_burst_of_the_size_seen_live_is_kept() {
+        let kraken = source::Stream::Kraken as usize;
+        for (burst, lost) in [(180_u64, false), (513, true)] {
+            let mut sources = Sources::new();
+            let _reading = sources.frame(0, Some(&[]));
+            sources.connect(Provider::Kraken, 100);
+            sources.feed(Provider::Kraken, r#"{"method":"subscribe","success":true,"result":{"channel":"trade","symbol":"BTC/USD","snapshot":true}}"#, 100).unwrap();
+            let mut trades = |kind: &str, ids: std::ops::RangeInclusive<u64>, at| {
+                let rows: Vec<_> = ids
+                    .map(|id| format!(r#"{{"symbol":"BTC/USD","price":97000,"trade_id":{id},"timestamp":"2026-12-31T00:00:00Z"}}"#))
+                    .collect();
+                let bytes = format!(
+                    r#"{{"channel":"trade","type":"{kind}","data":[{}]}}"#,
+                    rows.join(",")
+                );
+                sources.feed(Provider::Kraken, &bytes, at).unwrap();
+            };
+            trades("snapshot", 1..=1, 100);
+            for id in 2..=burst {
+                trades("update", id..=id, 200);
+            }
+            let frame = sources.frame(300, Some(&[]));
+            assert_eq!(frame.lost[kraken], lost);
+            let kept = frame.changes.iter().filter(|c| c.1 == kraken).count();
+            assert_eq!(kept as u64, if lost { 0 } else { burst });
+        }
     }
     #[test]
     fn book_burst_observes_the_temporary_ask() {

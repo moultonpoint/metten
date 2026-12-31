@@ -4247,6 +4247,21 @@ mod tests {
         let kalshi = provider_streams(Provider::Kalshi);
         assert_eq!(read.lost, STREAMS.map(|s| kalshi.contains(&s)));
     }
+    /// A source owner that has stopped never publishes again: every stream is lost, at once.
+    #[test]
+    fn a_stopped_source_owner_loses_every_stream() {
+        let mut worker = paper_worker();
+        let stop = watch::channel(false).0;
+        worker.worker_signal = Some(stop.clone());
+        let view = worker.snapshot(0).unwrap();
+        let _listening = view.paper_frame(Some(&[])).unwrap();
+        worker.paper.lock().unwrap().changes.push((0, 0, vec![]));
+        stop.send_replace(true);
+        assert!(matches!(view.paper_frame(Some(&[])), Err(Failure::Stopped)));
+        let paper = worker.paper.lock().unwrap();
+        assert_eq!(paper.lost, [true; 6]);
+        assert!(paper.changes.is_empty());
+    }
     fn paper_feed(worker: &mut SourceWorker, fence: &Fence, bytes: &str, at: u64) {
         let mut item = Intake::new(
             Provider::Coinbase,

@@ -3754,6 +3754,57 @@ pub(crate) mod tests {
         h.read(open(1) + 900);
         assert_eq!(h.disconnects(), 1);
     }
+    /// Kalshi's notice about the market that just opened revokes its market views. A read before
+    /// the worker publishes again still holds the older view (issue #177). Kalshi's book, trades
+    /// and metadata start again; BRTI and Coinbase kept working, and the opening is still entered.
+    #[test]
+    fn a_read_during_the_notice_after_an_opening_loses_no_working_stream() {
+        let mut h = Live::new(None);
+        h.sources.list(&[0, 1], None, 0);
+        h.sources.kalshi(
+            r#"{"type":"subscribed","msg":{"sid":4,"channel":"market_lifecycle_v2"}}"#,
+            0,
+        );
+        h.sources.book(0, (35, "100"), (70, "100"), 0);
+        h.sources.book(1, (35, "100"), (70, "100"), 0);
+        h.read(open(0) - 1000);
+        h.read(open(0) + 200);
+        h.hold(open(0) + 200, open(1) - 800, 4000, |s, at| {
+            s.book(1, (35, "100"), (70, "100"), at)
+        });
+        h.sources.brti(open(1) - 600);
+        h.sources.coinbase("97000", open(1) - 600);
+        h.sources.book(1, (35, "100"), (70, "100"), open(1) - 500);
+        h.read(open(1) - 100);
+        // The arena's shared reader takes every stream while it records.
+        h.observed.reader.as_ref().unwrap().reads([true; 6]);
+        h.sources.worker.advance(open(1) + 200, |_| Ok(())).unwrap();
+        h.sources.tick("97001", open(1) + 210);
+        h.sources.matched("97001", open(1) + 220);
+        let published = h.sources.worker.snapshot(open(1) + 250).unwrap();
+        let notice = format!(
+            r#"{{"type":"market_lifecycle_v2","sid":4,"seq":1,"msg":{{"market_ticker":"{}"}}}}"#,
+            ticker(1)
+        );
+        h.sources.kalshi(&notice, open(1) + 300);
+        // The worker publishes its next view only after the notice is processed.
+        let raced = published.paper_frame(Some(&[]));
+        h.read_with(open(1) + 600, |frame| {
+            assert_eq!(frame.lost, [false; 6]);
+            for stream in [source::Stream::Brti, source::Stream::Coinbase] {
+                assert!(frame.changes.iter().any(|c| c.1 == stream as usize));
+            }
+        });
+        assert!(raced.unwrap().deferred);
+        assert!(h.participated(1));
+        assert_eq!(h.disconnects(), 0);
+        // The notice itself is still a loss, and the book needs a new snapshot.
+        h.read_with(open(1) + 900, |frame| {
+            let book = source::Stream::Book as usize;
+            assert!(frame.seeds.iter().all(|(_, stream, _)| *stream != book));
+        });
+        assert_eq!(h.disconnects(), 1);
+    }
     #[test]
     fn book_burst_observes_the_temporary_ask() {
         for (messages, expected_fill) in [(129_u64, false), (132, true)] {
@@ -4689,10 +4740,10 @@ pub(crate) mod tests {
         assert_ne!(h.state(), "stopped");
     }
     /// A read of an unreadable view (here a provider's failed connection not yet observed as
-    /// stopped) fails, clears the buffer and marks every stream lost, so the next read drops
-    /// nothing silently and mixes no changes across the hole.
+    /// stopped) takes nothing. The next read reports that provider's stream lost and drops its
+    /// changes, and keeps what the other providers sent meanwhile.
     #[test]
-    fn an_unreadable_view_loses_the_buffer() {
+    fn an_unreadable_view_loses_only_the_failed_provider() {
         let mut h = Live::new(Some(&yes_at_most_50()));
         h.sources.list(&[0], None, 0);
         h.sources.book(0, (40, "100"), (60, "100"), 0);
@@ -4702,10 +4753,14 @@ pub(crate) mod tests {
         assert!(h.sources.trade("match", "97001", 1200).is_err());
         h.sources.book(0, (45, "100"), (55, "100"), 1300);
         let view = h.sources.worker.snapshot(1300).unwrap();
-        assert!(view.paper_frame(Some(&[])).is_err());
+        let unread = view.paper_frame(Some(&[]));
         let frame = h.sources.frame(1400, Some(&[]));
-        assert_eq!(frame.lost, [true; 6]);
-        assert!(frame.changes.is_empty());
+        let coinbase = source::Stream::Coinbase;
+        assert_eq!(frame.lost, source::STREAMS.map(|s| s == coinbase));
+        assert!(unread.unwrap().deferred);
+        assert_eq!(frame.changes.len(), 1);
+        assert_eq!(frame.changes[0].1, source::Stream::Book as usize);
+        assert!(!frame.open[strategy::Source::Coinbase as usize]);
     }
     /// BRTI stalls while Kalshi book changes keep arriving: BRTI is heard on its own stream,
     /// so its price lapses and a rule needing it cannot buy until BRTI is heard again.

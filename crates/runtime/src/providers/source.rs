@@ -1886,8 +1886,8 @@ impl SourceView {
             // A new subscription starts from current facts, not the previous reader's loss.
             paper.reset_reader();
         }
-        // Each stream's restart counter, net of view rollovers.
-        let epochs = |paper: &Paper| {
+        // Each stream's live restart counter, net of view rollovers.
+        let live_epochs = |paper: &Paper| {
             STREAMS.map(|s| {
                 self.gates[s as usize]
                     .load(Ordering::SeqCst)
@@ -1912,7 +1912,7 @@ impl SourceView {
                         paper.lose_all("no memory for the read queue");
                     }
                     // A restart before the first draining read must still count as one.
-                    paper.read_epochs = Some(epochs(paper));
+                    paper.read_epochs = Some(live_epochs(paper));
                 }
                 frame.reader = Some(self.paper_reader(paper)?);
             }
@@ -2056,7 +2056,10 @@ impl SourceView {
                     .then_some(crate::paper::Outage::Closed)
             },
             heard_utc: paper.heard.map(|h| h.filter(|ms| *ms <= now).map(utc)),
-            epochs: epochs(&paper),
+            // The counters of the view these prices come from, not the live ones: a gap since the
+            // check above is the next view's, which no longer shows the prices from before it.
+            epochs: STREAMS
+                .map(|s| self.epochs[s as usize].wrapping_sub(paper.view_revocations[s as usize])),
             markets,
             seeds,
             results: paper

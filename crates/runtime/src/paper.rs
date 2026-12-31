@@ -1537,7 +1537,10 @@ impl Observed {
         let last = driver.virtual_ms;
         // Kalshi revokes its market views (book, trades, metadata) just after each opening. Heard
         // in the read that crosses an opening, that revocation is reported one read later, so the
-        // opening is still entered. Every other stream's loss is reported at once.
+        // opening is still entered. It moves the three counters together. A price stream that moved
+        // on its own missed a message: that gap, like every other stream's loss, is reported at
+        // once, because the prices from before it must not be used (issue #180).
+        let reads = self.reads();
         let mut epochs = frame.epochs;
         if let Some(old) = self.epochs
             && self
@@ -1545,11 +1548,17 @@ impl Observed {
                 .iter()
                 .any(|(_, open, _)| last < *open && *open <= at)
         {
-            for stream in crate::providers::MARKET_STREAMS {
-                epochs[stream as usize] = old[stream as usize];
+            let moved = |s: usize| epochs[s].wrapping_sub(old[s]);
+            let market = crate::providers::MARKET_STREAMS.map(|s| s as usize);
+            if market
+                .iter()
+                .all(|&s| !reads[s] || moved(s) == moved(METADATA))
+            {
+                for s in market {
+                    epochs[s] = old[s];
+                }
             }
         }
-        let reads = self.reads();
         let mut lost = [false; 3];
         for (p, (provider, connection, named)) in PROVIDERS.into_iter().enumerate() {
             let read = |s: &usize| provider_of(*s) == p && reads[*s];

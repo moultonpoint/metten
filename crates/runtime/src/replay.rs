@@ -1354,6 +1354,34 @@ mod tests {
         assert_eq!(read, [0, 400, 1_000, 5_000]);
     }
 
+    /// The dashboard sums up a recording first, while the recorder may still be adding to it.
+    #[test]
+    fn a_recording_that_grows_is_summed_up_and_replayed_as_it_was_when_opened() {
+        let sample = include_str!("../../../examples/btc15m-reversal-sample.jsonl");
+        let settings = include_str!("../../../examples/paper-settings.example.json");
+        let settings: Value = serde_json::from_str(settings).unwrap();
+        let strategy = include_str!("../../../examples/reversal-2tick.json");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frames-1.jsonl");
+        let half = sample.match_indices('\n').nth(39).unwrap().0 + 1;
+        fs::write(&path, &sample[..half]).unwrap();
+
+        let tape = open_recording(dir.path()).unwrap();
+        let replay = || {
+            let (_, outcome) = replay_strategy_json("s", "s", "s", strategy, &settings, &tape);
+            assert_eq!(outcome.report.error, None);
+            let mut report = serde_json::to_value(outcome).unwrap();
+            report["report"]["elapsed_ms"] = Value::Null;
+            report
+        };
+        assert_eq!(tape.info().unwrap().frames_loaded, 40);
+        let before = replay();
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(&sample.as_bytes()[half..]).unwrap();
+        assert_eq!(replay(), before);
+        assert_eq!(tape.info().unwrap().frames_loaded, 40);
+    }
+
     #[test]
     fn segment_writer_enforces_size_caps_after_restart_and_failed_write() {
         let dir = tempfile::tempdir().unwrap();

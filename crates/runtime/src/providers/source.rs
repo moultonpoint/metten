@@ -53,6 +53,9 @@ pub struct SourceWorker {
     sids: [Option<u32>; 6],
     #[cfg(test)]
     pub(super) lease: Option<u64>,
+    /// How long the worker is held up before it publishes each view.
+    #[cfg(test)]
+    publish_delay: Duration,
     paper: Arc<std::sync::Mutex<Paper>>,
     _base_charge: Arc<tokio::sync::OwnedSemaphorePermit>,
 }
@@ -474,6 +477,8 @@ impl SourceWorker {
             sids: [None; 6],
             #[cfg(test)]
             lease: None,
+            #[cfg(test)]
+            publish_delay: Duration::ZERO,
             paper: Arc::new(std::sync::Mutex::new(Paper {
                 series,
                 ..Paper::default()
@@ -2672,6 +2677,7 @@ impl Coordinator {
                 if source.observe_stops(at).is_err() || source.advance(at, |_| Ok(())).is_err() {
                     return;
                 }
+                let mut prepared = None;
                 if let Ok(command) = command_rx.try_recv() {
                     match command {
                         SourceCommand::Connection {
@@ -2721,7 +2727,7 @@ impl Coordinator {
                                 }
                                 Ok(())
                             })();
-                            let _ = reply.send(result);
+                            prepared = Some((reply, result));
                         }
                         SourceCommand::Markets {
                             discovered,
@@ -2825,9 +2831,15 @@ impl Coordinator {
                 if source.observe_schedule_loss(at).is_err() {
                     return;
                 }
+                #[cfg(test)]
+                std::thread::sleep(source.publish_delay);
                 match source.snapshot(at) {
                     Ok(view) => {
                         publish.send_replace(Some(Arc::new(view)));
+                        // Only now does a connection that opens see these markets and subscribe to them.
+                        if let Some((reply, result)) = prepared {
+                            let _ = reply.send(result);
+                        }
                         if let Some(reply) = dispatched {
                             let _ = reply.send(Ok(()));
                         }
@@ -4779,6 +4791,24 @@ mod tests {
             [coinbase]
         );
         drop(first);
+    }
+    /// A connection asks for the prices of the markets it sees when it opens. So the fixture markets
+    /// are ready only once they are published, however late the worker is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fixture_markets_are_published_before_they_are_ready() {
+        let mut worker =
+            SourceWorker::prepare_display(memory::Memory::default(), Default::default()).unwrap();
+        worker.publish_delay = Duration::from_millis(100);
+        let mut owner = Coordinator::new();
+        let handle = owner.start_sources(worker).unwrap();
+        let prepared = handle.clone();
+        tokio::task::spawn_blocking(move || prepared.prepare_fixture_markets())
+            .await
+            .unwrap()
+            .unwrap();
+        let view = handle.latest.borrow().clone();
+        assert_eq!(view.map(|v| v.snapshot.markets.len()), Some(2));
+        owner.shutdown(Instant::now() + SHUTDOWN).await.unwrap();
     }
     /// A deferred read takes nothing, so it leaves the counters of the last read that did: a change
     /// held across a restart that a deferred read met is still dropped (issue #180).

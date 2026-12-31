@@ -1000,7 +1000,8 @@ fn run_arena_inner(
 }
 
 /// Until the strategies have ended (`done`): turns the root stop file into the stop signal, and a
-/// stop signal into the stop file, calling `wait` between two looks.
+/// stop signal into the stop file, calling `wait` between two looks. The last look for a signal
+/// comes after that end, so none is missed however fast the strategies stop (issue #182).
 fn watch_stop(
     root: &Path,
     finishing: bool,
@@ -1008,9 +1009,14 @@ fn watch_stop(
     done: &AtomicBool,
     mut wait: impl FnMut(),
 ) {
-    while !done.load(Ordering::SeqCst) {
+    loop {
+        // Read before the signal: an end seen here leaves no signal of this arena unread.
+        let ended = done.load(Ordering::SeqCst);
         if stop.load(Ordering::SeqCst) {
             paper::save_stop(root);
+            break;
+        }
+        if ended {
             break;
         }
         if !finishing && root.join(paper::STOP_FILE).exists() {

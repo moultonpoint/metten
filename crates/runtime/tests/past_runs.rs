@@ -226,6 +226,105 @@ fn a_late_result_and_a_reopened_run_count_once_under_their_own_run() {
     assert_eq!(reopened["runs"][0]["ended_utc_ms"], Value::Null);
 }
 
+/// The `n`th run, which a $1 profit ends for good at the next market.
+fn start_limited(engine: &Engine, n: u8) -> Driver<'_> {
+    let mut start = scenario(saved(engine));
+    start.start_uuid = format!("00000000-0000-4000-8000-{n:012}");
+    start.scenario_revision = OBSERVED_REVISION.into();
+    start.go_utc_ms += i64::from(n) * DAY_MS;
+    start.settings.limits = Some(DailyLimits {
+        maximum_loss: 50 * DOLLAR,
+        profit_target: Some(DOLLAR),
+        resume_next_day: false,
+    });
+    Driver::from_start(engine, start)
+}
+
+/// A reason is shown only where the records prove it ended the run: a limit reached by a result
+/// that came after the end, or before a restart that ended the run first, is not one.
+#[test]
+fn a_reason_is_named_only_when_it_ended_the_run() {
+    let page = Page::new();
+    let ended = |run: usize| {
+        let row = page.runs()["runs"][0].clone();
+        assert_eq!(row["run_id"], run.to_string());
+        assert!(row["ended_utc_ms"].is_i64(), "{row}");
+        (row["control_state"].clone(), row["end_reason"].clone())
+    };
+    let limit = |engine: &Engine, run| {
+        let risk = engine.paper_summary(run).unwrap().daily_risk.unwrap();
+        risk.stop_reason
+    };
+
+    // Ended by a restart; the result that reaches the target comes later.
+    let engine = page.open();
+    buy(&mut start_limited(&engine, 1));
+    drop(engine);
+    let engine = page.open();
+    assert_eq!(ended(1), ("stopped".into(), Value::Null));
+    engine
+        .paper_check_settlement_with(1, vec![result(true)])
+        .unwrap();
+    assert_eq!(limit(&engine, 1).as_deref(), Some("daily_profit"));
+    assert_eq!(ended(1), ("stopped".into(), Value::Null));
+
+    // The target was reached while it ran, but a restart ended it before the limit did.
+    let mut driver = start_limited(&engine, 2);
+    buy(&mut driver);
+    driver.input(901000, Payload::Settlement(result(true)));
+    assert_eq!(limit(&engine, 2).as_deref(), Some("daily_profit"));
+    drop(engine);
+    let engine = page.open();
+    assert_eq!(ended(2), ("stopped".into(), Value::Null));
+
+    // The limit refused the next market, which is how it ends a run.
+    let mut driver = start_limited(&engine, 3);
+    buy(&mut driver);
+    let token = driver.context.tokens[src::Stream::Metadata as usize];
+    let next = "KXBTC15M-PAPER-THIRD";
+    let descriptor = rules::MarketDescriptor {
+        series_id: "btc15m".into(),
+        market_id: next.into(),
+        contract_id: "paper-third".into(),
+        open_ms: 901000,
+        close_ms: 1801000,
+    };
+    let register = src::SourceEvent::RegisterMarket {
+        token,
+        descriptor,
+        bindings: vec![],
+        capabilities: vec![],
+    };
+    driver.source(62000, register);
+    let verified = src::SourceEvent::Metadata {
+        token,
+        market_id: next.into(),
+        verified: true,
+    };
+    driver.source(62000, verified);
+    driver.input(901000, Payload::Settlement(result(true)));
+    if driver.summary.control_state != "stopped" {
+        let market_id = next.into();
+        driver.source(901000, src::SourceEvent::Boundary { market_id });
+    }
+    assert_eq!(ended(3), ("stopped".into(), "daily_profit".into()));
+
+    // A conflicting report blocks a run for good whenever it comes, so it proves no ending. This
+    // is the engine's own write for one that comes after the end.
+    page.edit(
+        "UPDATE paper_runs SET control_state='unresolved',error_code='report_conflict',
+           revision=revision+1 WHERE run_id=3",
+    );
+    assert_eq!(ended(3).0, "unresolved");
+    assert_ne!(ended(3).1, "report_conflict");
+    // An error the engine ended a run with is one.
+    page.edit(
+        "UPDATE paper_runs SET control_state='stopped',error_code='input_gap',
+           revision=revision+1 WHERE run_id=3",
+    );
+    assert_eq!(ended(3).1, "input_gap");
+}
+
 #[test]
 fn a_past_run_opens_to_its_own_markets() {
     let page = Page::new();
@@ -243,8 +342,18 @@ fn a_past_run_opens_to_its_own_markets() {
         assert_eq!(opened["markets"], exported);
     }
     assert_eq!(page.get("/api/strategies/buyer/history?run=9").0, 404);
-    for bad in ["x", "", "-1", "99999999999999999999"] {
-        let path = format!("/api/strategies/buyer/history?run={bad}");
+    for bad in [
+        "run=x",
+        "run=",
+        "run=-1",
+        "run=99999999999999999999",
+        "run",
+        "RUN=1",
+        "r%75n=1",
+        "run=2&run=1",
+        "before=9&run",
+    ] {
+        let path = format!("/api/strategies/buyer/history?{bad}");
         assert_eq!(
             page.get(&path).0,
             400,
@@ -333,11 +442,33 @@ fn a_damaged_past_run_is_named_and_neither_status_nor_a_kept_figure_reads_it() {
         "a lost run must not be guessed"
     );
     assert_eq!(shown["runs"][0], before["runs"][0]);
+    assert_eq!(
+        shown["all_time"]["first_started_utc_ms"],
+        Value::Null,
+        "a later run's start is not when the record began"
+    );
     let lost = &shown["runs"][1];
     assert_eq!(lost["run_id"], "1");
     assert!(lost["error"].is_string());
     for field in ["trades", "wins", "settled_net_usd", "total_fees_usd"] {
         assert_eq!(lost[field], Value::Null, "{field}");
+    }
+
+    // With no run left to count, no count is known either.
+    page.edit(&DAMAGE_RUN_1.replace("run_id=1", "run_id=2"));
+    page.edit("UPDATE paper_runs SET revision=revision+1 WHERE run_id=2");
+    let all = &page.runs()["all_time"];
+    assert_eq!(all["unreadable_runs"], serde_json::json!(["1", "2"]));
+    for field in [
+        "trades",
+        "settled_trades",
+        "unsettled_trades",
+        "wins",
+        "losses",
+        "settled_net_usd",
+        "total_fees_usd",
+    ] {
+        assert_eq!(all[field], Value::Null, "{field}");
     }
 }
 
@@ -403,6 +534,9 @@ fn multiply(page: &Page, runs: i64, markets: i64) {
 fn two_hundred_runs_are_paged_and_reading_them_does_not_hold_up_trading() {
     let page = Page::new();
     played(&page, 1, true);
+    let other = page.dir.path().join("arena/other");
+    fs::create_dir(&other).unwrap();
+    fs::copy(page.db(), other.join("session.sqlite")).unwrap();
     multiply(&page, 200, 5000);
     let path = "/api/strategies/buyer/runs";
     let timed = |path: &str| {
@@ -419,21 +553,58 @@ fn two_hundred_runs_are_paged_and_reading_them_does_not_hold_up_trading() {
         alone = alone.max(from.elapsed());
     }
     println!("slowest of 5000 engine writes with nobody reading: {alone:?}");
-    let (first, cold) = std::thread::scope(|scope| {
+    // Whether everything written so far is folded out of the log. A snapshot older than the last
+    // write prevents it, so a fold during the read shows the reader let go of its snapshot.
+    let log = Connection::open(page.db()).unwrap();
+    let folded = || {
+        log.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+            Ok(r.get::<_, i64>(1)? == r.get::<_, i64>(2)?)
+        })
+        .unwrap()
+    };
+    let from = std::time::Instant::now();
+    let (first, cold, folds, other) = std::thread::scope(|scope| {
         let reading = scope.spawn(|| timed(path));
         // The engine keeps committing while the page reads the same database.
         let mut slowest = std::time::Duration::ZERO;
-        let mut writes = 0;
+        let (mut folds, mut other) = (Vec::new(), None);
         while !reading.is_finished() {
-            let from = std::time::Instant::now();
+            let write = std::time::Instant::now();
             saved(&engine);
-            slowest = slowest.max(from.elapsed());
-            writes += 1;
+            slowest = slowest.max(write.elapsed());
+            while !folded() && !reading.is_finished() {
+                // The read is under way: ask for another strategy's runs too.
+                other.get_or_insert_with(|| {
+                    scope.spawn(|| {
+                        let asked = from.elapsed();
+                        timed("/api/strategies/other/runs");
+                        (asked, from.elapsed())
+                    })
+                });
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            folds.push(from.elapsed());
         }
-        println!("{writes} engine writes during the first read, slowest {slowest:?}");
-        assert!(writes > 0, "nothing was written during the read");
-        reading.join().unwrap()
+        println!(
+            "{} engine writes during the first read, slowest {slowest:?}",
+            folds.len()
+        );
+        let (first, cold) = reading.join().unwrap();
+        let other = other.expect("the read held no snapshot").join().unwrap();
+        (first, cold, folds, other)
     });
+    let during = folds
+        .iter()
+        .filter(|at| (cold / 4..cold * 3 / 4).contains(at));
+    let during = during.count();
+    println!("{during} of them folded in the middle half of the read");
+    assert!(during > 0, "one snapshot was held for the whole read");
+    println!(
+        "another strategy's runs, asked at {:?}, came at {:?}",
+        other.0, other.1
+    );
+    assert!(other.0 < cold / 2, "asked too late to tell");
+    assert!(other.1 > cold * 3 / 4, "two past-run requests read at once");
     let (again, warm) = timed(path);
     assert_eq!(first, again);
     println!("runs request on 200 runs and 5,000 markets: first {cold:?}, then {warm:?}");

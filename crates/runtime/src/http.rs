@@ -968,11 +968,18 @@ async fn handle_request(
             }
             let before = parse_query_i64(query.as_deref(), "before");
             let run = parse_query_i64(query.as_deref(), "run").filter(|run| *run > 0);
-            let asked = query.iter().flat_map(|q| q.split('&'));
-            if run.is_none() && asked.into_iter().any(|pair| pair.starts_with("run=")) {
+            // Anything but one plain `run=` and `before=` could be a run asked for in another
+            // form, and must not be answered with the current run.
+            let count = |key: &str| {
+                let pairs = query.iter().flat_map(|q| q.split('&'));
+                pairs.filter(|pair| pair.starts_with(key)).count()
+            };
+            let (runs, befores, all) = (count("run="), count("before="), count(""));
+            let unknown = query.as_deref().is_some_and(|q| !q.is_empty()) && runs + befores != all;
+            if unknown || runs > 1 || runs == 1 && run.is_none() {
                 return json_response(
                     StatusCode::BAD_REQUEST,
-                    &json!({ "error": "invalid run" }),
+                    &json!({ "error": "expected run=<number> or before=<number> only" }),
                     is_head,
                 );
             }
@@ -1404,6 +1411,16 @@ mod tests {
             }]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn an_unreadable_database_is_named_without_its_folder() {
+        let db = Path::new("/private/place/arena/buyer/session.sqlite");
+        let shown = unreadable("buyer", db, &format!("unable to open: {}", db.display()));
+        assert_eq!(
+            shown,
+            "the saved records of 'buyer' cannot be read: unable to open: session.sqlite"
+        );
     }
 
     #[test]

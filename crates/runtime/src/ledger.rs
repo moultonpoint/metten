@@ -480,7 +480,7 @@ pub struct RunRecord {
     pub started_utc_ms: Option<i64>,
     /// The last moment the run evaluated; absent while it is open or if it never did.
     pub ended_utc_ms: Option<i64>,
-    /// The error or daily limit that ended it; absent when its record names neither.
+    /// The error or daily limit that ended it; absent unless the records prove that it did.
     pub end_reason: Option<String>,
     /// Markets bought in: settled, or still unsettled.
     pub trades: Option<u64>,
@@ -496,18 +496,19 @@ pub struct RunRecord {
 }
 
 /// A strategy's settled results over every readable run, the current one included. Balances are
-/// left out: each run starts again from its own.
+/// left out: each run starts again from its own. Counts are absent, as money is, when there are
+/// runs but none can be read.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct AllTimeRecord {
     pub runs: usize,
     /// Runs counted in `runs` but in no other figure here.
     pub unreadable_runs: Vec<String>,
     pub first_started_utc_ms: Option<i64>,
-    pub trades: u64,
-    pub settled_trades: u64,
-    pub unsettled_trades: u64,
-    pub wins: u64,
-    pub losses: u64,
+    pub trades: Option<u64>,
+    pub settled_trades: Option<u64>,
+    pub unsettled_trades: Option<u64>,
+    pub wins: Option<u64>,
+    pub losses: Option<u64>,
     pub settled_net_usd: Option<String>,
     pub total_fees_usd: Option<String>,
 }
@@ -558,12 +559,14 @@ impl KeptRuns {
                 continue;
             }
             let run = &self.0[&id];
-            let count = |n: Option<u64>| n.unwrap_or(0);
-            all.trades += count(run.record.trades);
-            all.settled_trades += count(run.record.settled_trades);
-            all.unsettled_trades += count(run.record.unsettled_trades);
-            all.wins += count(run.record.wins);
-            all.losses += count(run.record.losses);
+            let add = |all: &mut Option<u64>, one: Option<u64>| {
+                *all = Some(all.unwrap_or(0) + one.unwrap_or(0));
+            };
+            add(&mut all.trades, run.record.trades);
+            add(&mut all.settled_trades, run.record.settled_trades);
+            add(&mut all.unsettled_trades, run.record.unsettled_trades);
+            add(&mut all.wins, run.record.wins);
+            add(&mut all.losses, run.record.losses);
             net = net.saturating_add(run.net);
             fees = fees.saturating_add(run.fees);
         }
@@ -571,8 +574,13 @@ impl KeptRuns {
         all.first_started_utc_ms = (ids.first())
             .and_then(|id| self.0.get(id))
             .and_then(|run| run.record.started_utc_ms);
-        all.settled_net_usd = settled_usd(all.settled_trades, net);
-        all.total_fees_usd = (all.trades > 0).then(|| format_usd_1e8(fees));
+        if ids.is_empty() {
+            let none = Some(0);
+            (all.trades, all.settled_trades, all.unsettled_trades) = (none, none, none);
+            (all.wins, all.losses) = (none, none);
+        }
+        all.settled_net_usd = settled_usd(all.settled_trades.unwrap_or(0), net);
+        all.total_fees_usd = (all.trades > Some(0)).then(|| format_usd_1e8(fees));
 
         let older = ids
             .iter()
@@ -606,9 +614,10 @@ impl KeptRuns {
         if self.0.get(&id).is_some_and(|kept| kept.summary == summary) {
             return Ok(());
         }
-        let scored = score_markets(Some(&run), &reader.markets(id)?);
+        let markets = reader.markets(id)?;
+        let scored = score_markets(Some(&run), &markets);
         let kept = KeptRun {
-            record: run_record(&run, &scored),
+            record: run_record(&run, &markets, &scored),
             net: scored.settled_net_sum,
             fees: scored.total_fees,
             summary,
@@ -623,13 +632,24 @@ fn settled_usd(settled_trades: u64, net: i64) -> Option<String> {
     (settled_trades > 0 || net != 0).then(|| format_usd_1e8(net))
 }
 
-fn run_record(run: &RunSummary, scored: &ScoredMetrics) -> RunRecord {
+/// What ended a stopped run, as far as its records prove it.
+fn end_reason(run: &RunSummary, markets: &[MarketReceipt]) -> Option<String> {
+    // A conflicting report is recorded on a run whenever it comes, so also long after the end.
+    let error = (run.error_code.clone()).filter(|code| code != "report_conflict");
+    // A limit reached is not yet an ending: its result may have come after the run stopped, or a
+    // restart before the limit did anything. It ends a run by refusing its next market, for good
+    // unless the run resumes the next day, and that market's record says so.
+    let refused = |m: &MarketReceipt| m.risk_block.as_deref() == Some("daily_entry_block");
+    let limit = (run.daily_risk.as_ref())
+        .filter(|risk| !risk.resume_next_day && markets.iter().any(refused))
+        .and_then(|risk| risk.stop_reason.clone());
+    error.or(limit)
+}
+
+fn run_record(run: &RunSummary, markets: &[MarketReceipt], scored: &ScoredMetrics) -> RunRecord {
     let go = run.go_utc_ms.parse::<i64>().ok();
     let evaluated = run.last_evaluated_through_ms.parse::<i64>().ok();
     let over = matches!(run.control_state.as_str(), "stopped" | "unresolved");
-    let limit = (run.daily_risk.as_ref())
-        .filter(|risk| !risk.resume_next_day)
-        .and_then(|risk| risk.stop_reason.clone());
     let settled = scored.markets_traded - scored.unsettled_markets;
     RunRecord {
         run_id: run.run_id.clone(),
@@ -638,7 +658,7 @@ fn run_record(run: &RunSummary, scored: &ScoredMetrics) -> RunRecord {
         started_utc_ms: go,
         ended_utc_ms: (go.zip(evaluated.filter(|ms| over && *ms > 0)))
             .and_then(|(go, ms)| go.checked_add(ms)),
-        end_reason: run.error_code.clone().or(limit).filter(|_| over),
+        end_reason: over.then(|| end_reason(run, markets)).flatten(),
         trades: Some(scored.markets_traded),
         settled_trades: Some(settled),
         unsettled_trades: Some(scored.unsettled_markets),

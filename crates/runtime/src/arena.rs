@@ -1854,7 +1854,8 @@ mod tests {
         let past = ledger::KeptRuns::default().read(&path, None).unwrap();
         let ids: Vec<_> = past.runs.iter().map(|r| r.run_id.as_str()).collect();
         assert_eq!(ids, ["2", "1"]);
-        assert_eq!((past.all_time.runs, past.all_time.settled_trades), (2, 1));
+        let all = &past.all_time;
+        assert_eq!((all.runs, all.settled_trades), (2, Some(1)));
         assert_eq!(
             (past.runs[0].trades, past.runs[1].losses),
             (Some(0), Some(1))

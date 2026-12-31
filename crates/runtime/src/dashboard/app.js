@@ -437,6 +437,8 @@
   function mergeRuns(shown, latest) {
     if (!shown || !latest.runs.length || !latest.next_cursor) return latest;
     const oldest = Number(latest.runs[latest.runs.length - 1].run_id);
+    // Joined only where the two overlap, so no run between them goes missing unnoticed.
+    if (!shown.runs.some((run) => Number(run.run_id) >= oldest)) return latest;
     const older = shown.runs.filter((run) => Number(run.run_id) < oldest);
     return older.length ? { ...latest, runs: [...latest.runs, ...older], next_cursor: shown.next_cursor } : latest;
   }
@@ -509,12 +511,18 @@
     journalRows: [],
     journalNextCursor: null,
     journalRun: null, // the past run the journal is asked for; null for the current one
-    shownRun: null, // the run its rows belong to
+    rowsOf: "", // the strategy and run the journal's rows belong to, as marketsKey names them
+    rowsNote: "", // why there are no rows yet
+    historyLoad: null, // the latest load of the first markets, settled or not
+    historyFailedMs: 0,
     runs: null, // the selected strategy's runs, as last answered, and whose they are
+    runRows: new Map(), // run id -> its row in the list
     runsSlug: "",
     runsKey: "", // what they were read for
     runsFailedMs: 0,
     runsSeq: 0,
+    runsPressed: "", // the strategy Load Earlier Runs waits or loads for
+    runsLoad: null, // the load of runs under way; one at a time, so none is dropped for another
     overviewReplayOutcomes: null, // populated when user clicks Run Replay Benchmark in Standby
     overviewReplayMeta: null,
     overviewChartSlug: "",
@@ -1125,11 +1133,7 @@
     if (state.journalMode === "arena" && state.selectedSlug) {
       const active = liveStrategies.find((s) => s.slug === state.selectedSlug);
       if (active) {
-        const sig = strategySignature(active);
-        if (state.lastSelectedSignature && sig !== state.lastSelectedSignature && !state.journalRun) {
-          loadStrategyHistory(state.selectedSlug, null);
-        }
-        state.lastSelectedSignature = sig;
+        refreshHistory(active);
       }
     }
     refreshRuns();
@@ -1307,12 +1311,54 @@
     if (openJournalView) switchView("journal");
   }
 
+  const selectedScore = () => {
+    const strategies = (state.status && state.status.scorecard && state.status.scorecard.strategies) || [];
+    return strategies.find((s) => s.slug === state.selectedSlug);
+  };
+  const marketsKey = (slug, run) => `${slug}/${run || ""}`;
+
+  // Reads the current run's markets again when its figures changed, and any that failed to load.
+  function refreshHistory(active) {
+    const sig = strategySignature(active);
+    const changed = !state.journalRun && state.lastSelectedSignature && sig !== state.lastSelectedSignature;
+    // Earlier markets being loaded come first, unless they are now another run's.
+    if (changed && state.loadingMore && state.rowsOf === marketsKey(active.slug, active.run_id)) return;
+    if (!state.lastSelectedSignature || state.journalRun) state.lastSelectedSignature = sig;
+    if (changed || retryDue(state.historyFailedMs)) loadStrategyHistory(active.slug, null);
+  }
+
+  const retryDue = (failedMs) => failedMs > 0 && Date.now() - failedMs > 30000;
+
+  // Rows never stand under another strategy's or run's name: they go as soon as one is chosen.
+  function clearMarkets(slug, run) {
+    const score = selectedScore();
+    const name = (score && score.name) || slug;
+    state.rowsOf = marketsKey(slug, run);
+    state.journalRows = [];
+    state.journalNextCursor = null;
+    $("journal-subtitle").textContent = name;
+    noteMarkets("Loading…");
+    if (!state.overviewReplayOutcomes) {
+      $("overview-chart-title").textContent = `Profit Over Time: ${name}`;
+      $("overview-chart-meta").textContent = "";
+    }
+  }
+
+  // Says in the places of the rows and the chart why they are empty.
+  function noteMarkets(note) {
+    state.rowsNote = note;
+    renderJournalTable();
+    if (!state.overviewReplayOutcomes) renderEquityChart($("overview-chart-wrap"), [], note);
+  }
+
   function showReplayInJournal(outcome, recordingPath, openJournalView) {
     state.journalMode = "replay";
     state.journalRows = Array.isArray(outcome.markets) ? outcome.markets : [];
     state.journalNextCursor = null;
     state.journalRun = null;
-    state.shownRun = null;
+    state.rowsOf = "";
+    state.rowsNote = "";
+    state.historyFailedMs = 0;
     refreshRuns();
 
     const badge = $("badge-journal-origin");
@@ -1333,7 +1379,13 @@
     if (openJournalView) switchView("journal");
   }
 
-  async function loadStrategyHistory(slug, beforeCursor) {
+  function loadStrategyHistory(slug, beforeCursor) {
+    const load = fetchStrategyHistory(slug, beforeCursor);
+    if (!beforeCursor) state.historyLoad = load;
+    return load;
+  }
+
+  async function fetchStrategyHistory(slug, beforeCursor) {
     if (!slug) return;
     if (beforeCursor && state.loadingMore) return;
     const seq = ++state.historySeq;
@@ -1343,6 +1395,14 @@
     if (beforeCursor) state.loadingMore = true;
 
     const run = state.journalRun;
+    const active = selectedScore();
+    const wanted = marketsKey(slug, run || (active && active.run_id));
+    const again = state.historyFailedMs > 0 && state.rowsOf === wanted;
+    if (!beforeCursor) {
+      state.historyFailedMs = 0;
+      if (active) state.lastSelectedSignature = strategySignature(active);
+      if (state.rowsOf !== wanted) clearMarkets(slug, run || (active && active.run_id));
+    }
     const query = [run && `run=${encodeURIComponent(run)}`, beforeCursor && `before=${encodeURIComponent(beforeCursor)}`].filter(Boolean);
     const url = `/api/strategies/${encodeURIComponent(slug)}/history${query.length ? `?${query.join("&")}` : ""}`;
     try {
@@ -1352,16 +1412,24 @@
       if (seq !== state.historySeq || state.journalMode !== "arena") return;
 
       const incoming = Array.isArray(data.markets) ? data.markets : [];
+      const answered = data.run && data.run.run_id ? marketsKey(slug, data.run.run_id) : state.rowsOf;
       if (beforeCursor) {
+        // A new run started meanwhile, so these are not earlier markets of the rows shown.
+        if (answered !== state.rowsOf) {
+          clearMarkets(slug, data.run.run_id);
+          loadStrategyHistory(slug, null);
+          return;
+        }
         const seen = new Set(state.journalRows.map((r) => String(r.paper_market_id)));
         for (const row of incoming) {
           if (!seen.has(String(row.paper_market_id))) state.journalRows.push(row);
         }
       } else {
         state.journalRows = incoming;
+        state.rowsOf = answered;
       }
+      state.rowsNote = "";
       state.journalNextCursor = data.next_cursor || null;
-      state.shownRun = run;
       $("journal-subtitle").textContent = `${data.name}, ${data.mode === "live" ? "real money" : "paper money"}`;
       renderJournalTable();
 
@@ -1373,13 +1441,11 @@
         renderEquityChart($("overview-chart-wrap"), state.journalRows, "No finished trades yet for this strategy.");
       }
     } catch (err) {
-      if (err && err.name === "AbortError") return;
-      // The rows still shown are the ones before, so the page must keep naming their run.
-      if (seq === state.historySeq) {
-        state.journalRun = state.shownRun;
-        renderSkipBar();
-      }
-      showBanner(`Unable to load journal for ${slug}: ${err.message}`, "loss");
+      if ((err && err.name === "AbortError") || seq !== state.historySeq || state.journalMode !== "arena") return;
+      state.historyFailedMs = Date.now();
+      // Rows still shown are this run's own, only older.
+      if (state.rowsNote) noteMarkets("These markets could not be loaded. Trying again in half a minute.");
+      if (!again) showBanner(`Unable to load journal for ${slug}: ${err.message}`, "loss");
     } finally {
       if (beforeCursor) state.loadingMore = false;
     }
@@ -1388,6 +1454,7 @@
   // Shows the markets of one past run, or of the current run for null.
   function openRun(run) {
     state.journalRun = run;
+    renderJournalRun();
     renderSkipBar();
     return loadStrategyHistory(state.selectedSlug, null);
   }
@@ -1397,40 +1464,74 @@
   function refreshRuns() {
     const arena = state.journalMode === "arena";
     $("record-panel").hidden = $("runs-panel").hidden = !arena;
-    if (!arena || state.activeView !== "journal" || !state.selectedSlug) return;
-    const strategies = (state.status && state.status.scorecard && state.status.scorecard.strategies) || [];
-    const active = strategies.find((s) => s.slug === state.selectedSlug);
+    if (state.runsSlug !== state.selectedSlug) {
+      Object.assign(state, { runs: null, runsSlug: state.selectedSlug, runsKey: "", runsFailedMs: 0, runsLoad: null });
+      state.runsSeq += 1;
+      renderRuns("Loading…");
+    }
+    if (!arena || state.activeView !== "journal" || !state.selectedSlug || state.runsLoad) return;
+    const active = selectedScore();
     if (!active) return;
     const key = strategySignature(active);
-    const retry = state.runsFailedMs && Date.now() - state.runsFailedMs > 30000;
-    if (key !== state.runsKey || retry) loadRuns(key, null);
+    if (key !== state.runsKey || retryDue(state.runsFailedMs)) loadRuns(key, null);
   }
 
-  async function loadRuns(key, beforeCursor) {
-    const slug = state.selectedSlug;
+  function loadRuns(key, beforeCursor) {
+    const load = fetchRuns(key, beforeCursor).finally(() => { if (state.runsLoad === load) state.runsLoad = null; });
+    state.runsLoad = load;
+    return load;
+  }
+
+  async function fetchRuns(key, beforeCursor) {
+    const slug = state.runsSlug;
     const seq = ++state.runsSeq;
     state.runsKey = key;
     state.runsFailedMs = 0;
-    if (state.runsSlug !== slug) {
-      state.runs = null;
-      state.runsSlug = slug;
-      renderRuns("Loading…");
-    }
-    $("btn-more-runs").disabled = Boolean(beforeCursor);
-    try {
-      const query = beforeCursor ? `?before=${encodeURIComponent(beforeCursor)}` : "";
+    const read = async (before) => {
+      const query = before ? `?before=${encodeURIComponent(before)}` : "";
       const res = await fetch(`/api/strategies/${encodeURIComponent(slug)}/runs${query}`, { headers: { Accept: "application/json" } });
       const data = await res.json().catch(() => ({}));
-      if (seq !== state.runsSeq) return;
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      state.runs = beforeCursor && state.runs ? { ...data, runs: [...state.runs.runs, ...data.runs] } : mergeRuns(state.runs, data);
+      return data;
+    };
+    try {
+      let data = await read(beforeCursor);
+      if (seq !== state.runsSeq) return;
+      if (beforeCursor && data.current_run_id === state.runs.current_run_id) {
+        data = { ...data, runs: [...state.runs.runs, ...data.runs] };
+      } else {
+        // A newer run is current by now, so its page is not joined to this list: read the first one.
+        if (beforeCursor) data = await read(null);
+        if (seq !== state.runsSeq) return;
+        data = mergeRuns(state.runs, data);
+      }
+      state.runs = data;
       renderRuns(recordNote(data));
     } catch (err) {
       if (seq !== state.runsSeq) return;
       state.runsFailedMs = Date.now();
       renderRuns(`Past runs could not be loaded${state.runs ? ", so these figures may be old" : ""}: ${err.message}`);
+    }
+  }
+
+  // A press while the list is being refreshed waits for that, so neither is lost.
+  async function loadEarlierRuns() {
+    const slug = state.runsSlug;
+    if (state.runsPressed === slug) return;
+    state.runsPressed = slug;
+    try {
+      while (state.runsLoad) await state.runsLoad;
+      const shown = state.runs && state.runs.runs.length;
+      if (slug !== state.runsSlug || !shown || !state.runs.next_cursor) return;
+      await loadRuns(state.runsKey, state.runs.next_cursor);
+      // The button goes with the last page; a keyboard user goes on at the first run it brought.
+      const button = $("btn-more-runs");
+      if (button.hidden && slug === state.runsSlug && document.activeElement === button) {
+        const next = $("runs-tbody").children[shown];
+        if (next) next.lastChild.firstChild.focus();
+      }
     } finally {
-      if (seq === state.runsSeq) $("btn-more-runs").disabled = false;
+      if (state.runsPressed === slug) state.runsPressed = "";
     }
   }
 
@@ -1446,13 +1547,12 @@
     const record = $("record-tbody");
     const list = $("runs-tbody");
     record.replaceChildren();
-    list.replaceChildren();
     $("btn-more-runs").hidden = !(data && data.next_cursor);
     $("runs-count").textContent = data ? `${data.runs.length} of ${data.all_time.runs} runs shown` : "";
     const count = (value) => (value === null || value === undefined ? "—" : String(value));
     const empty = (tbody) => {
       const tr = tableRow();
-      tr.appendChild(el("td", { role: "cell", colspan: "7", class: "empty-cell" }, data ? "No runs recorded yet." : "—"));
+      tr.appendChild(el("td", { role: "cell", colspan: "7", class: "empty-cell" }, data && !data.all_time.runs ? "No runs recorded yet." : "—"));
       tbody.appendChild(tr);
     };
 
@@ -1473,48 +1573,67 @@
       record.appendChild(tr);
     }
 
-    if (!data || !data.runs.length) return empty(list);
-    for (const run of data.runs) {
+    if (!data || !data.runs.length) {
+      state.runRows.clear();
+      list.replaceChildren();
+      return empty(list);
+    }
+    // Rows stay in place and only their cells change, so a reader keeps the button they are on.
+    const kept = new Set(data.runs.map((run) => state.runRows.get(run.run_id)));
+    for (const tr of [...list.children]) if (!kept.has(tr)) list.removeChild(tr);
+    for (const id of [...state.runRows.keys()]) if (!data.runs.some((run) => run.run_id === id)) state.runRows.delete(id);
+    data.runs.forEach((run, i) => {
       const current = run.run_id === data.current_run_id;
       const ending = runEnding(run);
-      const shown = current ? !state.shownRun : state.shownRun === run.run_id;
-      const tr = tableRow({ "data-selected": shown ? "true" : "false" });
+      const tr = state.runRows.get(run.run_id) || runRow(run.run_id);
+      state.runRows.set(run.run_id, tr);
+      if (list.children[i] !== tr) list.insertBefore(tr, list.children[i] || null);
       const name = tableCell("Run");
       name.appendChild(el("strong", null, `Run ${run.run_id}${current ? (typeof ending.ended === "string" ? ", current" : ", latest") : ""}`));
       name.appendChild(el("span", { class: "code-note" }, run.strategy_version_id ? `strategy version ${run.strategy_version_id}` : "strategy version not known"));
-      tr.appendChild(name);
-      tr.appendChild(tableCell("Started", startedText(run.started_utc_ms)));
-      tr.appendChild(tableCell("Ended", typeof ending.ended === "string" ? ending.ended : startedText(ending.ended)));
       const why = tableCell("Why it ended");
       why.appendChild(withCode(ending.why, ending.code));
-      tr.appendChild(why);
-      tr.appendChild(tableCell("Trades made", run.unsettled_trades ? `${run.trades} (${run.unsettled_trades} not settled)` : count(run.trades), "num"));
-      tr.appendChild(tableCell("Profit / loss", formatUsdString(run.settled_net_usd, true), signClass(run.settled_net_usd)));
-      const act = tableCell("Markets", null, "num");
-      const btn = el("button", { type: "button", class: "btn btn--sm", "aria-label": `Markets of run ${run.run_id}` }, "Markets");
-      btn.disabled = Boolean(run.error);
-      btn.addEventListener("click", async () => {
-        await openRun(current ? null : run.run_id);
-        $("journal-run-title").scrollIntoView({ block: "start" });
-        $("journal-run-title").focus({ preventScroll: true });
-      });
-      act.appendChild(btn);
-      tr.appendChild(act);
-      list.appendChild(tr);
-    }
+      const cells = [
+        name,
+        tableCell("Started", startedText(run.started_utc_ms)),
+        tableCell("Ended", typeof ending.ended === "string" ? ending.ended : startedText(ending.ended)),
+        why,
+        tableCell("Trades made", run.unsettled_trades ? `${run.trades} (${run.unsettled_trades} not settled)` : count(run.trades), "num"),
+        tableCell("Profit / loss", formatUsdString(run.settled_net_usd, true), signClass(run.settled_net_usd)),
+      ];
+      cells.forEach((cell, n) => tr.replaceChild(cell, tr.children[n]));
+      tr.children[cells.length].children[0].disabled = Boolean(run.error);
+    });
+    renderJournalRun();
   }
 
-  // Marks the run whose markets are shown, without rebuilding the list under the reader's focus.
+  // A run's row, its cells still empty and its button in the last one.
+  function runRow(id) {
+    const tr = tableRow();
+    for (let n = 0; n < 6; n += 1) tr.appendChild(tableCell(""));
+    const act = tableCell("Markets", null, "num");
+    const btn = el("button", { type: "button", class: "btn btn--sm", "aria-label": `Markets of run ${id}` }, "Markets");
+    btn.addEventListener("click", async () => {
+      const score = selectedScore();
+      const current = id === state.runs.current_run_id && !(score && score.run_id && score.run_id !== id);
+      await openRun(current ? null : id);
+      $("journal-run-title").scrollIntoView({ block: "start" });
+      $("journal-run-title").focus({ preventScroll: true });
+    });
+    act.appendChild(btn);
+    tr.appendChild(act);
+    return tr;
+  }
+
+  // Names the run whose markets are shown, and marks it in the list.
   function renderJournalRun() {
     const replay = state.journalMode !== "arena";
-    $("journal-run-title").textContent = replay ? "Markets in This Replay" : state.shownRun ? `Markets in Run ${state.shownRun}` : "Markets in the Current Run";
-    $("btn-current-run").hidden = replay || !state.shownRun;
-    if (!state.runs) return;
-    const rows = $("runs-tbody").children;
-    state.runs.runs.forEach((run, i) => {
-      const shown = run.run_id === state.runs.current_run_id ? !state.shownRun : state.shownRun === run.run_id;
-      if (rows[i]) rows[i].dataset.selected = shown ? "true" : "false";
-    });
+    const past = state.journalRun;
+    $("journal-run-title").textContent = replay ? "Markets in This Replay" : past ? `Markets in Run ${past}` : "Markets in the Current Run";
+    $("btn-current-run").hidden = replay || !past;
+    for (const [id, tr] of state.runRows) {
+      tr.dataset.selected = id === (past || state.runs.current_run_id) ? "true" : "false";
+    }
   }
 
   function renderJournalTable() {
@@ -1528,7 +1647,7 @@
 
     if (!filtered.length) {
       const tr = tableRow();
-      const empty = state.journalRows.length ? "No markets match this filter." : state.shownRun ? "No markets recorded in this run." : "No markets recorded yet.";
+      const empty = state.rowsNote || (state.journalRows.length ? "No markets match this filter." : state.journalRun ? "No markets recorded in this run." : "No markets recorded yet.");
       tr.appendChild(el("td", { role: "cell", colspan: "9", class: "empty-cell" }, empty));
       tbody.appendChild(tr);
       return;
@@ -2164,11 +2283,13 @@
       await openRun(null);
       $("journal-run-title").focus({ preventScroll: true });
     });
-    $("btn-more-runs").addEventListener("click", () => {
-      if (state.runs && state.runs.next_cursor) loadRuns(state.runsKey, state.runs.next_cursor);
-    });
+    $("btn-more-runs").addEventListener("click", loadEarlierRuns);
 
-    $("btn-load-more").addEventListener("click", () => {
+    $("btn-load-more").addEventListener("click", async () => {
+      // A refresh under way is waited for, so neither it nor the press is lost.
+      const rows = state.rowsOf;
+      await state.historyLoad;
+      if (rows !== state.rowsOf) return;
       if (state.journalMode === "arena" && state.selectedSlug && state.journalNextCursor) {
         loadStrategyHistory(state.selectedSlug, state.journalNextCursor);
       }

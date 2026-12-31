@@ -184,7 +184,15 @@ function openPage(fetch, deviceNow = Date.now, touch = false, hash = "") {
     dataset: {}, style: { setProperty() {} }, classList: { add() {}, remove() {}, toggle() {} }, on: {},
     addEventListener(type, handler) { this.on[type] = handler; },
     setAttribute() {}, removeAttribute() {}, getAttribute: () => null, children: [],
-    appendChild(child) { this.children.push(child); return child; }, replaceChildren(...next) { this.children = next; }, scrollIntoView() {}, querySelectorAll: () => [], querySelector: node, open: false, close() { this.open = false; }, showModal() { this.open = true; }, focus() {},
+    appendChild(child) { this.children.push(child); return child; },
+    replaceChildren(...next) { for (const child of this.children) child.wasRemoved = true; this.children = next; },
+    replaceChild(next, old) { old.wasRemoved = true; this.children[this.children.indexOf(old)] = next; },
+    removeChild(child) { child.wasRemoved = true; this.children.splice(this.children.indexOf(child), 1); },
+    insertBefore(child, next) {
+      if (this.children.includes(child)) this.removeChild(child);
+      this.children.splice(next ? this.children.indexOf(next) : this.children.length, 0, child);
+    },
+    closest: () => null, scrollIntoView() {}, querySelectorAll: () => [], querySelector: node, open: false, close() { this.open = false; }, showModal() { this.open = true; }, focus() {},
   });
   const $ = (id) => elements.get(id) ?? elements.set(id, node()).get(id);
   $("status-banner").hidden = true;
@@ -735,6 +743,9 @@ test("dashboard keeps the current run apart from all runs and names what is miss
   const merged = mergeRuns(shown, { runs: [run(5), run(4), run(3)], next_cursor: "3" });
   assert.deepEqual(plain(merged.runs.map((r) => r.run_id)), ["5", "4", "3", "2", "1"]);
   assert.equal(merged.next_cursor, null);
+  // Runs 6 and 5 would be missing between the two, so the earlier ones are loaded again.
+  const apart = mergeRuns(shown, { runs: [run(8), run(7)], next_cursor: "7" });
+  assert.deepEqual([plain(apart.runs.map((r) => r.run_id)), apart.next_cursor], [["8", "7"], "7"]);
 });
 
 test("dashboard reads past runs only in the journal and only when something changed", async () => {
@@ -797,4 +808,227 @@ test("dashboard reads past runs only in the journal and only when something chan
   await poll();
   assert.equal(runsAsked(asked), failed + 1);
   assert.match($("record-note").textContent, /^Settled trades only/);
+});
+
+// Two strategies whose requests a test answers by hand: `answer(url part, status, body)` settles the
+// oldest open request for it, so any order can be played.
+function twoStrategies(hash = "#journal") {
+  const scores = ["a", "b"].map((slug) => ({
+    slug, name: `Strategy ${slug.toUpperCase()}`, run_id: "31", control_state: "active", settled_net_usd: "1.00",
+    skip_reasons: { condition_false: 4 },
+  }));
+  const open = [];
+  const asked = [];
+  let now = 1e12;
+  const page = openPage((url, options) => {
+    // The daily figure's own read of the same address: it shows no market.
+    if (url.includes("/history") && !options.signal) return Promise.resolve(reply(200, { run: {} }));
+    if (url.includes("/history") || url.includes("/runs")) {
+      asked.push(url);
+      return new Promise((resolve) => open.push({ url, resolve }));
+    }
+    if (url !== "/api/status") return Promise.resolve(reply(200, { strategies: [], recordings: [] }));
+    return Promise.resolve(reply(200, {
+      mode: "paper", runtime_state: "live_arena", scorecard: { strategies: scores.map((s) => ({ ...s })) }, sources: {}, controls: {},
+    }));
+  }, () => now, false, hash);
+  const { $, tick, settle } = page;
+  const answer = async (part, status, body) => {
+    const at = open.findIndex((request) => request.url.endsWith(part));
+    assert.notEqual(at, -1, `nothing asked for ${part}; open: ${open.map((o) => o.url)}`);
+    open.splice(at, 1)[0].resolve(reply(status, body));
+    await settle();
+  };
+  const markets = (slug, id, names, next_cursor = null) => ({
+    slug, name: `Strategy ${slug.toUpperCase()}`, mode: "paper", run: { run_id: String(id) }, next_cursor,
+    markets: names.map((name) => ({ paper_market_id: name, source_market_id: name, reason: "condition_false" })),
+  });
+  const runs = (from, to, next_cursor, current = from) => ({
+    all_time: allTime({ runs: 31 }), current_run_id: String(current), next_cursor,
+    runs: Array.from({ length: from - to + 1 }, (_, i) => run(from - i, from - i === current ? { control_state: "active", ended_utc_ms: null } : {})),
+  });
+  return {
+    $, settle, asked, answer, markets, runs, scores,
+    poll: async (ms = 2000) => { now += ms; tick(2000); await settle(); },
+    waiting: (part) => open.filter((request) => request.url.endsWith(part)).length,
+    choose: async (slug) => { $("journal-strategy-select").on.change({ target: { value: slug } }); await settle(); },
+    press: async (id) => { $(id).on.click(); await settle(); },
+    openRun: async (id) => {
+      const row = $("runs-tbody").children.find((tr) => shownText(tr).startsWith(`Run ${id} `) || shownText(tr).startsWith(`Run ${id},`));
+      row.children.at(-1).children[0].on.click();
+      await settle();
+    },
+    listed: () => $("runs-tbody").children.map((tr) => shownText(tr).match(/^Run (\d+)/)?.[1]),
+  };
+}
+
+test("dashboard never drops a refresh of the runs for a press on Load Earlier Runs, nor the press for a refresh", async () => {
+  const { $, settle, asked, answer, markets, runs, scores, poll, choose, press, listed } = twoStrategies();
+  await settle();
+  await answer("a/history", 200, markets("a", 30, []));
+  scores[0].run_id = "30";
+  await answer("a/runs", 200, runs(30, 6, "6"));
+  await poll();
+  await answer("a/runs", 200, runs(30, 6, "6"));
+  await answer("a/history", 200, markets("a", 30, []));
+
+  // After a restart run 31 is new, and the press comes while the refresh is still loading.
+  scores[0].run_id = "31";
+  await poll();
+  await press("btn-more-runs");
+  await answer("a/runs", 200, runs(31, 7, "7"));
+  assert.doesNotMatch(shownText($("record-tbody")), /No runs recorded/);
+  assert.match(shownText($("record-tbody")), /Current run run 31/);
+  assert.equal(asked.at(-1), "/api/strategies/a/runs?before=6", "asks for the runs after the last one shown");
+  // A change meanwhile waits for the pressed page, then is read.
+  scores[0].settled_net_usd = "2.00";
+  await poll();
+  await answer("a/runs?before=6", 200, runs(5, 1, null, 31));
+  const every = Array.from({ length: 31 }, (_, i) => String(31 - i));
+  assert.deepEqual(listed(), every);
+  assert.match(shownText($("record-tbody")), /Current run run 31/);
+  await poll();
+  await answer("a/runs", 200, runs(31, 7, "7"));
+  assert.deepEqual(listed(), every, "a refresh keeps the earlier runs, each once");
+
+  // An earlier page that already names a newer current run is not joined to the older list.
+  await answer("a/history", 200, markets("a", 31, []));
+  scores[1].run_id = "30";
+  await choose("b");
+  await answer("b/runs", 200, runs(30, 6, "6"));
+  await press("btn-more-runs");
+  await answer("b/runs?before=6", 200, runs(5, 1, null, 31));
+  await answer("b/runs", 200, runs(31, 7, "7"));
+  assert.equal(listed()[0], "31");
+  assert.match(shownText($("record-tbody")), /Current run run 31/);
+});
+
+test("dashboard never shows one run's markets under another's name", async () => {
+  const { $, settle, asked, answer, markets, runs, scores, poll, press, openRun } = twoStrategies();
+  const rows = () => shownText($("journal-tbody"));
+  await settle();
+  await answer("a/runs", 200, runs(31, 7, "7"));
+  await answer("a/history", 200, markets("a", 31, ["A-NOW"]));
+  assert.match(rows(), /A-NOW/);
+  assert.equal($("skip-bar").children.length, 1);
+
+  // A past run: the rows before it go at once, and the current run's counts with them.
+  await openRun(9);
+  assert.equal($("journal-run-title").textContent, "Markets in Run 9");
+  assert.equal(rows(), "Loading…");
+  assert.equal($("skip-bar").children.length, 0);
+  await answer("a/history?run=9", 200, markets("a", 9, ["A-NINE"]));
+  assert.match(rows(), /A-NINE/);
+  // A refresh of the figures neither replaces nor reads it again.
+  const before = asked.filter((url) => url.includes("a/history")).length;
+  scores[0].settled_net_usd = "2.00";
+  await poll();
+  assert.equal(asked.filter((url) => url.includes("a/history")).length, before);
+  assert.match(rows(), /A-NINE/);
+
+  // A failed opening names the run that was asked for, never the one before.
+  await openRun(8);
+  assert.equal(rows(), "Loading…");
+  await answer("a/history?run=8", 500, { error: "damaged" });
+  assert.equal($("journal-run-title").textContent, "Markets in Run 8");
+  assert.match(rows(), /could not be loaded/);
+  await press("btn-current-run");
+  assert.equal(rows(), "Loading…");
+  await answer("a/history", 200, markets("a", 31, ["A-NOW"]));
+
+  // A restart: the ended run's markets do not stand under the new current run.
+  scores[0].run_id = "32";
+  await poll();
+  assert.equal(rows(), "Loading…");
+  await answer("a/history", 200, markets("a", 32, ["A-FIRST"], "77"));
+  assert.match(rows(), /A-FIRST/);
+  // Neither do a newer run's when more of the older run's were asked for.
+  await press("btn-load-more");
+  await answer("a/history?before=77", 200, markets("a", 33, ["A-NEWER"]));
+  assert.doesNotMatch(rows(), /A-FIRST/);
+  await answer("a/history", 200, markets("a", 33, ["A-NEWER"], "88"));
+  assert.match(rows(), /A-NEWER/);
+
+  // More markets asked for during a refresh: both arrive.
+  scores[0].run_id = "33";
+  await poll();
+  await press("btn-load-more");
+  await answer("a/history", 200, markets("a", 33, ["A-NEWEST", "A-NEWER"], "88"));
+  await answer("a/history?before=88", 200, markets("a", 33, ["A-OLDER"]));
+  assert.match(rows(), /A-NEWEST.*A-NEWER.*A-OLDER/);
+});
+
+test("dashboard never shows one strategy's markets under another's name", async () => {
+  const { $, settle, answer, markets, runs, poll, choose, openRun, waiting } = twoStrategies();
+  const rows = () => shownText($("journal-tbody"));
+  const chart = () => shownText($("overview-chart-wrap"));
+  await settle();
+  await answer("a/runs", 200, runs(31, 7, "7"));
+  await answer("a/history", 200, markets("a", 31, ["A-NOW"]));
+  await openRun(9);
+  await answer("a/history?run=9", 200, markets("a", 9, ["A-NINE"]));
+
+  // The other strategy: nothing of the first is left under its name, also when its request fails.
+  await choose("b");
+  assert.equal($("journal-run-title").textContent, "Markets in the Current Run");
+  assert.match($("journal-subtitle").textContent, /^Strategy B/);
+  assert.match($("overview-chart-title").textContent, /Strategy B$/);
+  assert.equal(rows(), "Loading…");
+  assert.equal(chart(), "Loading…");
+  assert.doesNotMatch(shownText($("runs-tbody")), /Run \d/);
+  await answer("b/history", 500, { error: "broken" });
+  assert.match(rows(), /could not be loaded/);
+  assert.match(chart(), /could not be loaded/);
+  assert.equal($("journal-run-title").textContent, "Markets in the Current Run");
+  // It is asked again by itself, without waiting for a trade.
+  await poll();
+  assert.equal(waiting("b/history"), 0);
+  await poll(31000);
+  await answer("b/history", 200, markets("b", 31, ["B-NOW"]));
+  assert.match(rows(), /B-NOW/);
+
+  // Answers that come after the choice moved on are ignored, failed ones too.
+  await choose("a");
+  await choose("b");
+  await answer("b/history", 200, markets("b", 31, ["B-NOW"]));
+  await answer("a/history", 200, markets("a", 31, ["A-LATE"]));
+  assert.match(rows(), /B-NOW/);
+  await choose("a");
+  await choose("b");
+  await answer("a/history", 500, {});
+  assert.equal(rows(), "Loading…");
+  await answer("b/history", 200, markets("b", 31, ["B-NOW"]));
+  assert.doesNotMatch(rows(), /A-|could not/);
+  await answer("a/runs", 200, runs(31, 30, null));
+  assert.doesNotMatch(shownText($("runs-tbody")), /Run \d/, "the runs of A stood under B");
+});
+
+test("dashboard updates the list of runs without taking away the button a reader is on", async () => {
+  const { $, settle, answer, runs, scores, poll, asked, openRun, listed } = twoStrategies();
+  await settle();
+  await answer("a/runs", 200, runs(31, 29, null));
+  const button = (i) => $("runs-tbody").children[i].children.at(-1).children[0];
+  const [first, second] = [button(0), button(1)];
+  const kept = (node) => assert.ok(!node.wasRemoved);
+
+  scores[0].run_id = "32";
+  await poll();
+  const next = runs(32, 30, null);
+  next.runs[1].settled_net_usd = "7.00";
+  await answer("a/runs", 200, next);
+  assert.deepEqual(listed(), ["32", "31", "30"]);
+  assert.ok(button(1) === first && button(2) === second);
+  [first, second, ...$("runs-tbody").children].forEach(kept);
+  const row = shownText($("runs-tbody").children[1]);
+  assert.match(row, /^Run 31 /, "no longer the current run");
+  assert.match(row, /\+\$7\.00/);
+  await openRun(31);
+  assert.equal(asked.at(-1), "/api/strategies/a/history?run=31", "the kept button opens its run as a past one");
+});
+
+test("dashboard labels the overview's result as the current run's", async () => {
+  assert.match(fs.readFileSync(path.join(dashboardDir, "index.html"), "utf8"), /id="kpi-settled-label">Current Run</);
+  const { $, settle } = twoStrategies("");
+  await settle();
+  assert.equal($("kpi-settled-label").textContent, "Current Run");
 });

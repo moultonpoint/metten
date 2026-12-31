@@ -6,20 +6,39 @@ use metten_runtime::{
     provider_credential::FileEnvStore, providers::Environment, replay,
 };
 use std::{
-    ffi::OsString,
+    ffi::{CString, OsString},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
 static SHUTDOWN_SIGNAL: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// The stop file of the bot this process runs, if it runs one.
+static STOP_FILE: OnceLock<CString> = OnceLock::new();
 
 extern "C" fn handle_termination_signal(sig: libc::c_int) {
     SHUTDOWN_SIGNAL.store(true, Ordering::SeqCst);
+    // At once, so the stop outlives a kill or a second signal: a restart then does not undo it.
+    if let Some(path) = STOP_FILE.get() {
+        // SAFETY: `open` and `close` are async-signal-safe and `path` is never changed or freed.
+        unsafe {
+            let errno = libc::__errno_location();
+            let before = *errno;
+            let file = libc::open(
+                path.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            );
+            if file >= 0 {
+                libc::close(file);
+            }
+            *errno = before;
+        }
+    }
     let count = SHUTDOWN_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
     // First signal triggers clean stop-after-market; a second SIGINT/SIGTERM exits immediately.
     if count >= 2 {
@@ -28,7 +47,7 @@ extern "C" fn handle_termination_signal(sig: libc::c_int) {
 }
 
 fn install_signal_handlers() {
-    // SAFETY: `handle_termination_signal` only performs an async-signal-safe atomic store.
+    // SAFETY: `handle_termination_signal` only does what is async-signal-safe.
     unsafe {
         libc::signal(
             libc::SIGTERM,
@@ -39,6 +58,16 @@ fn install_signal_handlers() {
             handle_termination_signal as *const () as libc::sighandler_t,
         );
     }
+}
+
+/// The signal handlers of a command that runs a bot in `workspace`: a signal leaves the stop file.
+fn install_bot_signal_handlers(workspace: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let path = workspace.join(paper::STOP_FILE);
+    if let Ok(path) = CString::new(path.as_os_str().as_bytes()) {
+        let _ = STOP_FILE.set(path);
+    }
+    install_signal_handlers();
 }
 
 fn usage() -> &'static str {
@@ -213,8 +242,8 @@ fn validate_command(path: &Path) -> Result<(), String> {
 }
 
 fn paper_run_command(strategy: PathBuf, settings: PathBuf, record: bool) -> Result<(), String> {
-    install_signal_handlers();
     let workspace = workspace_dir();
+    install_bot_signal_handlers(&workspace);
     let env = environment()?;
     let recorder = if record {
         let cfg = replay::RecorderConfig::for_workspace(&workspace);
@@ -243,6 +272,7 @@ fn paper_run_command(strategy: PathBuf, settings: PathBuf, record: bool) -> Resu
         &mut |request| session.paper_request(request),
     );
     let shutdown_result = session.shutdown();
+    drop(session);
     if let Some(rec) = recorder {
         let stats = rec.flush_and_stop();
         eprintln!(
@@ -253,7 +283,7 @@ fn paper_run_command(strategy: PathBuf, settings: PathBuf, record: bool) -> Resu
     match (run_result, shutdown_result) {
         (Ok(report), Ok(())) => {
             println!("{report}");
-            Ok(())
+            paper::finished(&workspace)
         }
         (Ok(report), Err(shutdown_err)) => {
             println!("{report}");
@@ -272,8 +302,8 @@ fn arena_command(
     record: bool,
     dashboard_bind: Option<SocketAddr>,
 ) -> Result<(), String> {
-    install_signal_handlers();
     let workspace = workspace_dir();
+    install_bot_signal_handlers(&workspace);
     let env = environment()?;
     let recorder = if record {
         let cfg = replay::RecorderConfig::for_workspace(&workspace);
@@ -348,12 +378,10 @@ fn arena_command(
                 "{}",
                 serde_json::to_string_pretty(&scorecard).unwrap_or_default()
             );
-            let all_errored = !scorecard.strategies.is_empty()
-                && scorecard.strategies.iter().all(|s| s.error.is_some());
-            if all_errored {
-                Err("all arena strategies exited with errors".into())
+            if scorecard.failed() {
+                Err("no arena strategy ended cleanly, and at least one with an error".into())
             } else {
-                Ok(())
+                paper::finished(&workspace)
             }
         }
         (Ok(scorecard), Err(shutdown_err)) => {
@@ -591,5 +619,21 @@ fn main() {
     if let Err(error) = result {
         eprintln!("{error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A signal leaves the stop file at once, so a kill right after it does not undo the stop.
+    #[test]
+    fn a_signal_leaves_the_stop_file() {
+        let dir = std::env::temp_dir().join(format!("metten-signal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        super::install_bot_signal_handlers(&dir);
+        assert!(!dir.join(super::paper::STOP_FILE).exists());
+        // SAFETY: the handler installed above takes it.
+        unsafe { libc::raise(libc::SIGTERM) };
+        assert!(dir.join(super::paper::STOP_FILE).exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

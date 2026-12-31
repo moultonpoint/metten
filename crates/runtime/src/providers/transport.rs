@@ -642,10 +642,13 @@ fn websocket_failure(error: tokio_tungstenite::tungstenite::Error) -> Failure {
         {
             Failure::Transport
         }
+        // A handshake cut off before any reply, in TLS or after it, is a lost connection too.
         Error::Io(_)
+        | Error::Tls(_)
         | Error::ConnectionClosed
         | Error::Protocol(
-            tokio_tungstenite::tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+            tokio_tungstenite::tungstenite::error::ProtocolError::ResetWithoutClosingHandshake
+            | tokio_tungstenite::tungstenite::error::ProtocolError::HandshakeIncomplete,
         ) => Failure::Transport,
         _ => Failure::Protocol,
     }
@@ -1189,6 +1192,7 @@ mod failure_tests {
             Error::Io(std::io::ErrorKind::BrokenPipe.into()),
             Error::ConnectionClosed,
             Error::Protocol(ProtocolError::ResetWithoutClosingHandshake),
+            Error::Protocol(ProtocolError::HandshakeIncomplete),
         ] {
             assert_eq!(websocket_failure(error), Failure::Transport);
         }

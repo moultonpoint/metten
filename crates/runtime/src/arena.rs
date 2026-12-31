@@ -923,17 +923,9 @@ fn run_arena_inner(
     let watcher = thread::Builder::new()
         .name("metten-arena-stop-watch".into())
         .spawn(move || {
-            while !watcher_done_flag.load(Ordering::SeqCst) {
-                if watcher_stop.load(Ordering::SeqCst) {
-                    paper::save_stop(&root);
-                    break;
-                }
-                if !finishing && root.join(paper::STOP_FILE).exists() {
-                    watcher_stop.store(true, Ordering::SeqCst);
-                    break;
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
+            watch_stop(&root, finishing, &watcher_stop, &watcher_done_flag, || {
+                thread::sleep(Duration::from_millis(50))
+            })
         })
         .expect("failed to spawn arena stop watcher");
 
@@ -1005,6 +997,28 @@ fn run_arena_inner(
         let _ = std::fs::rename(&tmp_path, &scorecard_path);
     }
     Ok(scorecard)
+}
+
+/// Until the strategies have ended (`done`): turns the root stop file into the stop signal, and a
+/// stop signal into the stop file, calling `wait` between two looks.
+fn watch_stop(
+    root: &Path,
+    finishing: bool,
+    stop: &AtomicBool,
+    done: &AtomicBool,
+    mut wait: impl FnMut(),
+) {
+    while !done.load(Ordering::SeqCst) {
+        if stop.load(Ordering::SeqCst) {
+            paper::save_stop(root);
+            break;
+        }
+        if !finishing && root.join(paper::STOP_FILE).exists() {
+            stop.store(true, Ordering::SeqCst);
+            break;
+        }
+        wait();
+    }
 }
 
 /// Runs a live observed Strategy Arena on one shared `SourceFeed`, connecting every series its
@@ -2038,6 +2052,36 @@ mod tests {
             assert!(traded.iter().all(|e| e.contains("no usable data")));
             assert!(!file.exists());
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Issue #182: the strategies can end between two looks of the stop watcher. A stop asked for in
+    /// that moment is still saved, and nothing else is.
+    #[test]
+    fn a_stop_between_the_watchers_last_two_looks_is_saved() {
+        let root = temp_workspace("stop-watch");
+        let file = root.join(paper::STOP_FILE);
+        // What happens while the watcher waits after its first look, just before the last strategy
+        // ends; then whether the file is there and whether the signal is set.
+        let watch = |finishing: bool, meanwhile: &dyn Fn(&AtomicBool)| {
+            let (stop, done) = (AtomicBool::new(false), AtomicBool::new(false));
+            watch_stop(&root, finishing, &stop, &done, || {
+                assert!(!done.load(Ordering::SeqCst), "it waited after the end");
+                meanwhile(&stop);
+                done.store(true, Ordering::SeqCst);
+            });
+            (file.exists(), stop.into_inner())
+        };
+        let nothing: &dyn Fn(&AtomicBool) = &|_| ();
+        let signal: &dyn Fn(&AtomicBool) = &|stop| stop.store(true, Ordering::SeqCst);
+        assert_eq!(watch(false, nothing), (false, false), "nobody asked");
+        assert_eq!(watch(false, signal), (true, true), "a stop was lost");
+        // The file of an earlier stop is no new signal, and stays; a new signal keeps it too.
+        assert_eq!(watch(true, nothing), (true, false));
+        assert_eq!(watch(true, signal), (true, true));
+        // A touched file is the signal. Seen, it is not written again.
+        let unseen: &dyn Fn(&AtomicBool) = &|_| panic!("the file was not seen at once");
+        assert_eq!(watch(false, unseen), (true, true));
         std::fs::remove_dir_all(root).unwrap();
     }
 

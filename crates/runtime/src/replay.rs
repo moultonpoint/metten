@@ -1388,6 +1388,9 @@ mod tests {
             assert_eq!(outcome.report.error, None);
             let mut report = serde_json::to_value(outcome).unwrap();
             report["report"]["elapsed_ms"] = Value::Null;
+            for market in report["markets"].as_array_mut().unwrap() {
+                market["settlement_recorded_at"] = Value::Null;
+            }
             report
         };
         assert_eq!(tape.info(usize::MAX).unwrap().frames_loaded, 40);

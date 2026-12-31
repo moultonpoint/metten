@@ -5137,6 +5137,12 @@ struct Trouble {
     reads: Option<&'static str>,
     /// Channels whose subscribe is refused, with the code.
     refused: Vec<(&'static str, u32)>,
+    /// Only a channel's first subscribe is refused; a later one would be accepted.
+    once: bool,
+    /// Refusals are not sent yet.
+    held: bool,
+    /// The listed market's YES price rises: its best bid from 36 to 60 cents, its ask to 70.
+    rises: bool,
     /// Index messages arrive but cannot be read.
     index_unreadable: bool,
     /// A closed market's final result, as (ticker, close time).
@@ -5144,7 +5150,8 @@ struct Trouble {
 }
 const INDEX: &str = "cfbenchmarks_value";
 const TRADES: &str = "trade";
-/// A local Kalshi for one series, and the subscribes it got.
+/// A local Kalshi for one series, and what it was asked in order: `connected`, each channel
+/// subscribed to, each other command's action, and `refused <channel> <code>` for each refusal sent.
 struct Exchange {
     address: std::net::SocketAddr,
     trouble: Arc<watch::Sender<Trouble>>,
@@ -5213,8 +5220,10 @@ impl Exchange {
         let Ok(mut socket) = tokio_tungstenite::accept_async(socket).await else {
             return;
         };
+        asked.lock().unwrap().push("connected".into());
         let mut tick = tokio::time::interval(Duration::from_millis(200));
         let (mut open, mut seq) = ([false; 5], [0_u64; 5]);
+        let (mut refusals, mut rose) = (Vec::new(), false);
         loop {
             let mut frames = Vec::new();
             let mut next = |sid: usize| {
@@ -5228,6 +5237,11 @@ impl Exchange {
                     if socket.send(Message::Ping(Default::default())).await.is_err() { return }
                     if open[1] {
                         frames.push(format!(r#"{{"type":"orderbook_delta","sid":1,"seq":{},"msg":{{"market_ticker":"KXBTC15M-0","side":"yes","price_dollars":"0.10","delta_fp":"1"}}}}"#, next(1)));
+                        if trouble.borrow().rises && !std::mem::replace(&mut rose, true) {
+                            for (side, price, change) in [("no", "0.64", "-1"), ("no", "0.30", "1"), ("yes", "0.60", "1")] {
+                                frames.push(format!(r#"{{"type":"orderbook_delta","sid":1,"seq":{},"msg":{{"market_ticker":"KXBTC15M-0","side":"{side}","price_dollars":"{price}","delta_fp":"{change}"}}}}"#, next(1)));
+                            }
+                        }
                     }
                     if open[2] {
                         let n = next(2);
@@ -5250,9 +5264,14 @@ impl Exchange {
                                 INDEX => 3,
                                 _ => 4,
                             };
-                            let refusal = trouble.borrow().refused.iter().find(|(c, _)| *c == channel).copied();
+                            let again = asked.lock().unwrap().contains(&channel);
+                            let refusal = {
+                                let now = trouble.borrow();
+                                let mut refused = now.refused.iter().filter(|_| !(now.once && again));
+                                refused.find(|(c, _)| *c == channel).copied()
+                            };
                             if let Some((_, code)) = refusal {
-                                frames.push(format!(r#"{{"type":"error","id":{},"msg":{{"code":{code},"msg":"refused"}}}}"#, value["id"]));
+                                refusals.push((value["id"].clone(), channel.clone(), code));
                             } else {
                                 frames.push(format!(r#"{{"type":"subscribed","msg":{{"sid":{sid},"channel":"{channel}"}}}}"#));
                                 open[sid] = sid != 3;
@@ -5263,13 +5282,28 @@ impl Exchange {
                                 }
                             }
                             asked.lock().unwrap().push(channel);
-                        } else if value["params"]["action"] == "indexlist" {
-                            frames.push(brti_index_list(next(3), true));
-                            open[3] = true;
+                        } else {
+                            let action = value["params"]["action"].as_str().unwrap_or("other");
+                            if action == "indexlist" {
+                                frames.push(brti_index_list(next(3), true));
+                                open[3] = true;
+                            }
+                            asked.lock().unwrap().push(action.into());
                         }
                     }
                     Some(Ok(_)) => (),
                     _ => return,
+                }
+            }
+            if !trouble.borrow().held {
+                for (id, channel, code) in refusals.drain(..) {
+                    frames.push(format!(
+                        r#"{{"type":"error","id":{id},"msg":{{"code":{code},"msg":"refused"}}}}"#
+                    ));
+                    asked
+                        .lock()
+                        .unwrap()
+                        .push(format!("refused {channel} {code}"));
                 }
             }
             for frame in frames {
@@ -5281,9 +5315,17 @@ impl Exchange {
     }
     /// The feed one process opens on this Kalshi, with its two fixture markets listed.
     fn feed(&self, dir: &std::path::Path) -> Arc<crate::SourceFeed> {
-        tokio::task::block_in_place(|| self.open(dir))
+        tokio::task::block_in_place(|| self.open(dir, None))
     }
-    fn open(&self, dir: &std::path::Path) -> Arc<crate::SourceFeed> {
+    /// The same with one market only, opening `opens_ms` from now.
+    fn feed_before_an_opening(
+        &self,
+        dir: &std::path::Path,
+        opens_ms: i64,
+    ) -> Arc<crate::SourceFeed> {
+        tokio::task::block_in_place(|| self.open(dir, Some(opens_ms)))
+    }
+    fn open(&self, dir: &std::path::Path, opens_ms: Option<i64>) -> Arc<crate::SourceFeed> {
         use crate::provider_credential::{EnvFileSource, FileEnvStore};
         let pem = dir.join("key.pem");
         std::fs::write(&pem, ed_pem()).unwrap();
@@ -5296,27 +5338,38 @@ impl Exchange {
         let series: &'static metten_engine::strategy::MarketSeries = Default::default();
         let mut own = crate::SeriesFeed::new(Environment::Demo, series).unwrap();
         own.transport = Arc::new(transport::Transport::controlled(self.address));
-        let worker = SourceWorker::prepare_display(own.transport.memory().clone(), series).unwrap();
+        let mut worker =
+            SourceWorker::prepare_display(own.transport.memory().clone(), series).unwrap();
+        // Before it starts: this peer's handshake is so quick that a source enabled just after it
+        // could miss the subscribes of the new connection.
+        worker.membership([true, true, false, false], 0).unwrap();
+        if let Some(open_ms) = opens_ms {
+            let market = metten_engine::strategy::MarketDescriptor {
+                series_id: series.ticker.into(),
+                market_id: "KXBTC15M-0".into(),
+                contract_id: "contract-0".into(),
+                open_ms,
+                close_ms: open_ms + 900_000,
+            };
+            let token = worker.tokens()[metten_engine::sources::Stream::Metadata as usize];
+            worker
+                .install_markets(&[market], token, 0, |_| Ok(()))
+                .unwrap();
+        }
         let handle = own
             .coordinator
             .lock()
             .unwrap()
             .start_sources(worker)
             .unwrap();
-        // Before it connects: this peer's handshake is so quick that a source enabled just after it
-        // could miss the subscribes of the new connection.
-        handle.enable(0, true).unwrap();
-        handle.enable(1, true).unwrap();
-        handle.prepare_fixture_markets().unwrap();
+        if opens_ms.is_none() {
+            handle.prepare_fixture_markets().unwrap();
+        }
         *own.source_handle.lock().unwrap() = Some(handle);
         let mut feeds = feed.series.lock().unwrap();
         feeds.insert(series.ticker, Arc::new(own));
         drop(feeds);
         Arc::new(feed)
-    }
-    fn asked(&self, channel: &str) -> usize {
-        let asked = self.asked.lock().unwrap();
-        asked.iter().filter(|c| *c == channel).count()
     }
 }
 /// A strategy reading the YES ask and `extra`, in the order given.
@@ -5760,41 +5813,177 @@ async fn a_drop_after_everything_is_refused_never_makes_a_start_wait_for_ever() 
 async fn a_stream_ended_every_time_never_makes_a_start_wait_for_ever() {
     a_lasting_refusal_ends_each_start(None, vec![(INDEX, 10)], false).await;
 }
-/// Trades or the index refused with 18 or 27 every time: each is asked for once, and a run that
-/// reads only the book keeps it on the one connection.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_stream_refused_with_18_or_27_is_asked_once_and_the_book_stays() {
-    for (channel, code) in [(TRADES, 18), (TRADES, 27), (INDEX, 18), (INDEX, 27)] {
-        let exchange = Exchange::start(Trouble {
-            refused: vec![(channel, code)],
-            ..Trouble::default()
-        })
-        .await;
-        let dir = tempfile::tempdir().unwrap();
-        let feed = exchange.feed(dir.path());
-        connect(&feed, &[BOOK, INDEX]);
-        let observe = feed.observe(Default::default());
-        let needs = metten_engine::strategy::ValidatedStrategy::parse(&reading(&[BOOK]))
-            .unwrap()
-            .source_requirements();
-        let missing =
-            || observe(None).is_none_or(|f| crate::paper::missing_go_source(&f, &needs).is_some());
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while missing() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+/// Runs `case` for trades and for the index, each refused with 18 and with 27, the first time only
+/// and every time: all eight at once.
+async fn each_refused_stream<F>(case: fn(&'static str, u32, bool) -> F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let mut cases = tokio::task::JoinSet::new();
+    for channel in [TRADES, INDEX] {
+        for code in [18, 27] {
+            for once in [true, false] {
+                cases.spawn(case(channel, code, once));
             }
-        })
-        .await
-        .unwrap();
-        let watched = Instant::now();
-        while watched.elapsed() < Duration::from_secs(8) {
-            assert!(!missing(), "{channel} {code}: no book");
+        }
+    }
+    cases.join_all().await;
+}
+impl Exchange {
+    /// Everything this Kalshi was asked, on one connection: `channel` once, which it refused once,
+    /// and each other stream once. No second request followed that could drop the connection.
+    fn refused_once(&self, channel: &str, code: u32) {
+        let refused = format!("refused {channel} {code}");
+        let mut expected = vec!["connected", "orderbook_delta", "market_lifecycle_v2"];
+        expected.extend([TRADES, INDEX, &refused]);
+        if channel != INDEX {
+            expected.push("indexlist");
+        }
+        let asked = self.asked.lock().unwrap();
+        let mut asked: Vec<_> = asked.iter().map(String::as_str).collect();
+        asked.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(asked, expected);
+    }
+}
+/// The book stays usable, read every 20 ms, while and after another stream is refused.
+async fn the_book_stays(channel: &'static str, code: u32, once: bool) {
+    let exchange = Exchange::start(Trouble {
+        refused: vec![(channel, code)],
+        once,
+        ..Trouble::default()
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let feed = exchange.feed(dir.path());
+    connect(&feed, &[BOOK, INDEX]);
+    let observe = feed.observe(Default::default());
+    let needs = metten_engine::strategy::ValidatedStrategy::parse(&reading(&[BOOK]))
+        .unwrap()
+        .source_requirements();
+    let missing =
+        || observe(None).is_none_or(|f| crate::paper::missing_go_source(&f, &needs).is_some());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while missing() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(exchange.asked("orderbook_delta"), 1);
-        assert!(exchange.asked(channel) <= 1, "{channel} {code}");
-        tokio::task::spawn_blocking(move || feed.shutdown().unwrap())
-            .await
-            .unwrap();
+    })
+    .await
+    .unwrap();
+    // Requests go out one a second, so the refusal comes in the first three.
+    let (watched, mut usable) = (Instant::now(), Instant::now());
+    while watched.elapsed() < Duration::from_secs(12) {
+        // A deferred read says nothing yet: a message is still being taken in.
+        if let Some(frame) = observe(None).filter(|f| !f.deferred) {
+            let mut values = frame.seeds.iter().flat_map(|(_, _, values)| values);
+            let ask = values.any(|v| v.field == "buyable_ask");
+            assert!(frame.open[0] && ask, "{channel} {code} once {once}");
+            // A read that a newer message has overtaken leaves out when the book was last heard.
+            if crate::paper::missing_go_source(&frame, &needs).is_none() {
+                usable = Instant::now();
+            }
+        }
+        assert!(
+            usable.elapsed() < Duration::from_secs(2),
+            "{channel} {code} once {once}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    exchange.refused_once(channel, code);
+    tokio::task::spawn_blocking(move || feed.shutdown().unwrap())
+        .await
+        .unwrap();
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_refused_with_18_or_27_is_asked_once_and_the_book_stays() {
+    each_refused_stream(the_book_stays).await;
+}
+/// A paper run buys at a market's opening, and only then is the other stream refused. It keeps
+/// running with its position, still reads the book 8 s later, and sells on the rise it shows.
+async fn a_run_keeps_its_position(channel: &'static str, code: u32, once: bool) {
+    let exchange = Exchange::start(Trouble {
+        refused: vec![(channel, code)],
+        once,
+        held: true,
+        ..Trouble::default()
+    })
+    .await;
+    let mut strategy: serde_json::Value = serde_json::from_str(&reading(&[BOOK])).unwrap();
+    let inputs = strategy["inputs"].as_array_mut().unwrap();
+    inputs.push(serde_json::json!({"id":"held_bid","source":"kalshi","instrument":"current_contract","field":"bid","unit":"contract_cents","side":"selected_side"}));
+    strategy["exits"] = serde_json::json!([{"id":"take_profit","when":{"type":"compare","left":{"reference":"position_gain"},"comparison":"at_least","right":{"value":"3","unit":"contract_cents"}}}]);
+    let bot = Bot::new(&strategy.to_string());
+    // Time to start before the opening, and to buy before an unanswered request ends the
+    // connection: the first of these streams is asked for after 1 s, and has 5 s to answer.
+    let feed = exchange.feed_before_an_opening(bot.dir.path(), 4_000);
+    let runs = tokio::task::spawn_blocking(move || {
+        let files = ["strategies/one.json", "settings.json"].map(|f| bot.dir.path().join(f));
+        let engine = metten_engine::Engine::open(bot.dir.path().join("run.sqlite")).unwrap();
+        let engine = Ok(Arc::new(engine));
+        let run = engine.as_ref().unwrap();
+        let mut native = crate::paper::NativePaper::default();
+        native.observe = Some(feed.observe(Default::default()));
+        let paper = std::sync::Mutex::new(native);
+        let (began, mut refused_at) = (Instant::now(), None);
+        // Every request of the run passes here, one each 250 ms, so failing one ends it: told to
+        // stop, it would wait for its market's close.
+        let ended = crate::paper::paper_run(
+            bot.dir.path(),
+            &engine,
+            &files,
+            &mut |series, source| feed.connect_source(series, source),
+            &|| None,
+            &mut |request| {
+                let reply = crate::paper::route_request(run, &paper, request);
+                let end = |code| Err(metten_engine::paper::Failure::new(code));
+                if began.elapsed() > Duration::from_secs(60) {
+                    return end("test_timeout");
+                }
+                let page = run.paper_history(None, None).unwrap();
+                let Some(market) = page.markets.first() else {
+                    return reply;
+                };
+                if market.attempt_state.as_deref() == Some("full") && refused_at.is_none() {
+                    let asked = exchange.asked.lock().unwrap().join(" ");
+                    assert!(asked.contains(channel) && !asked.contains("refused"));
+                    exchange.set(|t| t.held = false);
+                    refused_at = Some(Instant::now());
+                }
+                if refused_at.is_some_and(|at| at.elapsed() > Duration::from_secs(8)) {
+                    exchange.set(|t| t.rises = true);
+                } else {
+                    assert!(market.exit.is_none());
+                }
+                match &market.exit {
+                    Some(_) => end("test_sold"),
+                    None => reply,
+                }
+            },
+        );
+        let deadline = std::time::Instant::now() + SHUTDOWN;
+        assert!(crate::paper::NativePaper::stop_owner(&paper, deadline));
+        feed.shutdown().unwrap();
+        let what = format!("{channel} {code} once {once}");
+        assert_eq!(ended.unwrap_err(), "paper run 1: test_sold", "{what}");
+        exchange.refused_once(channel, code);
+        let summary = run.paper_latest().unwrap().unwrap();
+        assert_eq!(
+            (summary.run_id.as_str(), summary.error_code),
+            ("1", None),
+            "{what}"
+        );
+        let market = &run.paper_history(None, None).unwrap().markets[0];
+        let exit = market.exit.as_ref().unwrap();
+        assert_eq!(market.price.as_deref(), Some("36000000"), "{what}");
+        assert_eq!(
+            (exit.rule_id.as_str(), exit.price.as_str()),
+            ("take_profit", "60000000"),
+            "{what}"
+        );
+    });
+    runs.await.unwrap();
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_keeps_its_position_when_a_stream_is_refused_with_18_or_27() {
+    each_refused_stream(a_run_keeps_its_position).await;
 }

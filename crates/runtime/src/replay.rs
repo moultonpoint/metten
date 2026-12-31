@@ -41,6 +41,8 @@ const SERIES_RECORDING_VERSION: u8 = 2;
 pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 /// Default target size per rolling compressed segment (4 MiB).
 pub const DEFAULT_MAX_SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
+/// Reads per segment, so that the dashboard can replay any one of them.
+pub(crate) const MAX_SEGMENT_FRAMES: usize = 100_000;
 /// Longest stretch of a tape a crash can lose, by its own clock.
 const FLUSH_MS: u64 = 1000;
 /// How long the recorder waits, by the tape's clock, after a failed write.
@@ -614,6 +616,7 @@ struct Segment {
     encoder: Encoder,
     /// Compressed bytes on disk.
     bytes: u64,
+    frames: usize,
     flushed_utc: i64,
     /// Reads written since the last flush: a failure may lose them all.
     unflushed: u64,
@@ -668,6 +671,7 @@ impl SegmentWriter {
             writer: GzEncoder::new(CountingWriter { file, bytes: 0 }, Compression::default()),
             encoder: Encoder::default(),
             bytes: 0,
+            frames: 0,
             flushed_utc: now_utc,
             unflushed: 0,
         })
@@ -677,7 +681,9 @@ impl SegmentWriter {
         if frame.deferred {
             return;
         }
-        if (self.active.as_ref()).is_some_and(|s| s.bytes >= self.effective_segment_cap) {
+        if (self.active.as_ref()).is_some_and(|s| {
+            s.bytes >= self.effective_segment_cap || s.frames >= MAX_SEGMENT_FRAMES
+        }) {
             self.close();
         }
         let now_utc = frame.now_utc;
@@ -696,6 +702,7 @@ impl SegmentWriter {
                 }
             },
         };
+        segment.frames += 1;
         segment.unflushed += 1;
         self.counters.frames_written.fetch_add(1, Ordering::Relaxed);
         let mut written = segment.write(frame);
@@ -1031,7 +1038,7 @@ pub fn replay_strategy_json(
         settings_json,
         frames.by_ref(),
     );
-    match frames.error {
+    match frames.finish() {
         Some(error) => failed(slug, name, strategy_file, started, error),
         None => outcome,
     }
@@ -1293,6 +1300,24 @@ mod tests {
             queue_capacity: 1,
         };
         (SegmentWriter::new(config, counters.clone()), counters)
+    }
+
+    #[test]
+    fn a_segment_ends_while_a_replay_can_still_load_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut writer, _) = segment_writer(dir.path());
+        let mut write = |now_utc| {
+            writer.write_frame(&Frame {
+                now_utc,
+                ..Default::default()
+            });
+            let files = list_segment_files(dir.path()).len();
+            // As if all but one of the reads a segment may hold were already in it.
+            let segment = writer.active.as_mut().unwrap();
+            segment.frames = segment.frames.max(MAX_SEGMENT_FRAMES - 1);
+            files
+        };
+        assert_eq!([0, 1_000, 2_000].map(&mut write), [1, 1, 2]);
     }
 
     #[test]

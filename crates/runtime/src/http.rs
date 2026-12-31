@@ -46,6 +46,7 @@ const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
 /// The longest recording replayed here, under 6 minutes of both series: a replay takes processor
 /// time from the paper bot. `metten replay` has no limit.
 const MAX_REPLAY_READS: usize = 250_000;
+const _: () = assert!(replay::MAX_SEGMENT_FRAMES < MAX_REPLAY_READS);
 const CSP_HEADER: &str = "default-src 'self'; style-src 'self'; font-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 const DISCLAIMER: &str = "Paper and replay outcomes never prove live exchange acceptance or fills.";
 

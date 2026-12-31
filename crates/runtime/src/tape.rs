@@ -812,10 +812,16 @@ impl Segment {
 struct Noted {
     file: Take<Box<dyn Read>>,
     crc: Crc,
+    /// A read the disk refused. Kept here, because a decompressor reports it like damaged content.
+    failed: Option<String>,
 }
 impl Read for Noted {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let read = self.file.read(buffer)?;
+        let read = self.file.read(buffer).inspect_err(|e| {
+            if e.kind() != ErrorKind::Interrupted {
+                self.failed.get_or_insert(e.to_string());
+            }
+        })?;
         self.crc.update(&buffer[..read]);
         Ok(read)
     }
@@ -828,11 +834,17 @@ impl Read for SharedNoted {
     }
 }
 impl Noted {
-    /// Whether this pass saw what every other did. Damage can end a pass early, so read the rest.
+    /// Whether this pass saw what every other did. Damage or a strategy's stop can end a pass early,
+    /// so read the rest.
     fn check(&mut self, segment: &Segment) -> Result<(), String> {
         let name = segment.path.display();
-        std::io::copy(self, &mut std::io::sink())
-            .map_err(|e| format!("cannot read recording {name}: {e}"))?;
+        if self.failed.is_none() {
+            // A failure is noted by `read`.
+            let _ = std::io::copy(self, &mut std::io::sink());
+        }
+        if let Some(e) = &self.failed {
+            return Err(format!("cannot read recording {name}: {e}"));
+        }
         let sum = self.crc.sum();
         if self.file.limit() > 0 || *segment.checksum.get_or_init(|| sum) != sum {
             return Err(format!("recording {name} changed while it was replayed"));
@@ -887,6 +899,7 @@ impl Frames {
         let noted = Rc::new(RefCell::new(Noted {
             file: (Box::new(File::open(&segment.path)?) as Box<dyn Read>).take(segment.bytes),
             crc: Crc::new(),
+            failed: None,
         }));
         self.segment = Some((segment, noted.clone()));
         let mut file = BufReader::new(SharedNoted(noted));
@@ -903,6 +916,17 @@ impl Frames {
     fn fail(&mut self, error: String) {
         self.error = Some(error);
         self.files = vec![].into_iter();
+    }
+    /// Checks the file the frames are in, once they are no longer wanted, and says why they cannot
+    /// be trusted, if so. A file not opened yet gave none of them.
+    pub(crate) fn finish(&mut self) -> Option<String> {
+        self.reader = None;
+        if let Some((segment, noted)) = self.segment.take()
+            && let Err(error) = noted.borrow_mut().check(&segment)
+        {
+            self.fail(error);
+        }
+        self.error.clone()
     }
     /// Names the file being read, once.
     fn incomplete(&mut self) {
@@ -925,10 +949,7 @@ impl Iterator for Frames {
     fn next(&mut self) -> Option<Frame> {
         loop {
             let Some(reader) = &mut self.reader else {
-                if let Some((segment, noted)) = self.segment.take()
-                    && let Err(error) = noted.borrow_mut().check(&segment)
-                {
-                    self.fail(error);
+                if self.finish().is_some() {
                     return None;
                 }
                 let segment = self.files.next()?;

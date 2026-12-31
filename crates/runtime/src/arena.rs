@@ -33,7 +33,6 @@ pub use crate::ledger::{StrategyDocSummary, StrategyEntry};
 /// protecting the shared hub and faster peers from unbounded memory growth or head-of-line stalls.
 pub const MAX_SUBSCRIBER_FRAMES: usize = 512;
 const HUB_HEARTBEAT: Duration = Duration::from_millis(250);
-const ARENA_STOP_FILE: &str = "stop-after-market";
 /// Present while the operator's Pause All is in force.
 const ARENA_PAUSE_FILE: &str = "arena-paused";
 
@@ -489,6 +488,18 @@ pub struct ArenaScorecard {
     pub strategies: Vec<StrategyScore>,
 }
 
+impl ArenaScorecard {
+    /// Whether the arena ends with an error: some strategy failed, and none came to a clean end.
+    /// One that left a holding open does not hide another's failure.
+    pub fn failed(&self) -> bool {
+        self.strategies.iter().any(|s| s.error.is_some())
+            && self
+                .strategies
+                .iter()
+                .all(|s| s.error.is_some() || s.unsettled_markets > 0)
+    }
+}
+
 pub fn score_from_parts(
     entry: &StrategyEntry,
     run: Option<&RunSummary>,
@@ -562,6 +573,7 @@ pub struct ArenaControl {
     errors: Mutex<Vec<Option<String>>>,
     stop_signal: Arc<AtomicBool>,
     source_snapshot: Option<Arc<dyn Fn() -> Value + Send + Sync>>,
+    workspace: PathBuf,
     pause_file: PathBuf,
     /// One Pause or Resume at a time, so the saved pause always matches the last one.
     pause_order: Mutex<()>,
@@ -635,6 +647,7 @@ impl ArenaControl {
             errors: Mutex::new(vec![None; count]),
             stop_signal,
             source_snapshot,
+            workspace: workspace.to_owned(),
             pause_file,
             pause_order: Mutex::new(()),
         };
@@ -744,6 +757,8 @@ impl ArenaControl {
     }
 
     pub fn stop_all(&self) {
+        // First, so that whoever sees the stop accepted can rely on it after a crash.
+        paper::save_stop(&self.workspace);
         self.stop_signal.store(true, Ordering::SeqCst);
         for engine in &self.engines {
             if let Ok(Some(run)) = engine.paper_latest()
@@ -858,12 +873,7 @@ fn run_arena_inner(
     on_ready: Option<Box<dyn FnOnce(Arc<ArenaControl>) + Send>>,
 ) -> Result<ArenaScorecard, String> {
     let _lock = WorkspaceLock::acquire(workspace)?;
-    let stop_file = workspace.join(ARENA_STOP_FILE);
-    if let Err(e) = std::fs::remove_file(&stop_file)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(format!("cannot remove {}: {e}", stop_file.display()));
-    }
+    let finishing = paper::begin(workspace)?;
 
     // Open each strategy's isolated SQLite workspace up front so any storage failure aborts cleanly.
     let mut engines = Vec::with_capacity(entries.len());
@@ -872,6 +882,7 @@ fn run_arena_inner(
         let dir = workspace.join("arena").join(&entry.slug);
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("cannot create arena folder {}: {e}", dir.display()))?;
+        paper::remove_stop(&dir)?;
         let engine = Arc::new(Engine::open(dir.join("session.sqlite"))?);
         engines.push(engine);
         workspaces.push(dir);
@@ -907,16 +918,21 @@ fn run_arena_inner(
         hubs.insert(series.ticker, hub);
     }
 
-    // Watch the root stop file so `touch <workspace>/stop-after-market` stops all arena runners.
+    // Watch the root stop file so `touch <workspace>/stop-after-market` stops all arena runners,
+    // and leave it for a stop signal. When finishing an earlier stop it is there from the start.
     let watcher_stop = stop_signal.clone();
     let watcher_done = Arc::new(AtomicBool::new(false));
     let watcher_done_flag = watcher_done.clone();
-    let root_stop_file = stop_file.clone();
+    let root = workspace.to_owned();
     let watcher = thread::Builder::new()
         .name("metten-arena-stop-watch".into())
         .spawn(move || {
             while !watcher_done_flag.load(Ordering::SeqCst) {
-                if root_stop_file.exists() {
+                if watcher_stop.load(Ordering::SeqCst) {
+                    paper::save_stop(&root);
+                    break;
+                }
+                if !finishing && root.join(paper::STOP_FILE).exists() {
                     watcher_stop.store(true, Ordering::SeqCst);
                     break;
                 }
@@ -947,11 +963,12 @@ fn run_arena_inner(
                 let paper_state = Mutex::new(native);
                 let engine_res = Ok(engine.clone());
                 let files = [entry.path.clone(), settings];
-                let outcome = paper::paper_run_with_stop(
+                let outcome = paper::run_or_finish(
                     &strategy_workspace,
                     &engine_res,
                     &files,
                     &stop,
+                    finishing,
                     &mut |series, source| match &reconnect {
                         Some(cb) => cb(series, source),
                         None => Ok(()),
@@ -1481,6 +1498,7 @@ mod tests {
             None,
             Some(stopper),
         )
+        .inspect(|_| paper::finished(workspace).unwrap())
         .unwrap()
     }
 
@@ -1974,6 +1992,98 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         arena.join().unwrap().unwrap();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Issue #142: a stop covers every strategy and outlives a crash, though one of them had failed:
+    /// the next start opens no run and ends by itself; the one after it trades again.
+    #[test]
+    fn a_stop_of_the_whole_arena_outlives_a_crash() {
+        let root = temp_workspace("stop-final");
+        let strategies = root.join("strategies");
+        std::fs::create_dir_all(&strategies).unwrap();
+        let btc = strategy_with_cap("BTC", 40);
+        let eth = btc.replacen('{', r#"{"series":"KXETH15M","#, 1);
+        std::fs::write(strategies.join("btc.json"), btc).unwrap();
+        std::fs::write(strategies.join("eth.json"), eth).unwrap();
+        let settings = root.join("settings.json");
+        std::fs::write(
+            &settings,
+            include_str!("../../../examples/paper-settings.example.json"),
+        )
+        .unwrap();
+        let workspace = root.join("workspace");
+        // How each strategy ended, BTC first; `None` for no stop in this process.
+        let start = |stop: Option<fn(&ArenaControl, &AtomicBool)>, eth_fails: bool| {
+            let signal = Arc::new(AtomicBool::new(false));
+            let stopped = signal.clone();
+            let card = run_arena_with_feed(
+                &workspace,
+                discover_strategies(&strategies, &settings).unwrap(),
+                &settings,
+                &|_| Arc::new(|_| None),
+                signal,
+                None,
+                Arc::new(move |series| {
+                    (eth_fails && series.ticker == "KXETH15M").then(|| "eth refused".into())
+                }),
+                None,
+                Some(Box::new(move |control| {
+                    // Without a stop, nothing outlives the arena that could hold its databases.
+                    if let Some(stop) = stop {
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(500));
+                            stop(&control, &stopped);
+                        });
+                    }
+                })),
+            )
+            .unwrap();
+            ["btc", "eth"].map(|slug| {
+                let mut all = card.strategies.iter();
+                all.find(|s| s.slug == slug).unwrap().error.clone()
+            })
+        };
+        let file = workspace.join(paper::STOP_FILE);
+        let dashboard: fn(&ArenaControl, &AtomicBool) = |control, _| control.stop_all();
+        let signal: fn(&ArenaControl, &AtomicBool) = |_, signal| {
+            signal.store(true, Ordering::SeqCst);
+        };
+        for stop in [dashboard, signal] {
+            assert_eq!(start(Some(stop), true), [None, Some("eth refused".into())]);
+            assert!(file.exists());
+            // The process died before it could say that it had finished: Docker starts it again.
+            assert_eq!(start(None, true), [None, None]);
+            assert!(file.exists());
+            paper::finished(&workspace).unwrap();
+            let traded = start(None, false).map(|error| error.unwrap());
+            assert!(traded.iter().all(|e| e.contains("no usable data")));
+            assert!(!file.exists());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A strategy stopped with its holding open is no clean end that hides another's failure.
+    #[test]
+    fn an_open_holding_hides_no_failure() {
+        let (ws, _, control, _) = one_strategy("failed");
+        let score = |error: bool, open: u64| {
+            let mut score = control.scorecard().strategies.remove(0);
+            score.error = error.then(|| "failed".into());
+            score.unsettled_markets = open;
+            score
+        };
+        for (first, second, failed) in [
+            ((true, 0), (true, 0), true),
+            ((true, 0), (false, 1), true),
+            ((true, 0), (false, 0), false),
+            ((false, 1), (false, 0), false),
+            ((false, 1), (false, 1), false),
+        ] {
+            let mut card = control.scorecard();
+            card.strategies = [first, second].map(|(e, open)| score(e, open)).into();
+            assert_eq!(card.failed(), failed, "{first:?} {second:?}");
+        }
+        std::fs::remove_dir_all(ws).unwrap();
     }
 
     #[test]

@@ -400,6 +400,7 @@ impl RecordedFrame {
             now_utc: self.now_utc,
             deferred: false,
             open: self.open,
+            outage: None,
             heard_utc: self.heard_utc,
             epochs: self.epochs,
             lost: self.lost,
@@ -1388,6 +1389,7 @@ mod tests {
             now_utc: 1_700_000_000_120,
             deferred: false,
             open: [true, true, false, true],
+            outage: None,
             heard_utc: [
                 Some(1_700_000_000_100),
                 Some(1_700_000_000_110),

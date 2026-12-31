@@ -196,9 +196,9 @@
             <span class="kpi-note" id="kpi-today-note">Loading…</span>
           </div>
           <div class="kpi-cell kpi-cell--main">
-            <span class="kpi-label">Overall</span>
+            <span class="kpi-label" id="kpi-settled-label">Current Run</span>
             <span class="kpi-value" id="kpi-settled">$0.00</span>
-            <span class="kpi-note" id="kpi-settled-note">Finished trades since each strategy last started or restarted itself</span>
+            <span class="kpi-note" id="kpi-settled-note">Finished trades since each strategy last started or restarted itself. Earlier runs are in the Journal.</span>
           </div>
           <div class="kpi-cell">
             <span class="kpi-label">In Open Trades</span>
@@ -232,7 +232,7 @@
             <h2 class="panel-title" id="leaderboard-title">Strategies</h2>
             <div class="panel-meta">
               <button type="button" class="btn btn--sm" id="btn-clear-overview-replay" hidden>Back to Workspace</button>
-              <span id="leaderboard-meta">Best result first</span>
+              <span id="leaderboard-meta">Current run only, best result first</span>
             </div>
           </div>
           <div class="table-scroll" tabindex="0" role="region" aria-label="Strategy leaderboard">
@@ -396,9 +396,63 @@
           </div>
         </div>
 
+        <section class="panel" id="record-panel" aria-labelledby="record-title">
+          <div class="panel-head">
+            <h2 class="panel-title" id="record-title">Current Run and All Runs</h2>
+            <div class="panel-meta" id="record-note" role="status">Loading…</div>
+          </div>
+          <div class="table-scroll" tabindex="0" role="region" aria-label="Results of the current run and of all runs">
+            <table class="data-table" role="table">
+              <thead role="rowgroup">
+                <tr role="row">
+                  <th scope="col" role="columnheader">Counted</th>
+                  <th scope="col" role="columnheader" class="num">Profit / Loss</th>
+                  <th scope="col" role="columnheader" class="num">Settled Trades</th>
+                  <th scope="col" role="columnheader" class="num">Won–Lost</th>
+                  <th scope="col" role="columnheader" class="num">Fees</th>
+                  <th scope="col" role="columnheader" class="num">Not Settled Yet</th>
+                  <th scope="col" role="columnheader">First Started</th>
+                </tr>
+              </thead>
+              <tbody id="record-tbody" role="rowgroup"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel" id="runs-panel" aria-labelledby="runs-title">
+          <div class="panel-head">
+            <h2 class="panel-title" id="runs-title">Runs</h2>
+            <div class="panel-meta">Newest first. Each run starts again from its own starting balance.</div>
+          </div>
+          <div class="table-scroll" tabindex="0" role="region" aria-label="Runs of this strategy">
+            <table class="data-table" role="table">
+              <thead role="rowgroup">
+                <tr role="row">
+                  <th scope="col" role="columnheader">Run</th>
+                  <th scope="col" role="columnheader">Started</th>
+                  <th scope="col" role="columnheader">Ended</th>
+                  <th scope="col" role="columnheader">Why It Ended</th>
+                  <th scope="col" role="columnheader" class="num">Trades</th>
+                  <th scope="col" role="columnheader" class="num">Profit / Loss</th>
+                  <th scope="col" role="columnheader" class="num">Markets</th>
+                </tr>
+              </thead>
+              <tbody id="runs-tbody" role="rowgroup"></tbody>
+            </table>
+          </div>
+          <div class="journal-footer">
+            <span class="kpi-note" id="runs-count"></span>
+            <button type="button" class="btn btn--sm" id="btn-more-runs" hidden>Load Earlier Runs</button>
+          </div>
+        </section>
+
         <div class="skip-bar" id="skip-bar" role="group" aria-label="Why it did not buy"></div>
 
         <section class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title" id="journal-run-title" tabindex="-1">Markets in the Current Run</h2>
+            <button type="button" class="btn btn--sm" id="btn-current-run" hidden>Back to Current Run</button>
+          </div>
           <div class="table-scroll" tabindex="0" role="region" aria-label="Market journal table">
             <table class="data-table" role="table">
               <thead role="rowgroup">

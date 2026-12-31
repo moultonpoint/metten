@@ -446,6 +446,8 @@ pub struct StrategyScore {
     pub name: String,
     pub strategy_file: String,
     pub mode: &'static str,
+    /// The run every figure here belongs to; the page reads past runs again when it changes.
+    pub run_id: Option<String>,
     pub control_state: String,
     pub cash_usd: String,
     pub starting_balance_usd: String,
@@ -509,6 +511,7 @@ pub fn score_from_parts(
         name: entry.name.clone(),
         strategy_file: entry.path.display().to_string(),
         mode: "paper",
+        run_id: run.map(|run| run.run_id.clone()),
         control_state: m.control_state,
         cash_usd: ledger::format_usd_1e8(m.cash),
         starting_balance_usd: ledger::format_usd_1e8(m.starting_balance),
@@ -1883,6 +1886,23 @@ mod tests {
         assert_eq!(first.attempt_count, "1", "bought more while paused");
         let next = &card.strategies[0];
         assert_eq!((next.markets_seen, next.attempts), (1, 0), "{next:?}");
+        // Killed, reopened to sell and only then ended, run 1 is still one run with one trade.
+        let path = ws.join("arena/01-seller/session.sqlite");
+        let past = ledger::KeptRuns::default().read(&path, None).unwrap();
+        let ids: Vec<_> = past.runs.iter().map(|r| r.run_id.as_str()).collect();
+        assert_eq!(ids, ["2", "1"]);
+        let all = &past.all_time;
+        assert_eq!((all.runs, all.settled_trades), (2, Some(1)));
+        assert_eq!(
+            (past.runs[0].trades, past.runs[1].losses),
+            (Some(0), Some(1))
+        );
+        let export = crate::backup::export(&ws, Some("01-seller"), &[]).unwrap();
+        let sold = &export["databases"][0]["runs"][0]["accounting"]["settled_net_sum"];
+        assert_eq!(
+            past.all_time.settled_net_usd,
+            sold.as_i64().map(ledger::format_usd_1e8)
+        );
         let _ = std::fs::remove_dir_all(&ws);
     }
 

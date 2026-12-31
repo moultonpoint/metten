@@ -53,6 +53,9 @@ pub struct SourceWorker {
     sids: [Option<u32>; 6],
     #[cfg(test)]
     pub(super) lease: Option<u64>,
+    /// How long the worker is held up before it publishes each view.
+    #[cfg(test)]
+    publish_delay: Duration,
     paper: Arc<std::sync::Mutex<Paper>>,
     _base_charge: Arc<tokio::sync::OwnedSemaphorePermit>,
 }
@@ -146,6 +149,9 @@ pub struct Paper {
     /// Every loss and connection line logged for this series.
     #[cfg(test)]
     logged: Vec<String>,
+    /// Runs once inside the next read, after it checked its view and before it takes anything.
+    #[cfg(test)]
+    during_read: Option<Box<dyn FnOnce() + Send>>,
 }
 /// What the Kalshi provider task last met. Only a task that will connect again says other than
 /// `Answered`: a wait without a limit must be one that can end.
@@ -329,13 +335,23 @@ impl Paper {
     }
     /// Every stream is lost for the run's next read; logged once per loss like `overflow`.
     fn lose_all(&mut self, reason: &str) {
-        self.lose(
+        self.mark_lost(
             &metten_engine::sources::STREAMS,
             format_args!("all streams, {reason}"),
         );
     }
-    /// `streams` are lost for the run's next read, logged once with `why`.
+    /// `streams` failed at their provider: their last prices are over too. A read before the worker
+    /// revokes its view would otherwise still hand them over, as after a mere full queue.
     fn lose(&mut self, streams: &[metten_engine::sources::Stream], why: std::fmt::Arguments) {
+        self.forget_values(streams);
+        self.mark_lost(streams, why);
+    }
+    fn forget_values(&mut self, streams: &[metten_engine::sources::Stream]) {
+        self.values
+            .retain(|(_, stream, _)| !streams.iter().any(|s| *s as usize == *stream));
+    }
+    /// `streams` are lost for the run's next read, logged once with `why`.
+    fn mark_lost(&mut self, streams: &[metten_engine::sources::Stream], why: std::fmt::Arguments) {
         if streams.iter().any(|s| !self.lost[*s as usize]) {
             #[cfg(test)]
             self.logged.push(why.to_string());
@@ -351,6 +367,7 @@ impl Paper {
         streams: &[metten_engine::sources::Stream],
         why: std::fmt::Arguments,
     ) {
+        self.forget_values(streams);
         #[cfg(test)]
         self.logged.push(why.to_string());
         self.log_loss(streams, why);
@@ -460,6 +477,8 @@ impl SourceWorker {
             sids: [None; 6],
             #[cfg(test)]
             lease: None,
+            #[cfg(test)]
+            publish_delay: Duration::ZERO,
             paper: Arc::new(std::sync::Mutex::new(Paper {
                 series,
                 ..Paper::default()
@@ -556,6 +575,9 @@ impl SourceWorker {
                 self.sids[*stream as usize] = None;
             }
             revoke_gates(&self.gates, provider_streams(provider))?;
+            if provider == Provider::Kalshi {
+                not_a_notice(&self.gates)?;
+            }
             if let Ok(mut paper) = self.paper.lock() {
                 if provider == Provider::Kalshi
                     && let Some((session, _)) = &self.links[provider.index()]
@@ -795,6 +817,9 @@ impl SourceWorker {
                     std::slice::from_ref(&stream)
                 };
                 revoke_gates(gates, scopes)?;
+                if stream == metten_engine::sources::Stream::Metadata {
+                    not_a_notice(gates)?;
+                }
                 consume(
                     state
                         .invalidate(
@@ -1593,6 +1618,12 @@ fn revoke_gates(
     }
     Ok(())
 }
+/// Kalshi's lifecycle notice moves the counters of its book, trades and metadata by one each, and an
+/// observed run holds that back over an opening. A loss that revokes the same three, and may reach
+/// that run in no other way, moves the book's once more, so it is not taken for one (issue #180).
+fn not_a_notice(gates: &[Arc<AtomicU64>; 6]) -> Result<(), Failure> {
+    revoke_gates(gates, &[metten_engine::sources::Stream::Book])
+}
 impl SourceView {
     fn schedule_loss(&self, mut loss: ScheduleLoss) {
         self.schedule.send_modify(|pending| {
@@ -1856,6 +1887,22 @@ impl SourceView {
         paper.reader = Arc::downgrade(&reader);
         Ok(reader)
     }
+    /// Marks `provider` failed as its connection does, before the worker hears of it.
+    #[cfg(test)]
+    pub fn fail_provider(&self, provider: Provider) {
+        let mut paper = self.paper.lock().unwrap();
+        paper.lose_provider(provider, "stream", Failure::Transport);
+    }
+    /// Marks Kalshi's market streams refused as the worker does, before it revokes its view.
+    #[cfg(test)]
+    pub fn refuse_market_streams(&self) {
+        let mut paper = self.paper.lock().unwrap();
+        paper.stop_streams(&MARKET_STREAMS, format_args!("refused"));
+    }
+    #[cfg(test)]
+    pub fn during_next_read(&self, event: impl FnOnce() + Send + 'static) {
+        self.paper.lock().unwrap().during_read = Some(Box::new(event));
+    }
     /// The published facts an observed paper run translates. Times are UTC ms on the source owner's
     /// clock. With `wanted`, the driver's read: it asks the metadata task to read those markets'
     /// final results after close (markets still wanted keep their place in the read rotation, new
@@ -1879,8 +1926,8 @@ impl SourceView {
             // A new subscription starts from current facts, not the previous reader's loss.
             paper.reset_reader();
         }
-        // Each stream's restart counter, net of view rollovers.
-        let epochs = |paper: &Paper| {
+        // Each stream's live restart counter, net of view rollovers.
+        let live_epochs = |paper: &Paper| {
             STREAMS.map(|s| {
                 self.gates[s as usize]
                     .load(Ordering::SeqCst)
@@ -1905,7 +1952,7 @@ impl SourceView {
                         paper.lose_all("no memory for the read queue");
                     }
                     // A restart before the first draining read must still count as one.
-                    paper.read_epochs = Some(epochs(paper));
+                    paper.read_epochs = Some(live_epochs(paper));
                 }
                 frame.reader = Some(self.paper_reader(paper)?);
             }
@@ -1931,6 +1978,10 @@ impl SourceView {
                 return deferred(&mut paper);
             }
         };
+        #[cfg(test)]
+        if let Some(event) = paper.during_read.take() {
+            event();
+        }
         // Never pass a frame accepted by transport but still awaiting its decoding slot.
         let mut now = snapshot.at_ms;
         for pending in paper.pending.values() {
@@ -2045,7 +2096,10 @@ impl SourceView {
                     .then_some(crate::paper::Outage::Closed)
             },
             heard_utc: paper.heard.map(|h| h.filter(|ms| *ms <= now).map(utc)),
-            epochs: epochs(&paper),
+            // The counters of the view these prices come from, not the live ones: a gap since the
+            // check above is the next view's, which no longer shows the prices from before it.
+            epochs: STREAMS
+                .map(|s| self.epochs[s as usize].wrapping_sub(paper.view_revocations[s as usize])),
             markets,
             seeds,
             results: paper
@@ -2193,10 +2247,23 @@ impl SourceView {
     }
 }
 impl SourceWorker {
+    /// Kalshi's clock check at `at`, `passed` ms after its last look, on a clock that is right.
+    #[cfg(test)]
+    pub fn clock_check(&mut self, passed: i64, at: u64) {
+        if clock_discontinuity(passed, passed, true) {
+            self.snapshot(at).unwrap().schedule_loss(ScheduleLoss {
+                epoch: Some(self.epoch_utc_ms),
+                reason: metten_engine::sources::Unavailable::MetadataChanged,
+                terminal: false,
+            });
+        }
+        self.observe_schedule_loss(at).unwrap();
+    }
     fn observe_schedule_loss(&mut self, at: u64) -> Result<(), Failure> {
         let pending = { *self.schedule.borrow() };
         let Some(loss) = pending else { return Ok(()) };
         revoke_gates(&self.gates, &MARKET_STREAMS)?;
+        not_a_notice(&self.gates)?;
         self.kalshi.discard_book();
         let effect = self
             .state
@@ -2629,6 +2696,7 @@ impl Coordinator {
                 if source.observe_stops(at).is_err() || source.advance(at, |_| Ok(())).is_err() {
                     return;
                 }
+                let mut prepared = None;
                 if let Ok(command) = command_rx.try_recv() {
                     match command {
                         SourceCommand::Connection {
@@ -2678,7 +2746,7 @@ impl Coordinator {
                                 }
                                 Ok(())
                             })();
-                            let _ = reply.send(result);
+                            prepared = Some((reply, result));
                         }
                         SourceCommand::Markets {
                             discovered,
@@ -2782,9 +2850,15 @@ impl Coordinator {
                 if source.observe_schedule_loss(at).is_err() {
                     return;
                 }
+                #[cfg(test)]
+                std::thread::sleep(source.publish_delay);
                 match source.snapshot(at) {
                     Ok(view) => {
                         publish.send_replace(Some(Arc::new(view)));
+                        // Only now does a connection that opens see these markets and subscribe to them.
+                        if let Some((reply, result)) = prepared {
+                            let _ = reply.send(result);
+                        }
                         if let Some(reply) = dispatched {
                             let _ = reply.send(Ok(()));
                         }
@@ -2863,6 +2937,7 @@ impl SourceWorker {
                         &self.gates,
                         &[Stream::Book, Stream::Trades, Stream::Metadata],
                     )?;
+                    not_a_notice(&self.gates)?;
                     let effect = self
                         .state
                         .apply(source_envelope(
@@ -4735,6 +4810,54 @@ mod tests {
             [coinbase]
         );
         drop(first);
+    }
+    /// A connection asks for the prices of the markets it sees when it opens. So the fixture markets
+    /// are ready only once they are published, however late the worker is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fixture_markets_are_published_before_they_are_ready() {
+        let mut worker =
+            SourceWorker::prepare_display(memory::Memory::default(), Default::default()).unwrap();
+        worker.publish_delay = Duration::from_millis(100);
+        let mut owner = Coordinator::new();
+        let handle = owner.start_sources(worker).unwrap();
+        let prepared = handle.clone();
+        tokio::task::spawn_blocking(move || prepared.prepare_fixture_markets())
+            .await
+            .unwrap()
+            .unwrap();
+        let view = handle.latest.borrow().clone();
+        assert_eq!(view.map(|v| v.snapshot.markets.len()), Some(2));
+        owner.shutdown(Instant::now() + SHUTDOWN).await.unwrap();
+    }
+    /// A deferred read takes nothing, so it leaves the counters of the last read that did: a change
+    /// held across a restart that a deferred read met is still dropped (issue #180).
+    #[test]
+    fn a_deferred_read_does_not_take_over_the_stream_counters() {
+        use metten_engine::sources::Stream;
+        let mut worker = paper_worker();
+        worker.epoch = Instant::now() - Duration::from_secs(1);
+        worker.epoch_utc_ms -= 1000;
+        let (receipt, accepted) = PaperReceipt::begin(&worker.paper).unwrap();
+        let at = accepted.duration_since(worker.epoch).as_millis() as u64;
+        let view = worker.snapshot(at + 100).unwrap();
+        let _reading = view.paper_frame(Some(&[])).unwrap();
+        let book = Stream::Book as usize;
+        let coinbase = Stream::Coinbase as usize;
+        {
+            let mut paper = worker.paper.lock().unwrap();
+            paper.changes.push((at, book, vec![]));
+            paper.changes.push((at, coinbase, vec![]));
+        }
+        revoke_gates(&worker.gates, &[Stream::Book]).unwrap();
+        assert!(view.paper_frame(Some(&[])).unwrap().deferred);
+        let restarted = worker.snapshot(at + 100).unwrap();
+        assert!(!restarted.paper_frame(Some(&[])).unwrap().deferred);
+        drop(receipt);
+        let resumed = restarted.paper_frame(Some(&[])).unwrap();
+        assert_eq!(
+            resumed.changes.iter().map(|c| c.1).collect::<Vec<_>>(),
+            [coinbase]
+        );
     }
     /// The reader's own read registers its thread; the running source owner's next publication
     /// after a change is queued wakes it before the heartbeat.

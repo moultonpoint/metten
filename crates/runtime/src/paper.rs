@@ -1539,9 +1539,9 @@ impl Observed {
         let last = driver.virtual_ms;
         // Kalshi revokes its market views (book, trades, metadata) just after each opening. Heard
         // in the read that crosses an opening, that revocation is reported one read later, so the
-        // opening is still entered. It moves the three counters together. Everything else moves the
-        // book's or trades' further (`not_a_notice`): that loss, like every other stream's, is
-        // reported at once, because the prices from before it must not be used (issue #180).
+        // opening is still entered. It moves the three counters together. A loss moves the book's or
+        // trades' further (see `not_a_notice`) and, like every other stream's, is reported at once,
+        // because the prices from before it must not be used (issue #180).
         let reads = self.reads();
         let mut epochs = frame.epochs;
         if let Some(old) = self.epochs

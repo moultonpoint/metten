@@ -1614,8 +1614,8 @@ fn revoke_gates(
     Ok(())
 }
 /// Kalshi's lifecycle notice moves the counters of its book, trades and metadata by one each, and an
-/// observed run holds that back over an opening. Whatever else revokes the three together moves the
-/// book's once more, so that it is never taken for a notice (issue #180).
+/// observed run holds that back over an opening. A loss that revokes the same three, and may reach
+/// that run in no other way, moves the book's once more, so it is not taken for one (issue #180).
 fn not_a_notice(gates: &[Arc<AtomicU64>; 6]) -> Result<(), Failure> {
     revoke_gates(gates, &[metten_engine::sources::Stream::Book])
 }

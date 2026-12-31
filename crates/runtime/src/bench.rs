@@ -1082,7 +1082,7 @@ fn same_updates_leave_the_same_records() {
 fn tape_records() {
     let path = std::env::var_os("METTEN_BENCH_TAPE").expect("METTEN_BENCH_TAPE");
     let tape = open_recording(Path::new(&path)).unwrap();
-    let info = tape.info().unwrap();
+    let info = tape.info(usize::MAX).unwrap();
     let frames: Vec<Frame> = tape.lines.frames().collect();
     println!("{} files, {} ms", info.files_read, info.span_ms);
     let all = frames.len();

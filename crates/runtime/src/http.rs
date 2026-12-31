@@ -43,6 +43,9 @@ const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0
 const SAMPLE_RECORDING_ID: &str = "sample:btc15m-reversal";
 const WORKSPACE_RECORDING_ID: &str = "workspace:all";
 const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
+/// The longest recording replayed here, under 6 minutes of both series: a replay takes processor
+/// time from the paper bot. `metten replay` has no limit.
+const MAX_REPLAY_READS: usize = 250_000;
 const CSP_HEADER: &str = "default-src 'self'; style-src 'self'; font-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 const DISCLAIMER: &str = "Paper and replay outcomes never prove live exchange acceptance or fills.";
 
@@ -1142,7 +1145,7 @@ async fn handle_request(
                 let res = tokio::task::spawn_blocking(move || {
                     let started = Instant::now();
                     let recording = state_bg.recording_by_id(&recording_id)?;
-                    let rec_info = recording.info()?;
+                    let rec_info = recording.info(MAX_REPLAY_READS)?;
                     let settings =
                         settings_opt.unwrap_or_else(|| state_bg.default_replay_settings());
                     let (_, outcome) = replay::replay_strategy_json(
@@ -1185,7 +1188,7 @@ async fn handle_request(
                     return Err("no strategies found in catalog to benchmark".into());
                 }
                 let recording = state_bg.recording_by_id(&recording_id)?;
-                let rec_info = recording.info()?;
+                let rec_info = recording.info(MAX_REPLAY_READS)?;
                 let settings = settings_opt.unwrap_or_else(|| state_bg.default_replay_settings());
                 let mut outcomes: Vec<((i64, i64), StrategyReplayOutcome)> =
                     std::thread::scope(|scope| {
@@ -1632,6 +1635,58 @@ mod tests {
         });
 
         server.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A replay here takes processor time from the bot, so only `metten replay` takes a long one.
+    #[test]
+    fn only_the_command_line_replays_a_long_recording() {
+        let dir = unique_dir("replay-long");
+        fs::create_dir_all(dir.join("recordings")).unwrap();
+        let sample = SAMPLE_RECORDING_JSONL.lines().next().unwrap();
+        let path = dir.join("recordings/frames-1.jsonl");
+        let strategies = dir.join("strategies");
+        fs::create_dir_all(&strategies).unwrap();
+        let strategy = include_str!("../../../examples/reversal-2tick.json");
+        fs::write(strategies.join("s.json"), strategy).unwrap();
+        let write = |reads: usize| {
+            let later = "{\"v\":3,\"n\":1}\n".repeat(reads - 1);
+            fs::write(&path, format!("{sample}\n{later}")).unwrap();
+        };
+        let state = DashboardState::new(dir.clone(), Some(strategies.clone()), false);
+        let server = HttpServerHandle::start("127.0.0.1:0".parse().unwrap(), state).unwrap();
+        let url = format!("http://{}/api/strategies/replay", server.local_addr());
+        // Settings no strategy accepts, so a recording that is let in still replays at once.
+        let ask = |body: Value| {
+            crate::block_on(async {
+                let request = reqwest::Client::new().post(&url);
+                let request = request.header("content-type", "application/json");
+                let reply = request.body(body.to_string()).send().await.unwrap();
+                let status = reply.status().as_u16();
+                (status, reply.text().await.unwrap())
+            })
+        };
+        let one = json!({ "json": strategy, "recording": WORKSPACE_RECORDING_ID, "settings": {} });
+        let all = json!({ "all": true, "recording": "frames-1.jsonl", "settings": {} });
+
+        write(MAX_REPLAY_READS);
+        let (status, reply) = ask(one.clone());
+        assert_eq!(status, 200, "{reply}");
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["recording"]["frames_loaded"], MAX_REPLAY_READS);
+
+        write(MAX_REPLAY_READS + 1);
+        for body in [one, all] {
+            let (status, reply) = ask(body);
+            assert_eq!(status, 400, "{reply}");
+            assert!(reply.contains("use `metten replay`"), "{reply}");
+        }
+        server.shutdown();
+
+        let settings = dir.join("settings.json");
+        fs::write(&settings, "{}").unwrap();
+        let report = replay::replay_path(&strategies.join("s.json"), &settings, &path).unwrap();
+        assert_eq!(report.recording.frames_loaded, MAX_REPLAY_READS + 1);
         let _ = fs::remove_dir_all(&dir);
     }
 

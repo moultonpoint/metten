@@ -9,7 +9,7 @@ use crate::{
     arena::{self, FrameSink, StrategyEntry},
     ledger,
     paper::{self, Frame, FrameMarket, FrameValue},
-    tape::{Encoder, Lines},
+    tape::{Encoder, Lines, Segment as RecordedSegment},
 };
 use flate2::{Compression, write::GzEncoder};
 use metten_engine::{
@@ -857,6 +857,9 @@ pub struct RecordingInfo {
     pub files_read: usize,
     pub frames_loaded: usize,
     pub skipped_corrupt_lines: usize,
+    /// Files with lines that could not be read or without their end: damaged, cut off by a crash,
+    /// or, if the newest, perhaps still being written.
+    pub incomplete_files: Vec<String>,
     pub first_utc_ms: Option<i64>,
     pub last_utc_ms: Option<i64>,
     pub span_ms: u64,
@@ -869,7 +872,8 @@ pub struct Recording {
     files_read: usize,
 }
 
-/// Finds a recording: one `.jsonl.gz` or `.jsonl` file, or a directory of segments.
+/// Finds a recording: one `.jsonl.gz` or `.jsonl` file, or a directory of segments. What is added
+/// to them later is not part of it.
 pub fn open_recording(path: &Path) -> Result<Recording, String> {
     let files = if path.is_dir() {
         let mut list = list_segment_files(path);
@@ -903,7 +907,11 @@ pub fn open_recording(path: &Path) -> Result<Recording, String> {
     Ok(Recording {
         label: path.display().to_string(),
         files_read: files.len(),
-        lines: Lines::Files(files),
+        lines: Lines::Files(
+            (files.into_iter())
+                .map(|path| RecordedSegment::note(path).map(Arc::new))
+                .collect::<Result<_, _>>()?,
+        ),
     })
 }
 
@@ -917,13 +925,20 @@ impl Recording {
         }
     }
 
-    /// Reads the whole recording once and says what it holds.
-    pub fn info(&self) -> Result<RecordingInfo, String> {
+    /// Reads the whole recording once and says what it holds. Refuses one of more than `max_reads`.
+    pub fn info(&self, max_reads: usize) -> Result<RecordingInfo, String> {
         let mut reader = self.lines.frames();
         let mut frames_loaded = 0;
         let mut span = None;
         for frame in reader.by_ref() {
             frames_loaded += 1;
+            if frames_loaded > max_reads {
+                return Err(format!(
+                    "recording {} is too long to replay here (over {max_reads} reads); copy it and \
+                     use `metten replay`",
+                    self.label
+                ));
+            }
             let (first, _) = *span.get_or_insert((frame.now_utc, frame.now_utc));
             span = Some((first, frame.now_utc));
         }
@@ -941,6 +956,7 @@ impl Recording {
             files_read: self.files_read,
             frames_loaded,
             skipped_corrupt_lines: reader.skipped,
+            incomplete_files: reader.incomplete_files,
             first_utc_ms: Some(first),
             last_utc_ms: Some(last),
             span_ms: last.saturating_sub(first).max(0) as u64,
@@ -1221,7 +1237,7 @@ pub fn replay_path(
 
     let tape = open_recording(recording_path)?;
     let (info, mut ranked) = thread::scope(|scope| {
-        let info = scope.spawn(|| tape.info());
+        let info = scope.spawn(|| tape.info(usize::MAX));
         let handles: Vec<_> = entries
             .iter()
             .map(|entry| scope.spawn(|| replay_one(entry, &settings_json, &tape)))
@@ -1374,12 +1390,12 @@ mod tests {
             report["report"]["elapsed_ms"] = Value::Null;
             report
         };
-        assert_eq!(tape.info().unwrap().frames_loaded, 40);
+        assert_eq!(tape.info(usize::MAX).unwrap().frames_loaded, 40);
         let before = replay();
         let mut file = OpenOptions::new().append(true).open(&path).unwrap();
         file.write_all(&sample.as_bytes()[half..]).unwrap();
         assert_eq!(replay(), before);
-        assert_eq!(tape.info().unwrap().frames_loaded, 40);
+        assert_eq!(tape.info(usize::MAX).unwrap().frames_loaded, 40);
     }
 
     #[test]
@@ -2130,7 +2146,7 @@ mod tests {
 
         // The one tape holds both series, each frame naming only its own markets.
         let tape = open_recording(&recordings).unwrap();
-        let info = tape.info().unwrap();
+        let info = tape.info(usize::MAX).unwrap();
         let frames: Vec<Frame> = tape.lines.frames().collect();
         assert_eq!(info.skipped_corrupt_lines, 0);
         for series in [<&MarketSeries>::default(), eth] {

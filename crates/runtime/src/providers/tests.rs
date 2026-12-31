@@ -2639,6 +2639,7 @@ async fn discovery_uses_six_then_four_fixed_gets_and_worker_rejects_obsolete_par
         )
         .await
         .unwrap()
+        .unwrap()
         .unwrap();
         assert_eq!(result.markets.len(), 2);
         assert_eq!(result.markets[1].open_ms, 900000);
@@ -5147,11 +5148,18 @@ struct Trouble {
     index_unreadable: bool,
     /// A closed market's final result, as (ticker, close time).
     result: Option<(String, String)>,
+    /// That result is not out yet.
+    unpublished: bool,
+    /// Market reads succeed and list these, as (number, opening in UTC ms); none in a closure.
+    markets: Option<Vec<(u32, i64)>>,
+    /// The list of markets arrives but cannot be read.
+    list_unreadable: bool,
 }
 const INDEX: &str = "cfbenchmarks_value";
 const TRADES: &str = "trade";
 /// A local Kalshi for one series, and what it was asked in order: `connected`, each channel
-/// subscribed to, each other command's action, and `refused <channel> <code>` for each refusal sent.
+/// subscribed to, each other command's action, `refused <channel> <code>` for each refusal sent,
+/// and `listed <n>` for each list of n markets it answered with.
 struct Exchange {
     address: std::net::SocketAddr,
     trouble: Arc<watch::Sender<Trouble>>,
@@ -5202,10 +5210,46 @@ impl Exchange {
         let live = path == "/trade-api/ws/v2";
         let failed = if live { now.handshake } else { now.reads };
         if !live || failed.is_some() {
-            let body = match now.result {
-                Some((ticker, close)) if path.ends_with(&format!("/markets/{ticker}")) => format!(
-                    r#"{{"market":{{"ticker":"{ticker}","close_time":"{close}","status":"finalized","result":"yes"}}}}"#
-                ),
+            let detail = path.split_once("/markets/").map(|(_, ticker)| ticker);
+            let at = now_ms();
+            let rows = now.markets.map(|markets| {
+                markets.into_iter().filter(|(_, open)| at < open + 900_000).map(|(n, open)| {
+                    let status = if open <= at { "active" } else { "initialized" };
+                    let [open, close] = [open, open + 900_000].map(source::utc_text);
+                    (format!("KXBTC15M-{n}"), format!(r#"{{"ticker":"KXBTC15M-{n}","event_ticker":"KXBTC15M-E{n}","open_time":"{open}","close_time":"{close}","status":"{status}"}}"#))
+                }).collect::<Vec<_>>()
+            });
+            let body = match (now.result, rows) {
+                (Some((ticker, close)), _) if detail == Some(&ticker) => {
+                    let (status, result) = if now.unpublished {
+                        ("closed", "")
+                    } else {
+                        ("finalized", "yes")
+                    };
+                    format!(
+                        r#"{{"market":{{"ticker":"{ticker}","close_time":"{close}","status":"{status}","result":"{result}"}}}}"#
+                    )
+                }
+                (_, Some(_)) if path.ends_with("/exchange/status") => {
+                    r#"{"exchange_active":true}"#.into()
+                }
+                (_, Some(_)) if path.contains("/series/") => {
+                    r#"{"series":{"ticker":"KXBTC15M"}}"#.into()
+                }
+                (_, Some(_)) if path.contains("/markets?") && now.list_unreadable => {
+                    r#"{"markets":7}"#.into()
+                }
+                (_, Some(rows)) if path.contains("/markets?") => {
+                    if failed.is_none() {
+                        asked.lock().unwrap().push(format!("listed {}", rows.len()));
+                    }
+                    let rows: Vec<_> = rows.into_iter().map(|(_, row)| row).collect();
+                    format!(r#"{{"markets":[{}],"cursor":""}}"#, rows.join(","))
+                }
+                (_, Some(rows)) if rows.iter().any(|(ticker, _)| detail == Some(ticker)) => {
+                    let row = rows.into_iter().find(|(ticker, _)| detail == Some(ticker));
+                    format!(r#"{{"market":{}}}"#, row.unwrap().1)
+                }
                 // The fixture's markets stay: no market read replaces them.
                 _ => r#"{"exchange_active":false}"#.into(),
             };
@@ -5224,6 +5268,7 @@ impl Exchange {
         let mut tick = tokio::time::interval(Duration::from_millis(200));
         let (mut open, mut seq) = ([false; 5], [0_u64; 5]);
         let (mut refusals, mut rose) = (Vec::new(), false);
+        let mut quoted = String::from("KXBTC15M-0");
         loop {
             let mut frames = Vec::new();
             let mut next = |sid: usize| {
@@ -5236,7 +5281,7 @@ impl Exchange {
                     // The socket is never silent, so only a test ends it.
                     if socket.send(Message::Ping(Default::default())).await.is_err() { return }
                     if open[1] {
-                        frames.push(format!(r#"{{"type":"orderbook_delta","sid":1,"seq":{},"msg":{{"market_ticker":"KXBTC15M-0","side":"yes","price_dollars":"0.10","delta_fp":"1"}}}}"#, next(1)));
+                        frames.push(format!(r#"{{"type":"orderbook_delta","sid":1,"seq":{},"msg":{{"market_ticker":"{quoted}","side":"yes","price_dollars":"0.10","delta_fp":"1"}}}}"#, next(1)));
                         if trouble.borrow().rises && !std::mem::replace(&mut rose, true) {
                             for (side, price, change) in [("no", "0.64", "-1"), ("no", "0.30", "1"), ("yes", "0.60", "1")] {
                                 frames.push(format!(r#"{{"type":"orderbook_delta","sid":1,"seq":{},"msg":{{"market_ticker":"KXBTC15M-0","side":"{side}","price_dollars":"{price}","delta_fp":"{change}"}}}}"#, next(1)));
@@ -5276,6 +5321,7 @@ impl Exchange {
                                 frames.push(format!(r#"{{"type":"subscribed","msg":{{"sid":{sid},"channel":"{channel}"}}}}"#));
                                 open[sid] = sid != 3;
                                 if sid == 1 {
+                                    quoted = value["params"]["market_tickers"][0].as_str().unwrap().into();
                                     for market in value["params"]["market_tickers"].as_array().unwrap() {
                                         frames.push(book_frame(next(1), market.as_str().unwrap(), r#"[["0.36","1"]]"#, r#"[["0.64","1"]]"#));
                                     }
@@ -5287,6 +5333,14 @@ impl Exchange {
                             if action == "indexlist" {
                                 frames.push(brti_index_list(next(3), true));
                                 open[3] = true;
+                            } else if let Some(sid) = value["params"]["sid"].as_u64() {
+                                frames.push(format!(r#"{{"type":"ok","id":{},"sid":{sid},"seq":{},"msg":{{}}}}"#, value["id"], next(sid as usize)));
+                            }
+                            if value["params"]["sid"] == 1 && ["add_markets", "get_snapshot"].contains(&action) {
+                                quoted = value["params"]["market_tickers"][0].as_str().unwrap().into();
+                                for market in value["params"]["market_tickers"].as_array().unwrap() {
+                                    frames.push(book_frame(next(1), market.as_str().unwrap(), r#"[["0.36","1"]]"#, r#"[["0.64","1"]]"#));
+                                }
                             }
                             asked.lock().unwrap().push(action.into());
                         }
@@ -5315,7 +5369,7 @@ impl Exchange {
     }
     /// The feed one process opens on this Kalshi, with its two fixture markets listed.
     fn feed(&self, dir: &std::path::Path) -> Arc<crate::SourceFeed> {
-        tokio::task::block_in_place(|| self.open(dir, None))
+        tokio::task::block_in_place(|| self.open(dir, None, true))
     }
     /// The same with one market only, opening `opens_ms` from now.
     fn feed_before_an_opening(
@@ -5323,9 +5377,18 @@ impl Exchange {
         dir: &std::path::Path,
         opens_ms: i64,
     ) -> Arc<crate::SourceFeed> {
-        tokio::task::block_in_place(|| self.open(dir, Some(opens_ms)))
+        tokio::task::block_in_place(|| self.open(dir, Some(opens_ms), false))
     }
-    fn open(&self, dir: &std::path::Path, opens_ms: Option<i64>) -> Arc<crate::SourceFeed> {
+    /// The same with no market but those Kalshi lists.
+    fn feed_of_listed(&self, dir: &std::path::Path) -> Arc<crate::SourceFeed> {
+        tokio::task::block_in_place(|| self.open(dir, None, false))
+    }
+    fn open(
+        &self,
+        dir: &std::path::Path,
+        opens_ms: Option<i64>,
+        fixtures: bool,
+    ) -> Arc<crate::SourceFeed> {
         use crate::provider_credential::{EnvFileSource, FileEnvStore};
         let pem = dir.join("key.pem");
         std::fs::write(&pem, ed_pem()).unwrap();
@@ -5362,7 +5425,7 @@ impl Exchange {
             .unwrap()
             .start_sources(worker)
             .unwrap();
-        if opens_ms.is_none() {
+        if fixtures {
             handle.prepare_fixture_markets().unwrap();
         }
         *own.source_handle.lock().unwrap() = Some(handle);
@@ -5986,4 +6049,257 @@ async fn a_run_keeps_its_position(channel: &'static str, code: u32, once: bool) 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_run_keeps_its_position_when_a_stream_is_refused_with_18_or_27() {
     each_refused_stream(a_run_keeps_its_position).await;
+}
+
+// Kalshi's weekly closure: it answers, and lists no market for hours.
+
+fn now_ms() -> i64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.unwrap().as_millis() as i64
+}
+/// `ms` from now, on a whole second as Kalshi's times are.
+fn second_in(ms: i64) -> i64 {
+    (now_ms() + ms) / 1000 * 1000
+}
+/// Kalshi answers every read, and lists no market.
+fn closure() -> Trouble {
+    Trouble {
+        markets: Some(vec![]),
+        ..Trouble::default()
+    }
+}
+impl Exchange {
+    /// How many times it answered that no market is listed.
+    fn listed_none(&self) -> usize {
+        let asked = self.asked.lock().unwrap();
+        asked.iter().filter(|a| *a == "listed 0").count()
+    }
+    /// Lists a market again after `time`, 3 s before it opens.
+    fn reopens_after(&self, time: Duration) {
+        let trouble = self.trouble.clone();
+        drop(tokio::spawn(async move {
+            tokio::time::sleep(time).await;
+            trouble.send_modify(|t| t.markets = Some(vec![(5, second_in(4_000))]));
+        }));
+    }
+}
+/// A first start in a closure longer than its limit waits, and begins once a market is listed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_waits_out_a_closure() {
+    let exchange = Exchange::start(closure()).await;
+    let mut bot = Bot::new(&reading(&[INDEX, BOOK]));
+    let feed = exchange.feed_of_listed(bot.dir.path());
+    exchange.reopens_after(LIMIT * 5 / 2);
+    assert!(bot.arena(feed).await, "{:?}", bot.ends);
+    assert_eq!(bot.ends[0].1, None);
+    assert!(bot.ends[0].0 > LIMIT * 5 / 2);
+    assert!(exchange.listed_none() > 5);
+}
+/// The stop file ends that wait without an error and stays, with an unsettled old holding too.
+async fn a_stop_ends_the_wait_in_a_closure(holding: bool) {
+    let mut bot = Bot::new(&reading(&[BOOK]));
+    let exchange = Exchange::start(Trouble {
+        result: holding.then(|| bot.leave_a_holding()),
+        unpublished: true,
+        ..closure()
+    })
+    .await;
+    let feed = exchange.feed_of_listed(bot.dir.path());
+    let stop = bot.stop_file();
+    let touched = tokio::spawn(async move {
+        tokio::time::sleep(LIMIT * 5 / 2).await;
+        std::fs::write(stop, "").unwrap();
+    });
+    assert!(!bot.arena(feed).await);
+    assert_eq!(bot.ends[0].1, None, "holding {holding}");
+    touched.await.unwrap();
+    assert!(bot.stop_file().exists());
+    assert!(exchange.listed_none() > 5);
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_in_a_closure_ends_the_start_for_good() {
+    a_stop_ends_the_wait_in_a_closure(false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_in_a_closure_with_an_old_holding_ends_the_start_for_good() {
+    a_stop_ends_the_wait_in_a_closure(true).await;
+}
+/// An old holding in a closure: its result is out at once or only after the holding's own limit.
+/// Either way it settles and one start begins the new run once a market is listed.
+async fn an_old_holding_in_a_closure(published_after: Duration) {
+    let mut bot = Bot::new(&reading(&[BOOK]));
+    let exchange = Exchange::start(Trouble {
+        result: Some(bot.leave_a_holding()),
+        unpublished: true,
+        ..closure()
+    })
+    .await;
+    let feed = exchange.feed_of_listed(bot.dir.path());
+    let trouble = exchange.trouble.clone();
+    drop(tokio::spawn(async move {
+        tokio::time::sleep(published_after).await;
+        trouble.send_modify(|t| t.unpublished = false);
+    }));
+    exchange.reopens_after(published_after + LIMIT * 5 / 2);
+    assert!(bot.arena(feed).await, "{:?}", bot.ends);
+    assert_eq!(bot.ends[0].1, None);
+    assert!(exchange.listed_none() > 5);
+    bot.settled();
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_holding_settles_in_a_closure_and_the_start_waits() {
+    an_old_holding_in_a_closure(Duration::ZERO).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_holding_outlasts_a_closure_longer_than_its_limit() {
+    an_old_holding_in_a_closure(crate::paper::GO_SETTLE_LIMIT + Duration::from_secs(5)).await;
+}
+/// An old holding whose result cannot be read keeps its limit in a closure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_result_in_a_closure_still_ends_the_start() {
+    let mut bot = Bot::new(&reading(&[BOOK]));
+    bot.leave_a_holding();
+    let exchange = Exchange::start(closure()).await;
+    let feed = exchange.feed_of_listed(bot.dir.path());
+    let ended = tokio::time::timeout(crate::paper::GO_SETTLE_LIMIT * 3, bot.arena(feed)).await;
+    assert!(!ended.expect("the start waits for ever"));
+    let error = bot.ends[0].1.clone().unwrap();
+    assert!(error.contains("holding is still pending"), "{error}");
+    assert!(exchange.listed_none() > 0);
+}
+/// A run whose last market closes with none after it. It waits, the same run, for longer than a
+/// start's limit; then a stop ends it cleanly, or it buys in the next market listed.
+async fn a_run_in_a_closure(stopped: bool) {
+    let last = second_in(8_000) - 900_000;
+    let exchange = Exchange::start(Trouble {
+        markets: Some(vec![(0, last)]),
+        ..Trouble::default()
+    })
+    .await;
+    let bot = Bot::new(&reading(&[BOOK]));
+    let feed = exchange.feed_of_listed(bot.dir.path());
+    let runs = tokio::task::spawn_blocking(move || {
+        let files = ["strategies/one.json", "settings.json"].map(|f| bot.dir.path().join(f));
+        let stop = bot.dir.path().join(crate::paper::STOP_FILE);
+        let engine = metten_engine::Engine::open(bot.dir.path().join("run.sqlite")).unwrap();
+        let engine = Ok(Arc::new(engine));
+        let run = engine.as_ref().unwrap();
+        let mut native = crate::paper::NativePaper::default();
+        native.observe = Some(feed.observe(Default::default()));
+        let paper = std::sync::Mutex::new(native);
+        let (began, mut closed_at, mut over) = (Instant::now(), None, false);
+        let ended = crate::paper::paper_run(
+            bot.dir.path(),
+            &engine,
+            &files,
+            &mut |series, source| feed.connect_source(series, source),
+            &|| None,
+            &mut |request| {
+                let reply = crate::paper::route_request(run, &paper, request);
+                if began.elapsed() > LIMIT * 7 {
+                    return Err(metten_engine::paper::Failure::new("test_timeout"));
+                }
+                let Some(summary) = run.paper_latest().unwrap() else {
+                    return reply;
+                };
+                if closed_at.is_none() && exchange.listed_none() > 0 {
+                    closed_at = Some(Instant::now());
+                }
+                if !over && closed_at.is_some_and(|at| at.elapsed() > LIMIT * 5 / 2) {
+                    over = true;
+                    assert_eq!(summary.control_state, "waiting");
+                    if stopped {
+                        std::fs::write(&stop, "").unwrap();
+                    } else {
+                        // Later than the 5 s in which a request left unanswered ends the connection.
+                        let next = second_in(9_000);
+                        exchange.set(|t| t.markets = Some(vec![(5, next - 900_000), (6, next)]));
+                    }
+                }
+                let markets = run.paper_history(None, None).unwrap().markets;
+                if markets
+                    .iter()
+                    .any(|m| m.attempt_state.as_deref() == Some("full"))
+                {
+                    return Err(metten_engine::paper::Failure::new("test_bought"));
+                }
+                reply
+            },
+        );
+        let deadline = std::time::Instant::now() + SHUTDOWN;
+        assert!(crate::paper::NativePaper::stop_owner(&paper, deadline));
+        feed.shutdown().unwrap();
+        assert!(exchange.listed_none() > 5);
+        let asked = exchange.asked.lock().unwrap().join(" ");
+        assert_eq!(asked.matches("connected").count(), 1, "{asked}");
+        let summary = run.paper_latest().unwrap().unwrap();
+        assert_eq!((summary.run_id.as_str(), summary.error_code), ("1", None));
+        if stopped {
+            ended.unwrap();
+            assert_eq!(summary.control_state, "stopped");
+            assert!(stop.exists());
+        } else {
+            assert_eq!(ended.unwrap_err(), "paper run 1: test_bought");
+        }
+    });
+    runs.await.unwrap();
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_waits_out_a_closure_and_buys_in_the_next_market() {
+    a_run_in_a_closure(false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_in_a_closure_ends_a_run_for_good() {
+    a_run_in_a_closure(true).await;
+}
+/// What Kalshi refuses or sends unreadable keeps its limit before, during and after a closure.
+async fn a_closure_hides_no_refusal(
+    first: Trouble,
+    then: impl FnOnce(&mut Trouble) + Send + 'static,
+    missing: &'static str,
+) {
+    let exchange = Exchange::start(first).await;
+    let mut bot = Bot::new(&reading(&[BOOK, INDEX]));
+    let feed = exchange.feed_of_listed(bot.dir.path());
+    let trouble = exchange.trouble.clone();
+    drop(tokio::spawn(async move {
+        tokio::time::sleep(LIMIT).await;
+        trouble.send_modify(then);
+    }));
+    let ended = tokio::time::timeout(LIMIT * 5, bot.arena(feed)).await;
+    assert!(!ended.expect("the start waits for ever"));
+    let error = bot.ends[0].1.clone().unwrap();
+    assert!(
+        error.contains(&format!("no usable data from {missing}")),
+        "{error}"
+    );
+}
+/// Whichever source it names, the start ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_index_in_a_closure_still_ends_the_start() {
+    let first = Trouble {
+        refused: vec![(INDEX, 9)],
+        ..closure()
+    };
+    a_closure_hides_no_refusal(first, |_| (), "").await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_market_reads_before_a_closure_still_end_the_start() {
+    let first = Trouble {
+        reads: Some("403 Forbidden"),
+        ..closure()
+    };
+    a_closure_hides_no_refusal(first, |t| t.reads = None, "Kalshi").await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_market_reads_after_a_closure_still_end_the_start() {
+    a_closure_hides_no_refusal(closure(), |t| t.reads = Some("403 Forbidden"), "Kalshi").await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_market_reads_after_a_closure_still_end_the_start() {
+    a_closure_hides_no_refusal(closure(), |t| t.reads = Some("503 Down"), "Kalshi").await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_market_list_after_a_closure_still_ends_the_start() {
+    a_closure_hides_no_refusal(closure(), |t| t.list_unreadable = true, "Kalshi").await;
 }

@@ -366,7 +366,16 @@ pub fn dispatch(
                         .unwrap_or_default();
                     let reqs = rules(&engine, version_id)?.source_requirements();
                     if let Some(code) = missing_go_source(&frame, &reqs) {
-                        return Err(Failure::new(outage(&frame)?.unwrap_or(code)));
+                        let code = match outage(&frame)? {
+                            // A closure explains only Kalshi's missing prices.
+                            Some(CLOSED) => {
+                                let mut others = reqs;
+                                others.retain(|r| r.source != strategy::Source::Kalshi);
+                                missing_go_source(&frame, &others).unwrap_or(CLOSED)
+                            }
+                            outage => outage.unwrap_or(code),
+                        };
+                        return Err(Failure::new(code));
                     }
                     utc = frame.read_utc;
                     go = Some(frame);
@@ -476,6 +485,9 @@ pub fn dispatch(
                     || Instant::now() >= deadline
                     || state.stop.load(Ordering::SeqCst)
                 {
+                    if results.is_empty() && outage(&frame)? == Some(CLOSED) {
+                        return Err(Failure::new(CLOSED));
+                    }
                     state.check_cursor = pending.get(63).map(|m| m.0.clone());
                     break results;
                 }
@@ -642,24 +654,28 @@ fn settlements(
         .collect()
 }
 
-/// Kalshi cannot be reached, though its source keeps trying (issue #142). A Kalshi that answers but
-/// refuses, or sends what cannot be read, is not an outage.
+/// Kalshi cannot be reached, though its source keeps trying (issue #142), or is closed. A Kalshi
+/// that answers but refuses, or sends what cannot be read, is neither.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outage {
     /// Nothing was refused on the last connection.
     Clean,
     /// Something was refused on the last connection, so it may be refused again.
     AfterRefusal,
+    /// Kalshi answers and refuses nothing, but its list shows no open market: its weekly closure.
+    Closed,
 }
 /// What a start or a settlement check answers in an outage: only a wait for this has no limit.
 const OUTAGE: &str = "kalshi_unreachable";
 const OUTAGE_AFTER_REFUSAL: &str = "kalshi_unreachable_after_refusal";
+const CLOSED: &str = "kalshi_closed";
 /// The answer for an outage `frame` reports, unless it is old: its source may have ended since.
 fn outage(frame: &Frame) -> Result<Option<&'static str>, Failure> {
     let current = utc_now()?.abs_diff(frame.read_utc) < HEARD_MS.unsigned_abs();
     Ok(frame.outage.filter(|_| current).map(|outage| match outage {
         Outage::Clean => OUTAGE,
         Outage::AfterRefusal => OUTAGE_AFTER_REFUSAL,
+        Outage::Closed => CLOSED,
     }))
 }
 
@@ -2289,13 +2305,13 @@ pub fn check_entry() -> Option<i32> {
 pub const STOP_FILE: &str = "stop-after-market";
 const RUN_POLL: Duration = Duration::from_millis(250);
 /// How long Go may keep naming the same disconnected source before `--paper-run` gives up. Time in
-/// a Kalshi outage does not count.
+/// a Kalshi outage or closure does not count.
 pub(crate) const LATE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 8 } else { 60 });
 /// How long a stopped `--paper-run` asks for its last holdings' final results before printing.
 const SETTLE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 300 });
 /// How long a holding left by the run before may take to settle before Go: its market may still
 /// have a whole window to run when that run ended, then its result is published. A restart's Go
-/// also waits this long for a source. Time in a Kalshi outage does not count.
+/// also waits this long for a source. Time in a Kalshi outage or closure does not count.
 pub(crate) const GO_SETTLE_LIMIT: Duration =
     Duration::from_secs(if cfg!(test) { 15 } else { 1200 });
 /// How often that wait connects Kalshi again while it is down.
@@ -2505,10 +2521,13 @@ pub fn paper_run_with_stop(
                     // `busy`: the run before is still finishing its last input.
                     Err(e)
                         if e.code.ends_with("_disconnected")
-                            || matches!(e.code, "busy" | OUTAGE | OUTAGE_AFTER_REFUSAL) =>
+                            || matches!(
+                                e.code,
+                                "busy" | OUTAGE | OUTAGE_AFTER_REFUSAL | CLOSED
+                            ) =>
                     {
                         let (name, source) = match e.code {
-                            "kalshi_disconnected" | OUTAGE | OUTAGE_AFTER_REFUSAL => {
+                            "kalshi_disconnected" | OUTAGE | OUTAGE_AFTER_REFUSAL | CLOSED => {
                                 ("Kalshi", Some(strategy::Source::Kalshi))
                             }
                             "brti_disconnected" => {
@@ -2527,7 +2546,7 @@ pub fn paper_run_with_stop(
                         if e.code == OUTAGE {
                             // The limit starts afresh once Kalshi answers.
                             waiting.0 = "";
-                        } else if e.code == OUTAGE_AFTER_REFUSAL {
+                        } else if matches!(e.code, OUTAGE_AFTER_REFUSAL | CLOSED) {
                             // The limit stands still, so a refusal between outages still ends.
                         } else if waiting.0 != e.code {
                             waiting = (e.code, Instant::now());
@@ -2547,7 +2566,7 @@ pub fn paper_run_with_stop(
                             }
                         }
                         thread::sleep(RUN_POLL);
-                        if e.code == OUTAGE_AFTER_REFUSAL {
+                        if matches!(e.code, OUTAGE_AFTER_REFUSAL | CLOSED) {
                             waiting.1 += pass.elapsed();
                         }
                     }
@@ -2717,8 +2736,8 @@ pub fn paper_run_with_stop(
 
 /// Asks for stopped run `run_id`'s pending results as the window's Check remaining outcomes does,
 /// until `run` (its summary) holds none, `limit` passes or the `interrupt` file appears; then,
-/// what it was waiting on. For a wait that can be interrupted, a Kalshi outage does not count
-/// against `limit`.
+/// what it was waiting on. For a wait that can be interrupted, a Kalshi outage or closure does not
+/// count against `limit`.
 /// Results are read by Kalshi's source task, which reconnects by itself but ends for good when
 /// access is refused; while Kalshi is down the wait connects it again, as the window's Connect does
 /// (that restarts only a task that has ended).
@@ -2744,8 +2763,8 @@ fn settle(
         if Instant::now() >= settle_by {
             return Ok(Some(match refused {
                 Some("run_active") => "the run had not ended",
-                Some(_) => "Kalshi not connected",
-                None => "Kalshi had not published it",
+                Some(code) if code != CLOSED => "Kalshi not connected",
+                _ => "Kalshi had not published it",
             }));
         }
         match paper(Request::CheckSettlement { run_id }) {
@@ -2756,10 +2775,10 @@ fn settle(
             Err(e)
                 if matches!(
                     e.code,
-                    "run_active" | "kalshi_disconnected" | OUTAGE | OUTAGE_AFTER_REFUSAL
+                    "run_active" | "kalshi_disconnected" | OUTAGE | OUTAGE_AFTER_REFUSAL | CLOSED
                 ) =>
             {
-                if e.code != "run_active"
+                if !matches!(e.code, "run_active" | CLOSED)
                     && reconnected.is_none_or(|at| at.elapsed() >= RECONNECT_EVERY)
                 {
                     reconnected = Some(Instant::now());
@@ -2775,7 +2794,7 @@ fn settle(
             Err(e) => return Err(e),
         }
         thread::sleep(RUN_POLL);
-        if interrupt.is_some() && matches!(refused, Some(OUTAGE | OUTAGE_AFTER_REFUSAL)) {
+        if interrupt.is_some() && matches!(refused, Some(OUTAGE | OUTAGE_AFTER_REFUSAL | CLOSED)) {
             settle_by += pass.elapsed();
         }
     }
@@ -6371,7 +6390,7 @@ pub(crate) mod tests {
         let mut paper = |request| {
             assert!(matches!(request, Request::Start { .. }), "{request:?}");
             asked += 1;
-            assert!(asked < 400, "still waiting");
+            assert!(asked < 8 * PAST_LIMIT, "still waiting");
             Err(Failure::new(answer(asked - 1)))
         };
         let connect = &mut |_: &'static strategy::MarketSeries, _| Ok(());
@@ -6380,56 +6399,73 @@ pub(crate) mod tests {
     /// Polls that outlast a first start's limit.
     const PAST_LIMIT: u32 = 2 * (LATE_LIMIT.as_millis() / RUN_POLL.as_millis()) as u32;
     /// However long an outage has lasted, a database fault or a refused key ends the wait at once.
-    #[test]
-    fn a_fault_or_a_refused_key_ends_the_wait_in_an_outage() {
-        let result = first_start(
-            &|| None,
-            |n| if n < PAST_LIMIT { OUTAGE } else { "storage" },
-        );
+    fn a_fault_or_a_refused_key_ends(wait: &'static str) {
+        let result = first_start(&|| None, |n| if n < PAST_LIMIT { wait } else { "storage" });
         assert_eq!(result.unwrap_err(), "paper run not started: storage");
         let polls = std::cell::Cell::new(0);
         let refused = || (polls.get() > PAST_LIMIT).then(|| "key refused".to_owned());
         let result = first_start(&refused, |n| {
             polls.set(n + 1);
-            OUTAGE
+            wait
         });
         assert_eq!(result.unwrap_err(), "key refused");
     }
-    /// A refusal between outages: only the time Kalshi answers counts, and it still ends the start.
     #[test]
-    fn a_refusal_between_outages_still_ends_the_start() {
+    fn a_fault_or_a_refused_key_ends_the_wait_in_an_outage() {
+        a_fault_or_a_refused_key_ends(OUTAGE);
+    }
+    #[test]
+    fn a_fault_or_a_refused_key_ends_the_wait_in_a_closure() {
+        a_fault_or_a_refused_key_ends(CLOSED);
+    }
+    /// A refusal between outages or closures: only the time it lasts counts, and it still ends the
+    /// start.
+    fn a_refusal_between_still_ends(wait: &'static str) {
         let mut answered = 0;
         let result = first_start(&|| None, |n| {
             if n % 2 == 0 {
                 answered += 1;
                 "brti_disconnected"
             } else {
-                OUTAGE_AFTER_REFUSAL
+                wait
             }
         });
         assert!(result.unwrap_err().contains("no usable data from BRTI"));
-        // The limit's worth of polls, not half of it: the outages between them did not count.
+        // The limit's worth of polls, not half of it: the waits between them did not count.
         assert!(answered > PAST_LIMIT / 3, "{answered}");
+    }
+    #[test]
+    fn a_refusal_between_outages_still_ends_the_start() {
+        a_refusal_between_still_ends(OUTAGE_AFTER_REFUSAL);
+    }
+    #[test]
+    fn a_refusal_between_closures_still_ends_the_start() {
+        a_refusal_between_still_ends(CLOSED);
     }
     /// The five minutes after an ordinary stop cannot be interrupted, so an outage does not extend
     /// them, as before.
     #[test]
     fn an_outage_does_not_extend_the_wait_after_an_ordinary_stop() {
-        let mut polls = 0;
-        let waited = settle(
-            1,
-            &mut json!({"pending_holdings": true}),
-            RUN_POLL * 2,
-            None,
-            None,
-            &mut |_| Ok(()),
-            &mut |_| {
-                polls += 1;
-                assert!(polls < 20, "no limit");
-                Err(Failure::new(OUTAGE))
-            },
-        );
-        assert_eq!(waited.unwrap(), Some("Kalshi not connected"));
+        for (code, why) in [
+            (OUTAGE, "Kalshi not connected"),
+            (CLOSED, "Kalshi had not published it"),
+        ] {
+            let mut polls = 0;
+            let waited = settle(
+                1,
+                &mut json!({"pending_holdings": true}),
+                RUN_POLL * 2,
+                None,
+                None,
+                &mut |_| Ok(()),
+                &mut |_| {
+                    polls += 1;
+                    assert!(polls < 20, "no limit");
+                    Err(Failure::new(code))
+                },
+            );
+            assert_eq!(waited.unwrap(), Some(why));
+        }
     }
     /// Each startup failure ends the command at once with one line saying why, before any run
     /// starts; a bad settings file is refused before the strategy is saved.

@@ -36,6 +36,8 @@ pub struct Discovered {
     pub references: Vec<(String, Decimal)>,
     _charge: tokio::sync::OwnedSemaphorePermit,
 }
+/// The market open now and the one after it. None: Kalshi's whole list was read and no market in it
+/// is open, as in its weekly closure; a list refused or not readable is an error.
 #[allow(clippy::too_many_arguments)] // Keep fixed transport, cancellation and captured metadata identity explicit.
 pub async fn pair(
     transport: &Transport,
@@ -46,7 +48,7 @@ pub async fn pair(
     startup: bool,
     parser: &tokio::sync::mpsc::Sender<SourceCommand>,
     token: metten_engine::sources::StreamToken,
-) -> Result<Discovered, Failure> {
+) -> Result<Option<Discovered>, Failure> {
     if now < 0 || epoch < 0 || epoch > now {
         return Err(Failure::InvalidRequest);
     }
@@ -117,10 +119,14 @@ pub async fn pair(
             }
         }
     }
-    let selected = select_pair(
-        candidates,
-        now.checked_sub(epoch).ok_or(Failure::InvalidRequest)?,
-    )?;
+    let at = now.checked_sub(epoch).ok_or(Failure::InvalidRequest)?;
+    if !candidates
+        .iter()
+        .any(|m| m.open_ms <= at && at < m.close_ms)
+    {
+        return Ok(None);
+    }
+    let selected = select_pair(candidates, at)?;
     let mut confirmed = Vec::new();
     let mut references = Vec::new();
     for market in selected {
@@ -149,11 +155,11 @@ pub async fn pair(
         references.extend(reference.map(|r| (exact.market_id.clone(), r)));
         confirmed.push(exact);
     }
-    Ok(Discovered {
+    Ok(Some(Discovered {
         markets: confirmed,
         references,
         _charge: charge,
-    })
+    }))
 }
 pub struct Parsed {
     pub data: Metadata,

@@ -133,6 +133,10 @@ pub struct Paper {
     /// connection: together they tell an outage from a refusal (issue #142).
     kalshi_link: Link,
     kalshi_refused: bool,
+    /// Kalshi's last list of markets was read and none is open, as in its weekly closure.
+    kalshi_closed: bool,
+    /// The last read of a wanted result was refused or unreadable, not just early.
+    result_unread: bool,
     /// Every loss and connection line logged for this series.
     #[cfg(test)]
     logged: Vec<String>,
@@ -1981,12 +1985,18 @@ impl SourceView {
                 open(Source::Coinbase, Stream::Coinbase),
                 open(Source::Kraken, Stream::Kraken),
             ],
-            outage: snapshot
+            outage: if snapshot
                 .sources
                 .iter()
                 .any(|(s, c)| *s == Source::Kalshi && *c == Connection::Disconnected)
-                .then(|| paper.outage())
-                .flatten(),
+            {
+                paper.outage()
+            } else {
+                let refused = MARKET_STREAMS.iter().any(|s| self.blocked[*s as usize])
+                    || (paper.result_unread && !paper.wanted.is_empty());
+                (paper.kalshi_closed && !refused && open(Source::Kalshi, Stream::Book))
+                    .then_some(crate::paper::Outage::Closed)
+            },
             heard_utc: paper.heard.map(|h| h.filter(|ms| *ms <= now).map(utc)),
             epochs: epochs(&paper),
             markets,
@@ -3734,6 +3744,12 @@ async fn run_metadata(
     metadata_validated: &mut bool,
 ) -> Result<(), Failure> {
     use metten_engine::sources::Stream;
+    // Only a list read on this connection says that Kalshi is closed.
+    if let Some(view) = latest.borrow().as_ref()
+        && let Ok(mut paper) = view.paper.lock()
+    {
+        paper.kalshi_closed = false;
+    }
     let mut epoch_utc = source_clock.1;
     let mut initial_attempt = !*metadata_validated;
     let mut previous_count = 0;
@@ -3848,6 +3864,7 @@ async fn run_metadata(
                         .chain(&lacking)
                         .map(|m| (**m).clone())
                         .collect();
+                    let mut closed = false;
                     let result = if !startup && !missing && !revalidated.is_empty() {
                         discovery::revalidate(
                             transport,
@@ -3865,7 +3882,12 @@ async fn run_metadata(
                             transport, &mut stop, &fence, now, epoch_utc, startup, &command, token,
                         )
                         .await
+                        .inspect(|found| closed = found.is_none())
+                        .and_then(|found| found.ok_or(Failure::Unavailable))
                     };
+                    if let Ok(mut paper) = view.paper.lock() {
+                        paper.kalshi_closed = closed;
+                    }
                     let failed = match result {
                         Ok(discovered) => {
                             *metadata_validated = true;
@@ -4044,17 +4066,15 @@ async fn read_one_result(
     if matches!(response, Err(Failure::Stopped)) {
         return Err(Failure::Stopped);
     }
-    let result = response.ok().and_then(|bytes| {
-        discovery::final_result(bytes.as_slice(), &wanted.0, utc_now_ms().ok()?)
-            .ok()
-            .flatten()
-    });
+    let result = response
+        .and_then(|bytes| discovery::final_result(bytes.as_slice(), &wanted.0, utc_now_ms()?));
     if let Ok(mut paper) = view.paper.lock() {
+        paper.result_unread = result.is_err();
         // A completion only acknowledges the exact page/request that was actually tried.
         if paper.wanted.contains(&wanted) && !paper.tried.contains(&wanted) {
             paper.tried.push(wanted.clone());
         }
-        if let Some((side, close)) = result
+        if let Ok(Some((side, close))) = result
             && close == wanted.1
         {
             if paper.found.len() == 64 {

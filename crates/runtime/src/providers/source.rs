@@ -332,13 +332,23 @@ impl Paper {
     }
     /// Every stream is lost for the run's next read; logged once per loss like `overflow`.
     fn lose_all(&mut self, reason: &str) {
-        self.lose(
+        self.mark_lost(
             &metten_engine::sources::STREAMS,
             format_args!("all streams, {reason}"),
         );
     }
-    /// `streams` are lost for the run's next read, logged once with `why`.
+    /// `streams` failed at their provider: their last prices are over too. A read before the worker
+    /// revokes its view would otherwise still hand them over, as after a mere full queue.
     fn lose(&mut self, streams: &[metten_engine::sources::Stream], why: std::fmt::Arguments) {
+        self.forget_values(streams);
+        self.mark_lost(streams, why);
+    }
+    fn forget_values(&mut self, streams: &[metten_engine::sources::Stream]) {
+        self.values
+            .retain(|(_, stream, _)| !streams.iter().any(|s| *s as usize == *stream));
+    }
+    /// `streams` are lost for the run's next read, logged once with `why`.
+    fn mark_lost(&mut self, streams: &[metten_engine::sources::Stream], why: std::fmt::Arguments) {
         if streams.iter().any(|s| !self.lost[*s as usize]) {
             #[cfg(test)]
             self.logged.push(why.to_string());
@@ -354,6 +364,7 @@ impl Paper {
         streams: &[metten_engine::sources::Stream],
         why: std::fmt::Arguments,
     ) {
+        self.forget_values(streams);
         #[cfg(test)]
         self.logged.push(why.to_string());
         self.log_loss(streams, why);
@@ -559,6 +570,9 @@ impl SourceWorker {
                 self.sids[*stream as usize] = None;
             }
             revoke_gates(&self.gates, provider_streams(provider))?;
+            if provider == Provider::Kalshi {
+                not_a_notice(&self.gates)?;
+            }
             if let Ok(mut paper) = self.paper.lock() {
                 if provider == Provider::Kalshi
                     && let Some((session, _)) = &self.links[provider.index()]
@@ -798,6 +812,9 @@ impl SourceWorker {
                     std::slice::from_ref(&stream)
                 };
                 revoke_gates(gates, scopes)?;
+                if stream == metten_engine::sources::Stream::Metadata {
+                    not_a_notice(gates)?;
+                }
                 consume(
                     state
                         .invalidate(
@@ -1595,6 +1612,12 @@ fn revoke_gates(
             .map_err(|_| Failure::Capacity)?;
     }
     Ok(())
+}
+/// Kalshi's lifecycle notice moves the counters of its book, trades and metadata by one each, and an
+/// observed run holds that back over an opening. Whatever else revokes the three together moves the
+/// book's once more, so that it is never taken for a notice (issue #180).
+fn not_a_notice(gates: &[Arc<AtomicU64>; 6]) -> Result<(), Failure> {
+    revoke_gates(gates, &[metten_engine::sources::Stream::Book])
 }
 impl SourceView {
     fn schedule_loss(&self, mut loss: ScheduleLoss) {
@@ -2883,6 +2906,7 @@ impl SourceWorker {
                         &self.gates,
                         &[Stream::Book, Stream::Trades, Stream::Metadata],
                     )?;
+                    not_a_notice(&self.gates)?;
                     let effect = self
                         .state
                         .apply(source_envelope(

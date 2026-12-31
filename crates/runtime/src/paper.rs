@@ -135,7 +135,9 @@ impl NativePaper {
         };
         self.reopened = recent;
         self.playback = None;
-        self.begin(engine.clone(), &reply, None, None)?;
+        // With this frame as its Go, the first read that takes changes starts from current prices: one
+        // queued while that read was deferred may be from before a gap (issue #180).
+        self.begin(engine.clone(), &reply, None, Some(frame))?;
         eprintln!("paper run {id} reopened: watching its holding's exits until the market closes");
         Ok(Some(reply))
     }
@@ -1537,9 +1539,9 @@ impl Observed {
         let last = driver.virtual_ms;
         // Kalshi revokes its market views (book, trades, metadata) just after each opening. Heard
         // in the read that crosses an opening, that revocation is reported one read later, so the
-        // opening is still entered. It moves the three counters together. A price stream that moved
-        // on its own missed a message: that gap, like every other stream's loss, is reported at
-        // once, because the prices from before it must not be used (issue #180).
+        // opening is still entered. It moves the three counters together. Everything else moves the
+        // book's or trades' further (`not_a_notice`): that loss, like every other stream's, is
+        // reported at once, because the prices from before it must not be used (issue #180).
         let reads = self.reads();
         let mut epochs = frame.epochs;
         if let Some(old) = self.epochs

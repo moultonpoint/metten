@@ -243,7 +243,7 @@
     // Why a market ended as it did (`reason`, `risk_block`)
     prepared: "Not reached yet",
     condition_false: "Entry conditions not met",
-    unavailable: "Data the rules need was missing",
+    unavailable: "A price or price history the rules use was not there",
     unavailable_evidence: "Price data was missing",
     ambiguous_side: "Rules matched both YES and NO",
     price: "Price outside the allowed range",
@@ -331,23 +331,99 @@
       : { id: market.id, close: market.close, text, pct: Math.round((elapsed / market.length) * 100), open: true };
   }
 
-  // Whether the bot is running, in the words shown first on the page.
-  function runState(data) {
+  const OLD_PRICE_MS = 120000; // the same limit as the watcher on the bot's computer
+  const ANSWER_MS = 10000; // a status that takes longer has failed
+  const TRADES_UNREAD = "Not known: the trades could not be read.";
+
+  function assetName(series) {
+    return { KXBTC15M: "Bitcoin", KXETH15M: "Ethereum", KXSOL15M: "Solana" }[series] || series;
+  }
+
+  // How old each series' own Kalshi price is. "Connected" and "active" say nothing about that: a series
+  // can freeze while both hold, beside another that is fine. The server's `usable` is never true in a
+  // release build. `expected` is every series a strategy trades, because one without data is left out of
+  // the answer; `seen` is when this page last saw a price of each, which a new market no longer tells.
+  // state: ok | waiting (a market's first two minutes) | old | lost (no connection) | missing
+  function seriesPrices(data, expected = [], seen = new Map()) {
+    const own = data.sources || {};
+    const now = Number(data.server_utc_ms);
+    const id = own.current_market || ((own.markets || [])[0] || {}).market_id;
+    const only = id ? id.split("-")[0] : expected.length === 1 ? expected[0] : "";
+    const rows = Object.entries(own.series || (only ? { [only]: own } : {})).map(([series, feed]) => {
+      const ages = (feed.bindings || [])
+        .filter((b) => b.source === "kalshi" && ["bid", "buyable_ask"].includes(b.field) && b.market_id === feed.current_market && INT_RE.test(b.age_ms))
+        .map((b) => Number(b.age_ms));
+      const last = ages.length ? now - Math.min(...ages) : seen.get(series) ?? null;
+      const market = (feed.markets || [])[0] || {};
+      const open = now % (Number(market.close_ms) - Number(market.open_ms) || 900000);
+      const kalshi = (feed.sources || []).find((s) => s.source === "kalshi");
+      // A market has two minutes for its first price, unless they had already stopped before it opened.
+      const opening = open <= OLD_PRICE_MS;
+      const old = last === null ? !opening : now - last > OLD_PRICE_MS + (opening ? open : 0);
+      return { series, last, state: !kalshi || kalshi.connection !== "open" ? "lost" : old ? "old" : ages.length ? "ok" : "waiting" };
+    });
+    for (const series of expected) if (!rows.some((row) => row.series === series)) rows.push({ series, last: null, state: "missing" });
+    return rows;
+  }
+
+  // Its records could not be read just now. It may well be trading.
+  function unread(s) {
+    return /^failed to read/.test(s.error || "");
+  }
+
+  // The server sends zeros for a strategy it could not read, which are not amounts.
+  function moneyUnknown(s) {
+    return unread(s) || Boolean(s.error && Number(s.starting_balance_usd) === 0);
+  }
+
+  function halted(s) {
+    return Boolean(s.error && !unread(s)) || ["stopped", "unresolved"].includes(s.control_state);
+  }
+
+  // Whether the bot is running, in the words shown first on the page. `seriesOf` tells which series
+  // each slug trades.
+  function runState(data, seriesOf = new Map(), seen = new Map()) {
     const strategies = (data.scorecard && data.scorecard.strategies) || [];
     const controls = data.controls || {};
     const notes = [data.mode === "live" ? "Real money." : "Paper money, no real trades."];
-    if (data.runtime_state !== "live_arena") return { title: "Not running", tone: "warn", detail: notes[0] };
-    const halted = strategies.filter((s) => s.error || s.control_state === "stopped" || s.control_state === "unresolved").length;
+    if (data.runtime_state !== "live_arena") return { title: "Not running", tone: "warn", detail: notes[0], prices: [] };
+    const down = strategies.filter(halted).length;
+    const traded = strategies.filter((s) => !halted(s)).map((s) => seriesOf.get(s.slug)).filter(Boolean);
+    const expected = [...new Set(traded)];
+    const prices = seriesPrices(data, expected, seen);
+    // A series no working strategy trades stops nothing.
+    const used = expected.length ? prices.filter((p) => expected.includes(p.series)) : prices;
+    const bad = used.filter((p) => !["ok", "waiting"].includes(p.state));
+    const good = used.filter((p) => !bad.includes(p)).map((p) => assetName(p.series));
     const kalshi = ((data.sources && data.sources.sources) || []).find((s) => s.source === "kalshi");
-    if (halted) notes.push(`${halted} of ${strategies.length} strategies stopped or failed.`);
-    if (kalshi && kalshi.connection !== "open") notes.push("Kalshi is not connected.");
-    const detail = notes.join(" ");
-    if (halted && halted === strategies.length) return { title: "Not trading", tone: "loss", detail };
-    if (controls.paused) {
-      return controls.pause_saved ? { title: "Paused", tone: "warn", detail } : { title: "Paused, Not Saved", tone: "loss", detail };
+    const none = used.length ? !good.length : Boolean(kalshi && kalshi.connection !== "open");
+    if (down) notes.push(`${down} of ${strategies.length} strategies stopped or failed.`);
+    const blank = strategies.filter(unread).length;
+    if (blank) notes.push(`The records of ${blank} of ${strategies.length} strategies could not be read, so their money is unknown.`);
+    if (bad.some((p) => p.state === "lost") || (none && !used.length)) notes.push("Kalshi is not connected.");
+    if (controls.paused) notes.push(controls.pause_saved ? "It is paused." : "It is paused, but the pause is not saved.");
+    const say = (title, tone, short = title) => ({ title, short, tone, detail: notes.join(" "), prices });
+    if (down && down === strategies.length) return say("Not trading", "loss");
+    const last = Math.max(0, ...bad.map((p) => p.last ?? 0));
+    const since = last ? ` since ${hourFormatter.format(last)}` : "";
+    if (none) {
+      notes.push("Nothing can be bought, or sold early, until prices return.");
+      return say(since ? `Not trading${since}` : "Not trading: no prices", "loss", "Not trading");
     }
-    if (controls.can_resume) return { title: "Partly paused", tone: "warn", detail };
-    return { title: "Running", tone: notes.length > 1 ? "warn" : "open", detail };
+    if (bad.length) {
+      const hit = traded.filter((series) => bad.some((p) => p.series === series)).length;
+      if (hit) notes.push(`${hit} of ${strategies.length} strategies cannot buy, or sell early, until they return.`);
+      notes.push(`${good.join(" and ")} prices still arrive.`);
+      return say(`No ${bad.map((p) => assetName(p.series)).join(" or ")} prices${since}`, "loss", "Prices missing");
+    }
+    if (controls.paused) return controls.pause_saved ? say("Paused", "warn") : say("Paused, Not Saved", "loss");
+    if (down) return say(`${down} of ${strategies.length} strategies not trading`, "loss", `${down} not trading`);
+    if (blank) return say(`${blank} of ${strategies.length} strategies could not be read`, "loss", `${blank} not read`);
+    if (controls.can_resume) return say("Partly paused", "warn");
+    // Just opened in a market's first moments: an earlier freeze would look the same.
+    const first = used.filter((p) => p.state === "waiting" && p.last === null);
+    if (first.length) return say(`Waiting for ${first.map((p) => assetName(p.series)).join(" and ")} prices`, "warn", "Waiting for prices");
+    return say("Running", "open");
   }
 
   // Adds up the engine's own figure for UTC day `day`; strategies without one are counted, not guessed.
@@ -429,6 +505,7 @@
     plainWords,
     marketClock,
     runState,
+    seriesPrices,
     summarizeToday,
     classifySourceConnection,
     filterJournalMarkets,
@@ -449,11 +526,16 @@
     activeSubtab: "replay", // "replay" | "benchmark" | "rules"
     status: null,
     catalog: [],
+    catalogAskedMs: 0,
+    seriesOf: new Map(), // slug -> the series it trades
+    prices: [], // each series and the state of its price (seriesPrices)
+    seen: new Map(), // series -> when its last price came, while answers follow each other
     recordings: [],
     selectedSlug: "",
     filter: "all",
     journalMode: "arena", // "arena" | "replay"
     journalRows: [],
+    journalOf: null, // the strategy those rows belong to, once read
     journalNextCursor: null,
     overviewReplayOutcomes: null, // populated when user clicks Run Replay Benchmark in Standby
     overviewReplayMeta: null,
@@ -461,6 +543,7 @@
     lastArenaRenderKey: "",
     lastSelectedSignature: "",
     lastUpdatedMs: 0,
+    unreachable: false, // the last try got no answer
     serverAheadMs: 0, // server clock minus this device's
     daily: new Map(), // slug -> the engine's result for one UTC day
     dailyLoading: false,
@@ -819,11 +902,21 @@
     container.appendChild(svg);
   }
 
+  // A total that leaves strategies out says so in the same large text, and is not green: a loss may be missing.
+  function showTotal(node, value, signed, missing) {
+    node.textContent = `${formatUsd1e8(value, signed)}${missing ? ` + ${missing} unknown` : ""}`;
+    node.dataset.sign = !signed || value === 0n || (value > 0n && missing) ? "zero" : value > 0n ? "pos" : "neg";
+  }
+
   function renderOverviewFromList(strategies, options) {
     const isReplayPreview = Boolean(options && options.isReplayPreview);
     const openCount = Number((options && options.openFeedsCount) || 0);
     const totalFeeds = Number((options && options.totalFeeds) || 4);
-    const totals = summarizeArenaTotals(strategies);
+    const read = strategies.filter((s) => !moneyUnknown(s));
+    const totals = summarizeArenaTotals(read);
+    const unknown = strategies.length > 0 && !read.length;
+    const missing = strategies.length - read.length;
+    const some = missing ? `. ${read.length} of ${strategies.length} strategies` : "";
 
     $("overview-source-badge").hidden = !isReplayPreview;
     $("btn-clear-overview-replay").hidden = !isReplayPreview;
@@ -836,24 +929,23 @@
       $("leaderboard-meta").textContent = "Best result first";
     }
 
-    const settledEl = $("kpi-settled");
-    settledEl.textContent = formatUsd1e8(totals.settled, true);
-    settledEl.dataset.sign = totals.settled > 0n ? "pos" : totals.settled < 0n ? "neg" : "zero";
+    showTotal($("kpi-settled"), totals.settled, true, missing);
     $("kpi-settled-note").textContent = isReplayPreview
       ? "Finished trades in this replay"
-      : "Finished trades since each strategy last started or restarted itself";
+      : `Finished trades since each strategy last started or restarted itself${some}`;
     renderToday(isReplayPreview ? null : strategies);
 
-    $("kpi-pending").textContent = formatUsd1e8(totals.pending, false);
-    $("kpi-pending-note").textContent = `Biggest drop so far ${formatUsd1e8(totals.maxDrawdown, false)}${strategies.length > 1 ? " (one strategy)" : ""}`;
+    showTotal($("kpi-pending"), totals.pending, false, missing);
+    if (unknown) for (const id of ["kpi-settled", "kpi-pending"]) $(id).textContent = "—";
+    $("kpi-pending-note").textContent = unknown ? "Could not be read" : `Biggest drop so far ${formatUsd1e8(totals.maxDrawdown, false)}${strategies.length > 1 ? " (one strategy)" : ""}${some}`;
 
-    $("kpi-fills").textContent = `${totals.filledMarkets} / ${totals.attempts}`;
-    $("kpi-fills-note").textContent = `${totals.fullFills} full · ${totals.partialFills} partial · ${totals.zeroFills} not filled`;
+    $("kpi-fills").textContent = unknown ? "—" : `${totals.filledMarkets} / ${totals.attempts}`;
+    $("kpi-fills-note").textContent = unknown ? "Could not be read" : `${totals.fullFills} full · ${totals.partialFills} partial · ${totals.zeroFills} not filled${some}`;
 
     const decided = totals.wins + totals.losses;
     $("kpi-winrate").textContent =
       decided > 0 ? `${((totals.wins * 100) / decided).toFixed(1)}% (${totals.wins}–${totals.losses})` : "—";
-    $("kpi-winrate-note").textContent = `${formatUsd1e8(totals.fees, false)} fees · ${openCount} of ${totalFeeds} feeds connected`;
+    $("kpi-winrate-note").textContent = `${unknown ? "" : `${formatUsd1e8(totals.fees, false)} fees · `}${state.unreachable ? "Feeds not known" : `${openCount} of ${totalFeeds} feeds connected`}${some}`;
 
     $("nav-count-arena").textContent = String(strategies.length);
     renderArenaTableIfChanged(strategies, isReplayPreview);
@@ -866,8 +958,8 @@
     const day = Math.floor(nowMs / 86400000);
     const { net, known, total } = summarizeToday(strategies || [], state.daily, String(day));
     const shown = known > 0 || (strategies && total === 0);
-    value.textContent = shown ? formatUsd1e8(net, true) : "—";
-    value.dataset.sign = shown && net > 0n ? "pos" : shown && net < 0n ? "neg" : "zero";
+    showTotal(value, net, true, total - known);
+    if (!shown) value.textContent = "—";
     if (!strategies) note.textContent = "Not counted in a replay";
     else if (total === 0) note.textContent = "No trades yet";
     else if (known === 0) note.textContent = "No figure for today yet";
@@ -935,6 +1027,9 @@
 
   function renderStatus(data) {
     state.status = data;
+    state.unreachable = false;
+    // After a gap the last price seen says nothing about the time between.
+    if (Date.now() - state.lastUpdatedMs > ANSWER_MS + 5000) state.seen.clear();
     state.lastUpdatedMs = Date.now();
     state.serverAheadMs = data.server_utc_ms ? Number(data.server_utc_ms) - state.lastUpdatedMs : 0;
     const liveStrategies = (data.scorecard && data.scorecard.strategies) || [];
@@ -958,8 +1053,10 @@
       state.controlKey = controlKey;
       pauseStateChanged(data.controls);
     }
-    const { title, tone } = showRunState(runState(data));
-    runtimeBadge.textContent = liveStrategies.length ? `${title} · ${liveStrategies.length}` : title;
+    const { title, short = title, tone, prices } = showRunState(runState(data, state.seriesOf, state.seen));
+    state.prices = prices;
+    for (const p of prices) if (p.last !== null) state.seen.set(p.series, p.last);
+    runtimeBadge.textContent = liveStrategies.length ? `${short} · ${liveStrategies.length}` : short;
     runtimeBadge.className = `badge badge--${tone === "open" ? "gain" : tone}`;
     tickerDot.className = `dot dot--${tone}`;
 
@@ -1049,6 +1146,7 @@
 
     syncStrategySelector(liveStrategies);
     loadDaily(liveStrategies);
+    if (!state.catalog.length && Date.now() - state.catalogAskedMs > 30000) loadCatalog();
 
     if (state.journalMode === "arena" && state.selectedSlug) {
       const active = liveStrategies.find((s) => s.slug === state.selectedSlug);
@@ -1068,11 +1166,23 @@
       data.runtime_state === "live_arena" ? `Updated ${serverStamp}` : `Not running · ${serverStamp}`;
   }
 
+  // A working strategy whose series has no prices cannot trade, whatever its state says.
+  // Until the catalog tells which series it trades, any silent one may be its own.
+  function noPrices(s) {
+    if (halted(s)) return "";
+    const series = state.seriesOf.get(s.slug);
+    const own = state.prices.filter((p) => !series || p.series === series);
+    const silent = own.filter((p) => !["ok", "waiting"].includes(p.state));
+    return !silent.length ? "" : silent.length === own.length ? "No prices" : "Prices not known";
+  }
+
   function renderArenaTableIfChanged(strategies, isReplayPreview) {
     const key = JSON.stringify({
       selected: isReplayPreview ? state.overviewChartSlug : state.selectedSlug,
       isReplayPreview,
       strategies,
+      unreachable: state.unreachable,
+      noPrices: isReplayPreview ? [] : strategies.map(noPrices),
     });
     if (key === state.lastArenaRenderKey) return;
     state.lastArenaRenderKey = key;
@@ -1103,18 +1213,22 @@
           : s.control_state === "paused" || s.control_state === "stopping_after_market"
             ? "badge--warn"
             : "";
-      meta.appendChild(el("span", { class: `badge ${isReplayPreview && !s.error ? "" : stateCls}` }, s.error ? "Error" : isReplayPreview ? "Replay" : plainWords(s.control_state)));
-      meta.appendChild(el("span", { translate: "no" }, isReplayPreview ? s.slug : `${s.slug} · ${s.control_state}`));
+      const silent = !isReplayPreview && noPrices(s);
+      // Without an answer only trouble already seen still stands.
+      const lost = !isReplayPreview && state.unreachable && !halted(s) && !s.error && !silent;
+      meta.appendChild(el("span", { class: `badge ${isReplayPreview && !s.error ? "" : lost ? "" : silent ? "badge--loss" : stateCls}` }, s.error ? "Error" : isReplayPreview ? "Replay" : lost ? "Not known" : silent || plainWords(s.control_state)));
+      meta.appendChild(el("span", { translate: "no" }, isReplayPreview ? s.slug : `${s.slug} · ${state.unreachable ? `last seen ${s.control_state} at ${timeFormatter.format(new Date(state.lastUpdatedMs))}` : s.control_state}`));
       box.appendChild(meta);
       if (s.error) box.appendChild(el("span", { class: "kpi-note text-loss" }, s.error));
       tdName.appendChild(box);
       tr.appendChild(tdName);
 
       const netVal = parseFixed1e8(String(s.settled_net_usd || "0"));
-      tr.appendChild(tableCell("Profit / loss", formatUsd1e8(netVal, true), netVal > 0n ? "num num--pos" : netVal < 0n ? "num num--neg" : "num"));
-      tr.appendChild(tableCell("Biggest drop", formatUsdString(s.max_drawdown_usd || "0.00", false), "num"));
-      tr.appendChild(tableCell("Cash", formatUsdString(s.cash_usd || s.ending_cash_usd, false), "num"));
-      tr.appendChild(tableCell("Bought / tries", `${s.markets_traded || 0} / ${s.attempts || 0}`, "num"));
+      const unknown = moneyUnknown(s);
+      tr.appendChild(tableCell("Profit / loss", unknown ? "—" : formatUsd1e8(netVal, true), netVal > 0n ? "num num--pos" : netVal < 0n ? "num num--neg" : "num"));
+      tr.appendChild(tableCell("Biggest drop", unknown ? "—" : formatUsdString(s.max_drawdown_usd || "0.00", false), "num"));
+      tr.appendChild(tableCell("Cash", unknown ? "—" : formatUsdString(s.cash_usd || s.ending_cash_usd, false), "num"));
+      tr.appendChild(tableCell("Bought / tries", unknown ? "—" : `${s.markets_traded || 0} / ${s.attempts || 0}`, "num"));
 
       // Win rate with subtle visual proportion bar
       const tdWin = tableCell("Win rate", null, "num");
@@ -1133,7 +1247,7 @@
       }
       tr.appendChild(tdWin);
 
-      tr.appendChild(tableCell("Fees", formatUsdString(s.total_fees_usd, false), "num"));
+      tr.appendChild(tableCell("Fees", unknown ? "—" : formatUsdString(s.total_fees_usd, false), "num"));
 
       const top = topSkipReason(s.skip_reasons);
       const tdSkip = tableCell("Usual reason not bought", top ? null : "None");
@@ -1231,6 +1345,7 @@
 
   function showReplayInJournal(outcome, recordingPath, openJournalView) {
     state.journalMode = "replay";
+    state.journalOf = null;
     state.journalRows = Array.isArray(outcome.markets) ? outcome.markets : [];
     state.journalNextCursor = null;
 
@@ -1278,6 +1393,7 @@
         }
       } else {
         state.journalRows = incoming;
+        state.journalOf = slug;
       }
       state.journalNextCursor = data.next_cursor || null;
       $("journal-subtitle").textContent = `${data.name}, ${data.mode === "live" ? "real money" : "paper money"}`;
@@ -1293,6 +1409,18 @@
     } catch (err) {
       if (err && err.name === "AbortError") return;
       showBanner(`Unable to load journal for ${slug}: ${err.message}`, "loss");
+      if (seq !== state.historySeq || state.journalMode !== "arena" || state.journalOf === slug) return;
+      // What is on screen belongs to another strategy.
+      state.journalOf = null;
+      state.journalRows = [];
+      state.journalNextCursor = null;
+      $("journal-subtitle").textContent = "";
+      renderJournalTable();
+      if (!state.overviewReplayOutcomes) {
+        $("overview-chart-title").textContent = "Profit Over Time";
+        $("overview-chart-meta").textContent = slug;
+        renderEquityChart($("overview-chart-wrap"), [], TRADES_UNREAD);
+      }
     } finally {
       if (beforeCursor) state.loadingMore = false;
     }
@@ -1302,13 +1430,14 @@
     const tbody = $("journal-tbody");
     tbody.replaceChildren();
     const filtered = filterJournalMarkets(state.journalRows, state.filter);
-    $("nav-count-journal").textContent = String(state.journalRows.length);
-    $("journal-count").textContent = `${filtered.length} ${filtered.length === 1 ? "market" : "markets"} shown`;
+    const unread = state.journalMode === "arena" && !state.journalOf;
+    $("nav-count-journal").textContent = unread ? "—" : String(state.journalRows.length);
+    $("journal-count").textContent = unread ? "" : `${filtered.length} ${filtered.length === 1 ? "market" : "markets"} shown`;
     $("btn-load-more").hidden = state.journalMode !== "arena" || !state.journalNextCursor;
 
     if (!filtered.length) {
       const tr = tableRow();
-      const empty = state.journalRows.length ? "No markets match this filter." : "No markets recorded yet.";
+      const empty = state.journalRows.length ? "No markets match this filter." : unread ? TRADES_UNREAD : "No markets recorded yet.";
       tr.appendChild(el("td", { role: "cell", colspan: "9", class: "empty-cell" }, empty));
       tbody.appendChild(tr);
       return;
@@ -1359,7 +1488,7 @@
   async function fetchStatus() {
     const answered = [...state.unsettled].filter((press) => press.answered);
     try {
-      const res = await fetch("/api/status", { headers: { Accept: "application/json" } });
+      const res = await fetch("/api/status", { signal: AbortSignal.timeout(ANSWER_MS), headers: { Accept: "application/json" } });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       if (!data.controls) throw new Error(data.error || "status not available");
@@ -1375,8 +1504,11 @@
       for (const press of answered) state.unsettled.delete(press);
       return true;
     } catch (err) {
+      state.unreachable = true;
       $("badge-runtime").textContent = "Offline";
       $("badge-runtime").className = "badge badge--loss";
+      $("badge-recorder").textContent = "Not known";
+      $("badge-recorder").className = "badge";
       $("ticker-dot").className = "dot dot--loss";
       showRunState({
         title: "Not connected",
@@ -1385,6 +1517,16 @@
           ? `This page cannot reach Metten. Numbers are from ${timeFormatter.format(new Date(state.lastUpdatedMs))}. Trying again.`
           : "This page cannot reach Metten. Trying again.",
       });
+      for (const node of $("feed-sources").querySelectorAll(".feed-state")) node.textContent = "Not known";
+      for (const node of $("feed-sources").querySelectorAll(".dot")) node.className = "dot";
+      for (const node of $("feed-sources").querySelectorAll(".feed-row")) node.dataset.state = "idle";
+      if (state.status) {
+        if (!state.overviewReplayOutcomes) renderOverviewFromList((state.status.scorecard || {}).strategies || [], {});
+      } else {
+        for (const id of ["kpi-today-note", "kpi-settled-note", "kpi-pending-note", "kpi-fills-note", "kpi-winrate-note", "arena-empty"]) {
+          $(id).textContent = "Not known: no answer from Metten";
+        }
+      }
       $("footer-updated").textContent = `Offline · ${err.message}`;
       return false;
     }
@@ -1409,11 +1551,15 @@
   }
 
   async function loadCatalog() {
+    state.catalogAskedMs = Date.now();
     try {
       const res = await fetch("/api/strategies", { headers: { Accept: "application/json" } });
       if (!res.ok) return;
       const data = await res.json();
       state.catalog = data.strategies || [];
+      state.seriesOf = new Map(state.catalog.map(({ slug, json }) => [slug, JSON.parse(json).series || "KXBTC15M"]));
+      // An answer drawn before this did not know which strategies a coin's prices stop.
+      (state.polling || Promise.resolve()).then(pollStatus);
       const preset = $("inspector-preset");
       preset.replaceChildren();
       preset.appendChild(el("option", { value: "" }, "Choose a strategy…"));
@@ -1879,7 +2025,7 @@
       state.overviewReplayMeta = null;
       state.lastArenaRenderKey = "";
       $("overview-chart-title").textContent = "Profit Over Time";
-      renderEquityChart($("overview-chart-wrap"), [], "No finished trades yet.");
+      renderEquityChart($("overview-chart-wrap"), [], "Not loaded yet.");
       if (state.status) renderStatus(state.status);
     });
 

@@ -82,7 +82,7 @@
               <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
               <span><span class="wide-only">Market </span>Journal</span>
             </span>
-            <span class="nav-count" id="nav-count-journal">0</span>
+            <span class="nav-count" id="nav-count-journal">—</span>
           </button>
         </nav>
 
@@ -197,23 +197,23 @@
           </div>
           <div class="kpi-cell kpi-cell--main">
             <span class="kpi-label">Overall</span>
-            <span class="kpi-value" id="kpi-settled">$0.00</span>
+            <span class="kpi-value" id="kpi-settled">—</span>
             <span class="kpi-note" id="kpi-settled-note">Finished trades since each strategy last started or restarted itself</span>
           </div>
           <div class="kpi-cell">
             <span class="kpi-label">In Open Trades</span>
-            <span class="kpi-value" id="kpi-pending">$0.00</span>
-            <span class="kpi-note" id="kpi-pending-note">Biggest drop so far $0.00</span>
+            <span class="kpi-value" id="kpi-pending">—</span>
+            <span class="kpi-note" id="kpi-pending-note">Loading…</span>
           </div>
           <div class="kpi-cell">
             <span class="kpi-label">Markets Bought / Tries</span>
-            <span class="kpi-value" id="kpi-fills">0 / 0</span>
-            <span class="kpi-note" id="kpi-fills-note">0 full · 0 partial · 0 not filled</span>
+            <span class="kpi-value" id="kpi-fills">—</span>
+            <span class="kpi-note" id="kpi-fills-note">Loading…</span>
           </div>
           <div class="kpi-cell">
             <span class="kpi-label">Win Rate</span>
             <span class="kpi-value" id="kpi-winrate">—</span>
-            <span class="kpi-note" id="kpi-winrate-note">$0.00 fees · 0 of 4 feeds connected</span>
+            <span class="kpi-note" id="kpi-winrate-note">Loading…</span>
           </div>
         </section>
 
@@ -223,7 +223,7 @@
             <div class="panel-meta" id="overview-chart-meta">Adds up each finished market</div>
           </div>
           <div class="chart-body" id="overview-chart-wrap">
-            <div class="chart-empty">No finished trades yet.</div>
+            <div class="chart-empty">Not loaded yet.</div>
           </div>
         </section>
 
@@ -252,7 +252,7 @@
               </thead>
               <tbody id="arena-tbody" role="rowgroup">
                 <tr role="row">
-                  <td role="cell" colspan="9" class="empty-cell">Loading strategies…</td>
+                  <td role="cell" colspan="9" id="arena-empty" class="empty-cell">Loading strategies…</td>
                 </tr>
               </tbody>
             </table>
@@ -416,7 +416,7 @@
               </thead>
               <tbody id="journal-tbody" role="rowgroup">
                 <tr role="row">
-                  <td role="cell" colspan="9" class="empty-cell">No markets recorded yet.</td>
+                  <td role="cell" colspan="9" class="empty-cell">Not loaded yet.</td>
                 </tr>
               </tbody>
             </table>

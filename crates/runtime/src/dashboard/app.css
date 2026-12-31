@@ -1853,6 +1853,7 @@ textarea:focus-visible,
     height: 12px;
   }
   .run-state-title {
+    max-width: calc(100% - 12px - var(--space-2)); /* stays beside its dot when it wraps */
     font-size: var(--text-xl);
     letter-spacing: -0.025em;
     line-height: 1.2;

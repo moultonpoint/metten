@@ -184,15 +184,16 @@ function openPage(fetch, deviceNow = Date.now, touch = false) {
     dataset: {}, style: { setProperty() {} }, classList: { add() {}, remove() {}, toggle() {} }, on: {},
     addEventListener(type, handler) { this.on[type] = handler; },
     setAttribute() {}, removeAttribute() {}, getAttribute: () => null, appendChild: (child) => child,
-    replaceChildren() {}, querySelectorAll: () => [], querySelector: node, open: false, close() { this.open = false; }, showModal() { this.open = true; }, focus() {},
+    replaceChildren() {}, querySelectorAll: () => [], querySelector: node, closest: () => null, open: false, close() { this.open = false; }, showModal() { this.open = true; }, focus() {},
   });
   const $ = (id) => elements.get(id) ?? elements.set(id, node()).get(id);
   $("status-banner").hidden = true;
   const timers = [];
+  const made = [];
   const localStorage = { getItem: () => null, setItem() {} };
   const sandbox = {
     document: {
-      hidden: false, readyState: "complete", getElementById: $, createElement: node, createElementNS: node,
+      hidden: false, readyState: "complete", getElementById: $, createElement: () => (made.push(node()), made.at(-1)), createElementNS: node,
       createTextNode: node, querySelectorAll: () => [], addEventListener() {}, documentElement: node(), body: node(),
     },
     window: {
@@ -200,12 +201,13 @@ function openPage(fetch, deviceNow = Date.now, touch = false) {
       setInterval(handler, ms) { timers.push([ms, handler]); },
       matchMedia: (query) => ({ matches: touch && query.includes("coarse"), addEventListener() {} }),
     },
-    localStorage, Intl, AbortController, setTimeout, clearTimeout, fetch,
+    localStorage, Intl, AbortController, AbortSignal, setTimeout, clearTimeout, fetch,
     Date: class extends Date { static now() { return deviceNow(); } },
   };
   vm.runInNewContext(fs.readFileSync(path.join(dashboardDir, "app.js"), "utf8"), sandbox);
   return {
     $,
+    made,
     tick: (every) => timers.forEach(([ms, handler]) => { if (ms === every) handler(); }),
     settle: () => new Promise((resolve) => setTimeout(resolve, 5)),
   };
@@ -290,6 +292,8 @@ test("dashboard says in plain words what happened and whether the bot is running
   const { plainWords, runState, summarizeToday, marketClock, classifySourceConnection } = loadDashboardHelpers();
 
   assert.equal(plainWords("condition_false"), "Entry conditions not met");
+  // The reason alone cannot tell a lost feed from a side nobody sells, or too short a history.
+  assert.equal(plainWords("unavailable"), "A price or price history the rules use was not there");
   assert.equal(plainWords("some_new_code"), "Some new code");
   assert.equal(plainWords("constructor"), "Constructor");
   assert.equal(classifySourceConnection("missing_credentials").label, "Needs a key");
@@ -302,8 +306,11 @@ test("dashboard says in plain words what happened and whether the bot is running
   assert.equal(live([active]).title, "Running");
   assert.equal(live([active]).detail, "Paper money, no real trades.");
   assert.match(live([active, { control_state: "stopped" }]).detail, /1 of 2 strategies stopped or failed/);
+  assert.deepEqual([live([active, { ...active, error: "storage" }]).title, live([active, { ...active, error: "storage" }]).tone], ["1 of 2 strategies not trading", "loss"]);
   assert.equal(live([{ ...active, error: "storage" }, { control_state: "stopped" }]).title, "Not trading");
-  assert.match(live([active], {}, "disconnected").detail, /Kalshi is not connected/);
+  const lost = live([active], { paused: true, pause_saved: false }, "disconnected");
+  assert.deepEqual([lost.title, lost.tone], ["Not trading: no prices", "loss"]);
+  assert.match(lost.detail, /Kalshi is not connected.*pause is not saved/);
   assert.equal(live([active], { paused: true, pause_saved: true, can_resume: true }).title, "Paused");
   assert.equal(live([active], { paused: true, pause_saved: false, can_resume: true }).title, "Paused, Not Saved");
   assert.equal(live([active], { can_resume: true }).title, "Partly paused");
@@ -323,6 +330,201 @@ test("dashboard says in plain words what happened and whether the bot is running
   assert.equal(marketClock(twice, Date.parse("2026-11-01T05:40:00Z")).text, "05:00");
   assert.equal(marketClock(twice, Date.parse("2026-11-01T06:40:00Z")).text, "05:00");
   assert.equal(marketClock([], 0), null);
+});
+
+test("dashboard never says Running while a coin has no prices, and tells when they stopped", async () => {
+  const MIN = 60000;
+  const opened = Date.parse("2026-12-26T20:30:00Z");
+  const hour = (at) => new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(at);
+  let now = opened + 8 * MIN;
+  // One series as the server sends it. `usable` is false even when all is well, and the next market has no prices yet.
+  const feed = (series, age_ms, { connection = "open", market = `${series}-A` } = {}) => ({
+    sources: [{ source: "kalshi", enabled: true, connection }], current_market: market,
+    markets: market ? [{ market_id: market, open_ms: "0", close_ms: "900000" }] : [],
+    bindings: market ? [
+      { source: "brti", field: "index_value", market_id: null, age_ms: "700", usable: false },
+      ...[[market, age_ms], [`${market}-NEXT`, null]].flatMap(([market_id, age]) => ["bid", "buyable_ask"].map((field) => ({ source: "kalshi", field, market_id, age_ms: age, usable: false }))),
+    ] : [],
+  });
+  const strategies = ["a", "b"].map((slug) => ({ slug, name: slug, control_state: "active", settled_net_usd: "0.00", starting_balance_usd: "100.00" }));
+  let series;
+  let catalog = [{ slug: "a", name: "a", json: "{}" }, { slug: "b", name: "b", json: '{"series":"KXETH15M"}' }];
+  const load = async (btc, eth) => {
+    series = { ...(btc && { KXBTC15M: btc }), ...(eth && { KXETH15M: eth }) };
+    const page = openPage(async (url) => {
+      if (url === "/api/strategies") return catalog ? reply(200, { strategies: catalog }) : reply(500, {});
+      if (url !== "/api/status") return reply(200, { strategies: [], recordings: [] });
+      const [first] = Object.values(series);
+      return reply(200, { mode: "paper", runtime_state: "live_arena", server_utc_ms: now, scorecard: { strategies }, controls: {}, sources: { ...first, series } });
+    }, () => now);
+    await page.settle();
+    const title = () => page.$("run-state-title").textContent;
+    const badges = () => page.made.map((node) => node.textContent).filter((text) => /^(Running|No prices|Prices not known)$/.test(text)).slice(-2);
+    return { ...page, title, badges, poll: async (btc, eth, at = now) => {
+      now = at;
+      series = { ...(btc && { KXBTC15M: btc }), ...(eth && { KXETH15M: eth }) };
+      page.tick(2000);
+      await page.settle();
+      return title();
+    } };
+  };
+  const eth = feed("KXETH15M", "500");
+  const lost = { connection: "disconnected" };
+  let page = await load(feed("KXBTC15M", "500"), eth);
+  assert.equal(await page.poll(feed("KXBTC15M", "500"), eth), "Running");
+  assert.equal(await page.poll(feed("KXBTC15M", "120000"), eth), "Running", "two quiet minutes are not a fault");
+
+  // Bitcoin frozen, though connected, and Ethereum fine; then the next market, which has no age at all.
+  const stopped = now - 5 * MIN;
+  assert.equal(await page.poll(feed("KXBTC15M", "300000"), eth), `No Bitcoin prices since ${hour(stopped)}`);
+  assert.equal(page.$("run-state-dot").className, "dot dot--loss");
+  assert.match(page.$("workspace-subtitle").textContent, /1 of 2 strategies cannot buy, or sell early.*Ethereum prices still arrive/);
+  for (const gone of [feed("KXBTC15M", null, { market: "KXBTC15M-B" }), feed("KXBTC15M", null, { market: null }), feed("KXBTC15M", null, { ...lost, market: null })]) {
+    // Every two seconds an answer, so the page has seen the last price and keeps its time.
+    assert.equal(await page.poll(gone, eth, now + 2000), `No Bitcoin prices since ${hour(stopped)}`);
+  }
+
+  // Every coin frozen, though each says it is connected.
+  assert.equal(await page.poll(feed("KXBTC15M", "300000"), feed("KXETH15M", "240000")), `Not trading since ${hour(now - 4 * MIN)}`);
+  assert.doesNotMatch(page.$("workspace-subtitle").textContent, /not connected/);
+
+  // From the first load on, whichever of the two answers comes first.
+  page = await load(feed("KXBTC15M", "300000"), eth);
+  assert.match(page.$("workspace-subtitle").textContent, /1 of 2 strategies cannot buy/);
+
+  assert.deepEqual(page.badges(), ["No prices", "Running"]);
+
+  // Without the list of strategies the page cannot tell which coin each one trades, so no badge says Running.
+  const listed = catalog;
+  catalog = null;
+  page = await load(feed("KXBTC15M", "300000"), eth);
+  assert.deepEqual(page.badges(), ["Prices not known", "Prices not known"]);
+  await page.poll(feed("KXBTC15M", "300000"), feed("KXETH15M", "240000"));
+  assert.deepEqual(page.badges(), ["No prices", "No prices"]);
+  await page.poll(feed("KXBTC15M", "500"), eth);
+  assert.deepEqual(page.badges(), ["Running", "Running"]);
+  catalog = listed;
+
+  // Loaded only now, the page has no time to give and does not guess one.
+  now = opened + 20 * MIN;
+  for (const gone of [feed("KXBTC15M", null), feed("KXBTC15M", null, { market: null }), feed("KXBTC15M", null, lost), null]) {
+    page = await load(gone, eth);
+    assert.equal(await page.poll(gone, eth), "No Bitcoin prices");
+  }
+  page = await load(feed("KXBTC15M", null, lost), feed("KXETH15M", null, lost));
+  assert.equal(await page.poll(feed("KXBTC15M", null, lost), feed("KXETH15M", null, lost)), "Not trading: no prices");
+  assert.equal(await page.poll(feed("KXBTC15M", "180000", lost), feed("KXETH15M", "240000", lost)), `Not trading since ${hour(now - 3 * MIN)}`);
+
+  // A fresh market has no price for a moment. Without having seen the last one, all is not known to be well.
+  now = opened + 30 * MIN + 5000;
+  page = await load(feed("KXBTC15M", null), eth);
+  assert.equal(await page.poll(feed("KXBTC15M", null), eth), "Waiting for Bitcoin prices");
+  assert.equal(await page.poll(feed("KXBTC15M", "500"), eth, now + 2000), "Running");
+  await page.poll(feed("KXBTC15M", "500"), eth, opened + 45 * MIN - 1000);
+  await page.poll(feed("KXBTC15M", "500"), eth, now);
+  assert.equal(await page.poll(feed("KXBTC15M", null, { market: "KXBTC15M-B" }), eth, now + 2000), "Running", "the usual change of market");
+  // Quiet since before the change of market, by less than two minutes.
+  assert.equal(await page.poll(feed("KXBTC15M", "130000", { market: "KXBTC15M-A" }), eth, opened + 45 * MIN + 30000), "Running");
+});
+
+test("dashboard never shows zeros for money it could not read", async () => {
+  const html = fs.readFileSync(path.join(dashboardDir, "index.html"), "utf8");
+  for (const id of ["kpi-today", "kpi-settled", "kpi-pending", "kpi-fills", "kpi-winrate"]) {
+    assert.match(html, new RegExp(`id="${id}">—<`), `${id} before the first answer`);
+  }
+  // No answer, an error in place of one, or one without its parts: unknown, never zero or "none yet".
+  for (const answer of [() => { throw new Error("offline"); }, () => reply(500, {}), () => reply(200, { error: "status snapshot worker failed" })]) {
+    const page = openPage(async (url) => (url === "/api/status" ? answer() : reply(200, { strategies: [], recordings: [] })));
+    await page.settle();
+    assert.equal(page.$("run-state-title").textContent, "Not connected");
+    for (const id of ["kpi-today-note", "kpi-settled-note", "kpi-pending-note", "kpi-fills-note", "kpi-winrate-note", "arena-empty"]) {
+      assert.match(page.$(id).textContent, /^Not known/, id);
+    }
+  }
+  const good = { slug: "a", name: "A", control_state: "active", settled_net_usd: "-3.00", starting_balance_usd: "100.00" };
+  const unread = { slug: "b", name: "B", control_state: "starting", settled_net_usd: "0.00", starting_balance_usd: "0.00", error: "failed to read run state: storage" };
+  let strategies = [unread];
+  const { $, tick, settle } = openPage(async (url) => reply(200, url === "/api/status"
+    ? { mode: "paper", runtime_state: "live_arena", scorecard: { strategies }, sources: { sources: [], markets: [] }, controls: {} }
+    : url === "/api/strategies/a/history" ? { run: { daily_risk: { utc_day: Math.floor(Date.now() / 86400000), settled_net: "100000000" } } }
+    : { strategies: [], recordings: [] }));
+  await settle();
+  assert.equal($("run-state-title").textContent, "1 of 1 strategies could not be read", "it may well be trading");
+  assert.equal($("kpi-settled").textContent, "—");
+  assert.equal($("kpi-pending").textContent, "—");
+  strategies = [good, unread];
+  tick(2000);
+  await settle();
+  // The one that could not be read may hold a trade or a loss, so no large figure stands alone.
+  assert.equal($("kpi-settled").textContent, "-$3.00 + 1 unknown");
+  assert.equal($("kpi-settled").dataset.sign, "neg");
+  assert.equal($("kpi-pending").textContent, "$0.00 + 1 unknown");
+  assert.equal($("kpi-today").textContent, "+$1.00 + 1 unknown");
+  assert.equal($("kpi-today").dataset.sign, "zero", "not green while a loss may be missing");
+  for (const id of ["kpi-settled-note", "kpi-today-note", "kpi-pending-note", "kpi-fills-note", "kpi-winrate-note"]) {
+    assert.match($(id).textContent, /1 of 2 strategies/, id);
+  }
+  strategies = [good, { ...unread, error: null, starting_balance_usd: "100.00" }];
+  tick(2000);
+  await settle();
+  assert.equal($("kpi-pending").textContent, "$0.00");
+});
+
+test("dashboard stops saying Running on every strategy once Metten stops answering", async () => {
+  let gone = false;
+  const strategies = [["a", "active", null], ["b", "paused", null], ["c", "stopped", "ended: storage"]].map(([slug, control_state, error]) =>
+    ({ slug, name: slug, control_state, error, settled_net_usd: "1.00", starting_balance_usd: "100.00" }));
+  const { $, made, tick, settle } = openPage(async (url) => {
+    if (url !== "/api/status") return reply(200, { strategies: [], recordings: [] });
+    if (gone) throw new Error("offline");
+    return reply(200, { mode: "paper", runtime_state: "live_arena", scorecard: { strategies }, sources: { sources: [{ source: "kalshi", connection: "open" }], markets: [] }, controls: {}, recorder: { frames_written: 5 } });
+  });
+  const poll = async () => { made.splice(0); tick(2000); await settle(); return made.map((node) => node.textContent); };
+  const badges = (texts) => texts.filter((text) => /^(Running|Paused|Error|Not known)$/.test(text));
+  await settle();
+  assert.deepEqual(badges(made.map((node) => node.textContent)).slice(-3), ["Running", "Paused", "Error"]);
+  gone = true;
+  const lost = await poll();
+  assert.deepEqual(badges(lost), ["Not known", "Not known", "Error"], "a failure already seen is not taken back");
+  assert.ok(lost.some((text) => /^a · last seen active at \d/.test(text)));
+  assert.doesNotMatch($("kpi-winrate-note").textContent, /connected/);
+  assert.equal($("badge-recorder").textContent, "Not known");
+  assert.equal($("kpi-settled").textContent, "+$3.00", "the last figures stay, and the headline gives their time");
+  assert.deepEqual(badges(await poll()), [], "drawn once, not on every failed try");
+  gone = false;
+  assert.deepEqual(badges(await poll()), ["Running", "Paused", "Error"]);
+  assert.match($("kpi-winrate-note").textContent, /1 of 1 feeds connected/);
+  assert.equal($("badge-recorder").textContent, "On");
+});
+
+test("dashboard never shows another strategy's trades, or none, for trades it could not read", async () => {
+  let broken = ["b"];
+  const row = { source_market_id: "KXBTC15M-A", paper_market_id: "1", open_utc_ms: "1000", settled_net: "100000000", filled_quantity: "1", side: "yes", reason: "settled" };
+  const strategies = ["a", "b"].map((slug) => ({ slug, name: slug, control_state: "active", settled_net_usd: "1.00", starting_balance_usd: "100.00" }));
+  const page = openPage(async (url) => {
+    const slug = (/^\/api\/strategies\/(.)\/history/.exec(url) || [])[1];
+    if (slug) return broken.includes(slug) ? reply(500, {}) : reply(200, { name: slug, mode: "paper", markets: [row], next_cursor: null });
+    if (url !== "/api/status") return reply(200, { strategies: [], recordings: [] });
+    return reply(200, { mode: "paper", runtime_state: "live_arena", scorecard: { strategies }, sources: { sources: [], markets: [] }, controls: {} });
+  });
+  const { $, made, settle } = page;
+  const drawn = () => made.splice(0).map((node) => node.textContent);
+  const choose = async (slug) => { drawn(); $("journal-strategy-select").value = slug; $("journal-strategy-select").on.change({ target: $("journal-strategy-select") }); await settle(); };
+  await settle();
+  assert.equal($("nav-count-journal").textContent, "1");
+  await choose("b");
+  assert.equal($("nav-count-journal").textContent, "—", "the trades of a are not b's");
+  const told = drawn();
+  assert.ok(told.includes("Not known: the trades could not be read."));
+  assert.ok(!told.some((text) => /^No (finished trades|markets recorded)/.test(text)));
+  // One failed refresh of trades already here leaves them, with the banner above.
+  await choose("a");
+  broken = ["a", "b"];
+  await choose("a");
+  assert.equal($("nav-count-journal").textContent, "1");
+  assert.match($("status-banner-text").textContent, /Unable to load journal for a/);
+  // Before any answer nothing is said to be empty.
+  assert.doesNotMatch(fs.readFileSync(path.join(dashboardDir, "index.html"), "utf8"), /No finished trades yet|No markets recorded yet|nav-count-journal">0/);
 });
 
 test("dashboard shows today's result from the engine's figure for the current UTC day", async () => {

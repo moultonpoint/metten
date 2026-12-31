@@ -129,9 +129,25 @@ pub struct Paper {
     listening: Option<(Arc<tokio::sync::OwnedSemaphorePermit>, Instant)>,
     /// Wakes the thread that last read changes as soon as new ones are queued.
     wake: Option<Arc<IntakeWake>>,
+    /// How Kalshi last failed its provider task, and whether it had refused anything on its last
+    /// connection: together they tell an outage from a refusal (issue #142).
+    kalshi_link: Link,
+    kalshi_refused: bool,
     /// Every loss and connection line logged for this series.
     #[cfg(test)]
     logged: Vec<String>,
+}
+/// What the Kalshi provider task last met. Only a task that will connect again says other than
+/// `Answered`: a wait without a limit must be one that can end.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Link {
+    /// Kalshi answered, or no task is asking it.
+    #[default]
+    Answered,
+    /// The network ended an open connection, or Kalshi fell silent on it.
+    Lost,
+    /// A new connection was tried and got no answer, or a server error.
+    Unreachable,
 }
 /// The playback owns its buffer subscription; final drop releases it even on a quiet feed.
 pub struct PaperReader {
@@ -196,6 +212,16 @@ impl Paper {
         self.lost = [false; 6];
         self.unread = [false; 6];
         self.read_epochs = None;
+    }
+    /// Kalshi's outage, for a view that shows it disconnected. A lost connection on which Kalshi
+    /// refused something is no outage until a new one fails: replacing it is part of the refusal.
+    fn outage(&self) -> Option<crate::paper::Outage> {
+        use crate::paper::Outage;
+        match (self.kalshi_link, self.kalshi_refused) {
+            (Link::Lost | Link::Unreachable, false) => Some(Outage::Clean),
+            (Link::Unreachable, true) => Some(Outage::AfterRefusal),
+            _ => None,
+        }
     }
     fn clear_changes(&mut self) {
         self.changes.clear();
@@ -478,6 +504,16 @@ impl SourceWorker {
             }
             revoke_gates(&self.gates, provider_streams(provider))?;
             if let Ok(mut paper) = self.paper.lock() {
+                if provider == Provider::Kalshi
+                    && let Some((session, _)) = &self.links[provider.index()]
+                {
+                    // Blocked streams stay so until the next connection opens; a cause is set only
+                    // when what Kalshi sent ended the session.
+                    paper.kalshi_refused = session.cause.lock().is_ok_and(|cause| cause.is_some())
+                        || provider_streams(provider).iter().any(|s| {
+                            self.enabled[s.source() as usize] && self.blocked[*s as usize]
+                        });
+                }
                 for stream in provider_streams(provider) {
                     paper.heard[*stream as usize] = None;
                 }
@@ -1945,6 +1981,12 @@ impl SourceView {
                 open(Source::Coinbase, Stream::Coinbase),
                 open(Source::Kraken, Stream::Kraken),
             ],
+            outage: snapshot
+                .sources
+                .iter()
+                .any(|(s, c)| *s == Source::Kalshi && *c == Connection::Disconnected)
+                .then(|| paper.outage())
+                .flatten(),
             heard_utc: paper.heard.map(|h| h.filter(|ms| *ms <= now).map(utc)),
             epochs: epochs(&paper),
             markets,
@@ -3200,7 +3242,6 @@ impl Coordinator {
                 series: transport.series().ticker,
                 provider,
                 why: "cancelled or panicked".into(),
-                #[cfg(test)]
                 paper: paper.clone(),
             };
             let _base_charge = base_charge;
@@ -3314,6 +3355,8 @@ impl Coordinator {
                 while controls.receiver.as_mut().unwrap().try_recv().is_ok() {}
                 let material = credential.as_ref().map(|(id, key)| (id.as_str(), key));
                 let deadline = Instant::now() + Duration::from_secs(10);
+                let handshakes = || transport.counters(provider).map(|c| c[1]);
+                let before = handshakes();
                 let connected = transport
                     .connect(provider, material, &mut stop, deadline, &session)
                     .await;
@@ -3323,6 +3366,12 @@ impl Coordinator {
                         use metten_engine::sources::Connection;
                         if error != Failure::Stopped {
                             print_loss(format_args!("{provider:?} connect failed: {error:?}"));
+                        }
+                        match error {
+                            // The deadline can pass between tries, which says nothing new.
+                            Failure::Deadline if handshakes() == before => (),
+                            Failure::Transport | Failure::Deadline => end.link(Link::Unreachable),
+                            _ => end.link(Link::Answered),
                         }
                         obsolete = Some(tokens[connection_stream as usize]);
                         notice.send_replace(Some((
@@ -3422,6 +3471,7 @@ impl Coordinator {
                 if commands.is_empty() {
                     return end.because("nothing to subscribe to");
                 }
+                end.link(Link::Answered);
                 notice.send_replace(Some((
                     tokens[connection_stream as usize],
                     metten_engine::sources::Connection::Open,
@@ -3467,17 +3517,16 @@ impl Coordinator {
                     }
                 };
                 let result = tokio::try_join!(service, metadata).map(|_| ());
-                let reason = session
-                    .cause
-                    .lock()
-                    .ok()
-                    .and_then(|cause| *cause)
-                    .or(result.err())
-                    .unwrap_or(Failure::Stopped);
+                let cause = session.cause.lock().ok().and_then(|cause| *cause);
+                let reason = cause.or(result.err()).unwrap_or(Failure::Stopped);
                 if !parent.current(parent.token()) || *stop.borrow() {
                     return end.stopped(&parent, &stop);
                 }
                 obsolete = Some(tokens[connection_stream as usize]);
+                // With a cause, what Kalshi sent ended the session, not the network.
+                if cause.is_none() && matches!(reason, Failure::Transport | Failure::Deadline) {
+                    end.link(Link::Lost);
+                }
                 notice.send_replace(Some((
                     tokens[connection_stream as usize],
                     if reason == Failure::Denied {
@@ -3509,10 +3558,16 @@ struct ProviderEnd {
     series: &'static str,
     provider: Provider,
     why: std::borrow::Cow<'static, str>,
-    #[cfg(test)]
     paper: Arc<std::sync::Mutex<Paper>>,
 }
 impl ProviderEnd {
+    fn link(&self, link: Link) {
+        if self.provider == Provider::Kalshi
+            && let Ok(mut paper) = self.paper.lock()
+        {
+            paper.kalshi_link = link;
+        }
+    }
     fn because(&mut self, why: impl Into<std::borrow::Cow<'static, str>>) {
         self.why = why.into();
     }
@@ -3542,6 +3597,8 @@ impl ProviderEnd {
 }
 impl Drop for ProviderEnd {
     fn drop(&mut self) {
+        // Nothing connects again by itself now, so nothing may wait for it as for an outage.
+        self.link(Link::Answered);
         self.log(format_args!("task ended: {}", self.why));
     }
 }
@@ -4059,7 +4116,7 @@ fn clock_discontinuity(monotonic_ms: i64, utc_delta_ms: i64, idle_wait: bool) ->
 }
 
 /// `ms` as UTC text to the millisecond, e.g. `2026-12-07T05:15:00.000Z`.
-fn utc_text(ms: i64) -> String {
+pub(super) fn utc_text(ms: i64) -> String {
     let (days, ms) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
     let z = days + 719_468;
     let era = z.div_euclid(146_097);

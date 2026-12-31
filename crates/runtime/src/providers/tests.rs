@@ -5125,3 +5125,676 @@ async fn a_dead_source_worker_is_not_logged_as_a_requested_stop() {
         feed.peer.abort();
     }
 }
+
+/// What the fake Kalshi does now; `Default` is a healthy one. Shared by every start a test makes,
+/// as Docker's restarts meet the same Kalshi.
+#[derive(Clone, Default)]
+struct Trouble {
+    /// No connection is accepted, and open ones are dropped.
+    down: bool,
+    /// The status of every connection attempt and of every market read, if not a success.
+    handshake: Option<&'static str>,
+    reads: Option<&'static str>,
+    /// Channels whose subscribe is refused, with the code.
+    refused: Vec<(&'static str, u32)>,
+    /// Index messages arrive but cannot be read.
+    index_unreadable: bool,
+    /// A closed market's final result, as (ticker, close time).
+    result: Option<(String, String)>,
+}
+const INDEX: &str = "cfbenchmarks_value";
+const TRADES: &str = "trade";
+/// A local Kalshi for one series, and the subscribes it got.
+struct Exchange {
+    address: std::net::SocketAddr,
+    trouble: Arc<watch::Sender<Trouble>>,
+    asked: Arc<std::sync::Mutex<Vec<String>>>,
+}
+impl Exchange {
+    async fn start(trouble: Trouble) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let trouble = Arc::new(watch::channel(trouble).0);
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (now, seen) = (trouble.clone(), asked.clone());
+        // Ends with the test's own runtime.
+        drop(tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                drop(tokio::spawn(Self::serve(
+                    socket,
+                    now.subscribe(),
+                    seen.clone(),
+                )));
+            }
+        }));
+        Self {
+            address,
+            trouble,
+            asked,
+        }
+    }
+    fn set(&self, change: impl FnOnce(&mut Trouble)) {
+        self.trouble.send_modify(change);
+    }
+    async fn serve(
+        mut socket: tokio::net::TcpStream,
+        mut trouble: watch::Receiver<Trouble>,
+        asked: Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::io::AsyncWriteExt;
+        use tokio_tungstenite::tungstenite::Message;
+        let now = trouble.borrow_and_update().clone();
+        if now.down {
+            return;
+        }
+        let mut peek = [0; 4096];
+        let n = socket.peek(&mut peek).await.unwrap_or(0);
+        let request = String::from_utf8_lossy(&peek[..n]).into_owned();
+        let path = request.split_whitespace().nth(1).unwrap_or_default();
+        let live = path == "/trade-api/ws/v2";
+        let failed = if live { now.handshake } else { now.reads };
+        if !live || failed.is_some() {
+            let body = match now.result {
+                Some((ticker, close)) if path.ends_with(&format!("/markets/{ticker}")) => format!(
+                    r#"{{"market":{{"ticker":"{ticker}","close_time":"{close}","status":"finalized","result":"yes"}}}}"#
+                ),
+                // The fixture's markets stay: no market read replaces them.
+                _ => r#"{"exchange_active":false}"#.into(),
+            };
+            let status = failed.unwrap_or("200 OK");
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+            return;
+        }
+        let Ok(mut socket) = tokio_tungstenite::accept_async(socket).await else {
+            return;
+        };
+        let mut tick = tokio::time::interval(Duration::from_millis(200));
+        let (mut open, mut seq) = ([false; 5], [0_u64; 5]);
+        loop {
+            let mut frames = Vec::new();
+            let mut next = |sid: usize| {
+                seq[sid] += 1;
+                seq[sid]
+            };
+            tokio::select! {
+                changed = trouble.changed() => if changed.is_err() || trouble.borrow().down { return },
+                _ = tick.tick() => {
+                    // The socket is never silent, so only a test ends it.
+                    if socket.send(Message::Ping(Default::default())).await.is_err() { return }
+                    if open[1] {
+                        frames.push(format!(r#"{{"type":"orderbook_delta","sid":1,"seq":{},"msg":{{"market_ticker":"KXBTC15M-0","side":"yes","price_dollars":"0.10","delta_fp":"1"}}}}"#, next(1)));
+                    }
+                    if open[2] {
+                        let n = next(2);
+                        frames.push(format!(r#"{{"type":"trade","sid":2,"seq":{n},"msg":{{"market_ticker":"KXBTC15M-0","trade_id":"t{n}","ts_ms":1,"yes_price_dollars":"0.40","no_price_dollars":"0.60"}}}}"#));
+                    }
+                    if open[3] {
+                        let id = if trouble.borrow().index_unreadable { "ETHUSD_RTI" } else { "BRTI" };
+                        let n = next(3);
+                        frames.push(format!(r#"{{"type":"cfbenchmarks_value","sid":3,"seq":{n},"msg":{{"index_id":"BRTI","data":"{{\"id\":\"{id}\",\"time\":{n},\"value\":\"68000.12\"}}"}}}}"#));
+                    }
+                }
+                message = socket.next() => match message {
+                    Some(Ok(Message::Text(text))) => {
+                        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        if value["cmd"] == "subscribe" {
+                            let channel = value["params"]["channels"][0].as_str().unwrap().to_owned();
+                            let sid = match channel.as_str() {
+                                "orderbook_delta" => 1,
+                                TRADES => 2,
+                                INDEX => 3,
+                                _ => 4,
+                            };
+                            let refusal = trouble.borrow().refused.iter().find(|(c, _)| *c == channel).copied();
+                            if let Some((_, code)) = refusal {
+                                frames.push(format!(r#"{{"type":"error","id":{},"msg":{{"code":{code},"msg":"refused"}}}}"#, value["id"]));
+                            } else {
+                                frames.push(format!(r#"{{"type":"subscribed","msg":{{"sid":{sid},"channel":"{channel}"}}}}"#));
+                                open[sid] = sid != 3;
+                                if sid == 1 {
+                                    for market in value["params"]["market_tickers"].as_array().unwrap() {
+                                        frames.push(book_frame(next(1), market.as_str().unwrap(), r#"[["0.36","1"]]"#, r#"[["0.64","1"]]"#));
+                                    }
+                                }
+                            }
+                            asked.lock().unwrap().push(channel);
+                        } else if value["params"]["action"] == "indexlist" {
+                            frames.push(brti_index_list(next(3), true));
+                            open[3] = true;
+                        }
+                    }
+                    Some(Ok(_)) => (),
+                    _ => return,
+                }
+            }
+            for frame in frames {
+                if socket.send(Message::Text(frame.into())).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+    /// The feed one process opens on this Kalshi, with its two fixture markets listed.
+    fn feed(&self, dir: &std::path::Path) -> Arc<crate::SourceFeed> {
+        tokio::task::block_in_place(|| self.open(dir))
+    }
+    fn open(&self, dir: &std::path::Path) -> Arc<crate::SourceFeed> {
+        use crate::provider_credential::{EnvFileSource, FileEnvStore};
+        let pem = dir.join("key.pem");
+        std::fs::write(&pem, ed_pem()).unwrap();
+        let key = EnvFileSource {
+            key_id: Some("synthetic".into()),
+            private_key_path: Some(pem),
+        };
+        let store = FileEnvStore::with_sources(EnvFileSource::default(), key);
+        let feed = crate::SourceFeed::open(Environment::Demo, store).unwrap();
+        let series: &'static metten_engine::strategy::MarketSeries = Default::default();
+        let mut own = crate::SeriesFeed::new(Environment::Demo, series).unwrap();
+        own.transport = Arc::new(transport::Transport::controlled(self.address));
+        let worker = SourceWorker::prepare_display(own.transport.memory().clone(), series).unwrap();
+        let handle = own
+            .coordinator
+            .lock()
+            .unwrap()
+            .start_sources(worker)
+            .unwrap();
+        // Before it connects: this peer's handshake is so quick that a source enabled just after it
+        // could miss the subscribes of the new connection.
+        handle.enable(0, true).unwrap();
+        handle.enable(1, true).unwrap();
+        handle.prepare_fixture_markets().unwrap();
+        *own.source_handle.lock().unwrap() = Some(handle);
+        let mut feeds = feed.series.lock().unwrap();
+        feeds.insert(series.ticker, Arc::new(own));
+        drop(feeds);
+        Arc::new(feed)
+    }
+    fn asked(&self, channel: &str) -> usize {
+        let asked = self.asked.lock().unwrap();
+        asked.iter().filter(|c| *c == channel).count()
+    }
+}
+/// A strategy reading the YES ask and `extra`, in the order given.
+fn reading(sources: &[&str]) -> String {
+    let inputs: Vec<_> = sources
+        .iter()
+        .map(|source| match *source {
+            INDEX => serde_json::json!({"id":"index","source":"brti","instrument":"btc_usd","field":"index_value","unit":"usd_per_btc"}),
+            TRADES => serde_json::json!({"id":"trade","source":"kalshi","instrument":"current_contract","field":"last_trade","unit":"contract_cents","side":"yes"}),
+            _ => serde_json::json!({"id":"yes_ask","source":"kalshi","instrument":"current_contract","field":"buyable_ask","unit":"contract_cents","side":"yes"}),
+        })
+        .collect();
+    let conditions: Vec<_> = inputs
+        .iter()
+        .map(|i| serde_json::json!({"type":"compare","left":{"reference":i["id"]},"comparison":"at_least","right":{"value":"1","unit":i["unit"]}}))
+        .collect();
+    serde_json::json!({"format":2,"name":"Outage","inputs":inputs,
+        "purchase_options":[{"id":"buy","side":{"type":"fixed","side":"yes"},"when":{"type":"all","conditions":conditions}}]})
+    .to_string()
+}
+const BOOK: &str = "book";
+/// One bot's folder, its one strategy, and each start's end: how long it took, and its error.
+struct Bot {
+    dir: tempfile::TempDir,
+    ends: Vec<(Duration, Option<String>)>,
+}
+impl Bot {
+    fn new(strategy: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("strategies")).unwrap();
+        std::fs::write(dir.path().join("strategies/one.json"), strategy).unwrap();
+        std::fs::write(
+            dir.path().join("settings.json"),
+            include_str!("../../../../examples/paper-settings.example.json"),
+        )
+        .unwrap();
+        Self {
+            dir,
+            ends: Vec::new(),
+        }
+    }
+    /// The strategy's own folder in the arena's workspace.
+    fn workspace(&self) -> std::path::PathBuf {
+        let path = self.dir.path().join("data/arena/one");
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+    fn stop_file(&self) -> std::path::PathBuf {
+        self.dir.path().join("data/stop-after-market")
+    }
+    /// One process: a live arena on `feed`, told to stop as soon as its run has started. Whether
+    /// one did.
+    async fn arena(&mut self, feed: Arc<crate::SourceFeed>) -> bool {
+        let dir = self.dir.path().to_owned();
+        let began = Instant::now();
+        let (card, started) = tokio::task::spawn_blocking(move || {
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (done, seen) = (stop.clone(), started.clone());
+            let card = crate::arena::run_live_arena(
+                &dir.join("data"),
+                &dir.join("strategies"),
+                &dir.join("settings.json"),
+                feed.clone(),
+                stop,
+                None,
+                Some(Box::new(move |control| {
+                    drop(std::thread::spawn(move || {
+                        while !done.load(Ordering::SeqCst) && Arc::strong_count(&control) > 1 {
+                            if control.scorecard().strategies[0].control_state == "waiting" {
+                                seen.store(true, Ordering::SeqCst);
+                                done.store(true, Ordering::SeqCst);
+                            }
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                    }));
+                })),
+            );
+            feed.shutdown().unwrap();
+            (card.unwrap(), started.load(Ordering::SeqCst))
+        })
+        .await
+        .unwrap();
+        let error = card.strategies[0].error.clone();
+        self.ends.push((began.elapsed(), error));
+        started
+    }
+    /// Starts the bot as `restart: on-failure:3` does: again after each error, four times at most.
+    /// Whether a run started.
+    async fn docker(&mut self, exchange: &Exchange) -> bool {
+        while self.ends.len() < 4 {
+            let feed = exchange.feed(self.dir.path());
+            let started = self.arena(feed).await;
+            if started || self.ends.last().unwrap().1.is_none() {
+                println!("starts: {:?}", self.ends);
+                return started;
+            }
+        }
+        println!("starts: {:?}", self.ends);
+        false
+    }
+    /// No failed start gave up before main's limit for a source that does not arrive.
+    fn waited_the_limit(&self) {
+        for (took, error) in &self.ends {
+            assert!(error.is_none() || *took >= LIMIT, "{:?}", self.ends);
+        }
+    }
+}
+const LIMIT: Duration = crate::paper::LATE_LIMIT;
+/// Two thirds of the limit: 40 s of the 60 s in production.
+fn brief() -> Duration {
+    LIMIT * 2 / 3
+}
+/// Ends `exchange`'s trouble after `time`.
+fn recovers_after(exchange: &Exchange, time: Duration) {
+    let trouble = exchange.trouble.clone();
+    drop(tokio::spawn(async move {
+        tokio::time::sleep(time).await;
+        trouble.send_modify(|t| {
+            let result = t.result.take();
+            *t = Trouble {
+                result,
+                ..Trouble::default()
+            };
+        });
+    }));
+}
+/// Connects what the arena will, before it starts.
+fn connect(feed: &crate::SourceFeed, sources: &[&str]) {
+    use metten_engine::strategy::Source;
+    tokio::task::block_in_place(|| {
+        for source in sources {
+            let source = if *source == INDEX {
+                Source::Brti
+            } else {
+                Source::Kalshi
+            };
+            feed.connect_source(Default::default(), source).unwrap();
+        }
+    });
+}
+/// Long enough for the first connection attempt to have failed: only then is an outage known, 10 s
+/// into the 60 s of production but past the limit of a test build.
+const OUTAGE_KNOWN: Duration = Duration::from_secs(11);
+
+/// Issue #142: Kalshi cannot be reached when the bot starts, for longer than a start waits for
+/// anything else. The one process waits, connects again and starts its run.
+async fn waits_out_an_outage(sources: &[&str]) {
+    let exchange = Exchange::start(Trouble {
+        down: true,
+        ..Trouble::default()
+    })
+    .await;
+    let mut bot = Bot::new(&reading(sources));
+    let feed = exchange.feed(bot.dir.path());
+    connect(&feed, sources);
+    tokio::time::sleep(OUTAGE_KNOWN).await;
+    recovers_after(&exchange, LIMIT * 5 / 4);
+    assert!(bot.arena(feed).await, "{sources:?}: {:?}", bot.ends);
+    assert_eq!(bot.ends[0].1, None);
+    assert!(bot.ends[0].0 > LIMIT);
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_waits_out_an_outage_and_begins_without_a_restart() {
+    waits_out_an_outage(&[BOOK]).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_that_reads_the_index_waits_out_an_outage() {
+    waits_out_an_outage(&[INDEX, BOOK]).await;
+}
+/// The same for a connection that is dropped while a start waits, and for one that Kalshi answers
+/// with a server error or too many requests.
+async fn waits_out_a_drop(handshake: Option<&'static str>) {
+    let exchange = Exchange::start(Trouble::default()).await;
+    let mut bot = Bot::new(&reading(&[BOOK]));
+    let feed = exchange.feed(bot.dir.path());
+    connect(&feed, &[BOOK]);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    exchange.set(|t| t.down = true);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    exchange.set(|t| {
+        t.down = handshake.is_none();
+        t.handshake = handshake;
+    });
+    // It asks again 5 and 15 s after the drop.
+    recovers_after(&exchange, LIMIT * 5 / 4);
+    assert!(bot.arena(feed).await, "{handshake:?}: {:?}", bot.ends);
+    assert_eq!(bot.ends[0].1, None);
+    assert!(bot.ends[0].0 > LIMIT);
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_waits_out_a_dropped_connection() {
+    waits_out_a_drop(None).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_waits_out_a_server_error() {
+    waits_out_a_drop(Some("503 Down")).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_waits_out_too_many_requests() {
+    waits_out_a_drop(Some("429 Too Many Requests")).await;
+}
+/// Issue #142: the stop file ends that wait without an error, so Docker does not start the bot
+/// again, and the file is still there. With an old holding too.
+async fn a_stop_ends_the_start_for_good(holding: bool) {
+    let exchange = Exchange::start(Trouble {
+        down: true,
+        ..Trouble::default()
+    })
+    .await;
+    let mut bot = Bot::new(&reading(&[BOOK]));
+    if holding {
+        bot.leave_a_holding();
+    }
+    let feed = exchange.feed(bot.dir.path());
+    connect(&feed, &[BOOK]);
+    tokio::time::sleep(OUTAGE_KNOWN).await;
+    let stop = bot.stop_file();
+    let touched = tokio::spawn(async move {
+        tokio::time::sleep(LIMIT * 3 / 2).await;
+        std::fs::write(stop, "").unwrap();
+    });
+    assert!(!bot.arena(feed).await);
+    assert_eq!(bot.ends[0].1, None, "holding {holding}");
+    touched.await.unwrap();
+    assert!(bot.stop_file().exists());
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_during_an_outage_ends_the_start_for_good() {
+    a_stop_ends_the_start_for_good(false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_during_an_outage_with_an_old_holding_ends_the_start_for_good() {
+    a_stop_ends_the_start_for_good(true).await;
+}
+/// A bad key still ends a start that has already waited in an outage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bad_key_after_an_outage_still_ends_the_start() {
+    let exchange = Exchange::start(Trouble {
+        down: true,
+        ..Trouble::default()
+    })
+    .await;
+    let mut bot = Bot::new(&reading(&[BOOK]));
+    let feed = exchange.feed(bot.dir.path());
+    connect(&feed, &[BOOK]);
+    tokio::time::sleep(OUTAGE_KNOWN).await;
+    exchange.set(|t| {
+        t.down = false;
+        t.handshake = Some("401 Unauthorized");
+    });
+    assert!(!bot.arena(feed).await);
+    let error = bot.ends[0].1.clone().unwrap();
+    assert!(error.contains("kalshi access refused"), "{error}");
+}
+/// Issue #142: an old holding outlasts an outage longer than its limit, settles once Kalshi is
+/// back, and the new run starts, all in one process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_holding_outlasts_an_outage_longer_than_its_limit() {
+    let mut bot = Bot::new(&reading(&[BOOK]));
+    let result = bot.leave_a_holding();
+    let exchange = Exchange::start(Trouble {
+        down: true,
+        result: Some(result),
+        ..Trouble::default()
+    })
+    .await;
+    recovers_after(
+        &exchange,
+        crate::paper::GO_SETTLE_LIMIT + Duration::from_secs(3),
+    );
+    let feed = exchange.feed(bot.dir.path());
+    assert!(bot.arena(feed).await, "{:?}", bot.ends);
+    assert_eq!(bot.ends[0].1, None);
+    bot.settled();
+}
+impl Bot {
+    /// Run 1 stopped with an unsettled holding: its market and close time, for its result.
+    fn leave_a_holding(&self) -> (String, String) {
+        let (ticker, close) = crate::paper::tests::leave_a_holding(&self.workspace());
+        (ticker, source::utc_text(close))
+    }
+    /// Run 1's holding is settled and a run after it started.
+    fn settled(&self) {
+        let engine = metten_engine::Engine::open(self.workspace().join("session.sqlite")).unwrap();
+        assert!(!engine.paper_summary(1).unwrap().pending_holdings);
+        assert_ne!(engine.paper_latest().unwrap().unwrap().run_id, "1");
+    }
+}
+
+// The rest behaves as before #142: Kalshi answers but refuses, so a start still ends at its limit
+// and Docker's restarts recover it. Each of these passes on the code before that fix.
+
+/// Runs `sources` through `trouble` for two thirds of the limit, right away or just after an
+/// outage: Docker's four starts are enough, and each waited the whole limit.
+async fn recovers_with_docker(sources: &[&str], trouble: Trouble, after_an_outage: bool) {
+    let exchange = Exchange::start(trouble).await;
+    let mut bot = Bot::new(&reading(sources));
+    if after_an_outage {
+        let trouble = exchange.trouble.borrow().clone();
+        exchange.set(|t| *t = Trouble::default());
+        let feed = exchange.feed(bot.dir.path());
+        connect(&feed, sources);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        exchange.set(|t| t.down = true);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        exchange.set(|t| *t = trouble);
+        // It connects again 5 s after the drop; the trouble lasts from then on.
+        recovers_after(&exchange, Duration::from_secs(5) + brief());
+        if bot.arena(feed).await {
+            return;
+        }
+    } else {
+        recovers_after(&exchange, brief());
+    }
+    assert!(bot.docker(&exchange).await, "{:?}", bot.ends);
+    bot.waited_the_limit();
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_market_reads_and_a_refused_index_recover_with_docker() {
+    let trouble = Trouble {
+        reads: Some("403 Forbidden"),
+        refused: vec![(INDEX, 9)],
+        ..Trouble::default()
+    };
+    recovers_with_docker(&[INDEX, BOOK], trouble, false).await;
+}
+/// A code 9 on the index or trades, or an unreadable index, now and right after an outage.
+async fn a_blocked_stream_recovers(stream: &'static str, unreadable: bool, after_an_outage: bool) {
+    let trouble = Trouble {
+        refused: if unreadable {
+            vec![]
+        } else {
+            vec![(stream, 9)]
+        },
+        index_unreadable: unreadable,
+        ..Trouble::default()
+    };
+    recovers_with_docker(&[stream, BOOK], trouble, after_an_outage).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_index_recovers_with_docker() {
+    a_blocked_stream_recovers(INDEX, false, false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_index_after_an_outage_recovers_with_docker() {
+    a_blocked_stream_recovers(INDEX, false, true).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_trades_recovers_with_docker() {
+    a_blocked_stream_recovers(TRADES, false, false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_trades_after_an_outage_recovers_with_docker() {
+    a_blocked_stream_recovers(TRADES, false, true).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_index_recovers_with_docker() {
+    a_blocked_stream_recovers(INDEX, true, false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_index_after_an_outage_recovers_with_docker() {
+    a_blocked_stream_recovers(INDEX, true, true).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_market_reads_recover_with_docker() {
+    let trouble = Trouble {
+        reads: Some("403 Forbidden"),
+        ..Trouble::default()
+    };
+    recovers_with_docker(&[BOOK], trouble, false).await;
+}
+/// With an old holding: market reads refused, or the connection's key refused, for a while.
+async fn an_old_holding_settles(reads: Option<&'static str>, handshake: Option<&'static str>) {
+    let mut bot = Bot::new(&reading(&[BOOK]));
+    let result = bot.leave_a_holding();
+    let exchange = Exchange::start(Trouble {
+        reads,
+        handshake,
+        result: Some(result),
+        ..Trouble::default()
+    })
+    .await;
+    recovers_after(&exchange, brief());
+    assert!(bot.docker(&exchange).await, "{reads:?} {handshake:?}");
+    assert!(bot.ends.len() <= 2, "{:?}", bot.ends);
+    bot.settled();
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_holding_settles_after_refused_market_reads() {
+    an_old_holding_settles(Some("403 Forbidden"), None).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_holding_settles_after_a_refused_key() {
+    an_old_holding_settles(None, Some("401 Unauthorized")).await;
+}
+/// A refusal that never ends uses Docker's starts and stops the bot, whatever the network does
+/// around it: a stream refused on a steady connection, a drop after which nothing connects again
+/// because access to everything was refused, and a subscription Kalshi ends every time (code 10).
+async fn a_lasting_refusal_ends_each_start(
+    reads: Option<&'static str>,
+    refused: Vec<(&'static str, u32)>,
+    drops: bool,
+) {
+    let exchange = Exchange::start(Trouble {
+        reads,
+        refused,
+        ..Trouble::default()
+    })
+    .await;
+    let mut bot = Bot::new(&reading(&[INDEX, BOOK]));
+    for _ in 0..2 {
+        let feed = exchange.feed(bot.dir.path());
+        if drops {
+            let trouble = exchange.trouble.clone();
+            drop(tokio::spawn(async move {
+                // Requests go out one a second: all have been refused by then.
+                for (wait, down) in [(5_500, true), (500, false)] {
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                    trouble.send_modify(|t| t.down = down);
+                }
+            }));
+        }
+        let ended = tokio::time::timeout(LIMIT * 4, bot.arena(feed)).await;
+        assert!(!ended.expect("the start waits for ever"));
+    }
+    bot.waited_the_limit();
+    let error = bot.ends[1].1.clone().unwrap();
+    assert!(error.contains("no usable data from BRTI"), "{error}");
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lasting_refused_reads_and_index_never_make_a_start_wait_for_ever() {
+    a_lasting_refusal_ends_each_start(Some("403 Forbidden"), vec![(INDEX, 9)], false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drop_after_everything_is_refused_never_makes_a_start_wait_for_ever() {
+    let everything = vec![(INDEX, 9), ("market_lifecycle_v2", 9)];
+    a_lasting_refusal_ends_each_start(None, everything, true).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_ended_every_time_never_makes_a_start_wait_for_ever() {
+    a_lasting_refusal_ends_each_start(None, vec![(INDEX, 10)], false).await;
+}
+/// Trades or the index refused with 18 or 27 every time: each is asked for once, and a run that
+/// reads only the book keeps it on the one connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_refused_with_18_or_27_is_asked_once_and_the_book_stays() {
+    for (channel, code) in [(TRADES, 18), (TRADES, 27), (INDEX, 18), (INDEX, 27)] {
+        let exchange = Exchange::start(Trouble {
+            refused: vec![(channel, code)],
+            ..Trouble::default()
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let feed = exchange.feed(dir.path());
+        connect(&feed, &[BOOK, INDEX]);
+        let observe = feed.observe(Default::default());
+        let needs = metten_engine::strategy::ValidatedStrategy::parse(&reading(&[BOOK]))
+            .unwrap()
+            .source_requirements();
+        let missing =
+            || observe(None).is_none_or(|f| crate::paper::missing_go_source(&f, &needs).is_some());
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while missing() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let watched = Instant::now();
+        while watched.elapsed() < Duration::from_secs(8) {
+            assert!(!missing(), "{channel} {code}: no book");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(exchange.asked("orderbook_delta"), 1);
+        assert!(exchange.asked(channel) <= 1, "{channel} {code}");
+        tokio::task::spawn_blocking(move || feed.shutdown().unwrap())
+            .await
+            .unwrap();
+    }
+}

@@ -2263,6 +2263,7 @@ impl SourceWorker {
         let pending = { *self.schedule.borrow() };
         let Some(loss) = pending else { return Ok(()) };
         revoke_gates(&self.gates, &MARKET_STREAMS)?;
+        not_a_notice(&self.gates)?;
         self.kalshi.discard_book();
         let effect = self
             .state

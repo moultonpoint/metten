@@ -1284,41 +1284,32 @@ mod tests {
         assert!(waits[4] < Duration::from_millis(100), "{waits:?}");
     }
 
+    /// The feed never runs more than `AHEAD` updates past what the fast peer has read, so no
+    /// machine is slow enough for the fast peer to overflow its own queue.
     #[test]
     fn slow_subscriber_overflow_fences_only_itself_without_blocking_fast_peers() {
-        let counter = Arc::new(AtomicUsize::new(0));
-        let counter_ref = counter.clone();
-        let wake = Arc::new(IntakeWake::default());
-        let wake_ref = wake.clone();
-        let upstream: Observe = Arc::new(move |_| {
-            let n = counter_ref.fetch_add(1, Ordering::SeqCst) as i64;
-            if n > 0 {
-                thread::sleep(Duration::from_micros(500));
+        const AHEAD: usize = 32;
+        const UPDATES: usize = MAX_SUBSCRIBER_FRAMES + 40;
+        let allowed = Arc::new(AtomicUsize::new(0));
+        let wake = Arc::new(Mutex::new(None));
+        let (feed_allowed, feed_wake) = (allowed.clone(), wake.clone());
+        let sent = AtomicUsize::new(0);
+        let upstream: Observe = Arc::new(move |wanted| {
+            let mut frame = Frame::default();
+            if wanted.is_none() {
+                return Some(frame);
             }
-            let now = 1_798_000_000_000 + n;
-            std::task::Wake::wake_by_ref(&wake_ref);
-            Some(Frame {
-                read_utc: now,
-                now_utc: now,
-                open: [true, false, false, false],
-                heard_utc: [Some(now), None, None, None, None, Some(now)],
-                changes: vec![(
-                    now,
-                    0,
-                    vec![FrameValue {
-                        source: Source::Kalshi,
-                        field: "buyable_ask",
-                        side: Some(Side::Yes),
-                        market: Some("KXBTC15M-OVF".into()),
-                        value: Some(Decimal::parse("40").unwrap()),
-                        quantity: Some(Decimal::parse("10").unwrap()),
-                        identity: format!("1:{n}").into(),
-                    }],
-                )],
-                confirmations: vec![(now, 0)],
-                wake: Some(wake_ref.clone()),
-                ..Default::default()
-            })
+            // The pump's own thread asks here, so it is the one woken below.
+            let mut wake = feed_wake.lock().unwrap();
+            let wake = wake.get_or_insert_with(|| Arc::new(IntakeWake::default()));
+            frame.wake = Some(wake.clone());
+            let n = sent.load(Ordering::SeqCst);
+            if n < feed_allowed.load(Ordering::SeqCst) {
+                sent.store(n + 1, Ordering::SeqCst);
+                frame.changes = vec![(n as i64, 0, vec![])];
+                std::task::Wake::wake_by_ref(wake);
+            }
+            Some(frame)
         });
         let hub = FeedHub::start(upstream, [true; 6]);
         let slow = hub.subscribe();
@@ -1326,32 +1317,38 @@ mod tests {
         assert!(slow(Some(&[])).is_some());
         assert!(fast(Some(&[])).is_some());
 
-        // Actively drain fast while neglecting slow past MAX_SUBSCRIBER_FRAMES.
-        let mut fast_frames = 0usize;
-        let mut fast_lost = false;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline && fast_frames < MAX_SUBSCRIBER_FRAMES + 40 {
-            if let Some(frame) = fast(Some(&[]))
-                && !frame.confirmations.is_empty()
-            {
-                fast_frames += 1;
-                if frame.lost.iter().any(|&l| l) {
-                    fast_lost = true;
-                }
+        // Read every update with fast while neglecting slow past MAX_SUBSCRIBER_FRAMES.
+        // The deadline only ends a hung test: no step depends on it.
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let mut read = 0;
+        while read < UPDATES {
+            allowed.store((read + AHEAD).min(UPDATES), Ordering::SeqCst);
+            if let Some(wake) = wake.lock().unwrap().as_ref() {
+                std::task::Wake::wake_by_ref(wake);
             }
-            thread::yield_now();
+            // Nothing at all to read before the pump's first pass.
+            let frame = fast(Some(&[])).unwrap_or_default();
+            assert_eq!(
+                frame.lost, [false; 6],
+                "fast peer must never inherit slow peer overflow (after {read} updates)"
+            );
+            if let Some((n, ..)) = frame.changes.first() {
+                assert_eq!(*n, read as i64, "fast peer missed an update");
+                read += 1;
+                continue;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "fast peer was blocked after {read} of {UPDATES} updates"
+            );
+            match &frame.wake {
+                Some(wake) => wake.wait(Duration::from_millis(10)),
+                None => thread::sleep(Duration::from_millis(1)),
+            }
         }
         // Slow subscriber must report lost on its next read, while fast suffered zero loss.
         let slow_frame = slow(Some(&[])).unwrap();
         hub.stop();
-        assert!(
-            fast_frames >= MAX_SUBSCRIBER_FRAMES + 40,
-            "expected fast peer to receive > {MAX_SUBSCRIBER_FRAMES} frames, got {fast_frames}"
-        );
-        assert!(
-            !fast_lost,
-            "fast peer must never inherit slow peer overflow"
-        );
         assert!(
             slow_frame.lost.iter().any(|&l| l),
             "slow peer must observe overflow as a feed loss"

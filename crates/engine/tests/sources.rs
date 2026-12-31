@@ -1812,7 +1812,7 @@ fn changed_successor_schedule_revokes_then_requires_fresh_metadata_and_data() {
     assert!(!s.is_current(&stamp));
     let view = s.snapshot(0).unwrap();
     assert_eq!(view.markets.len(), 2);
-    assert_eq!(view.markets[1].descriptor, changed);
+    assert_eq!(*view.markets[1].descriptor, changed);
     assert!(!view.markets[1].verified);
     assert_eq!(
         s.apply(envelope(

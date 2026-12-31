@@ -774,6 +774,7 @@ dependencies = [
  "metten-engine",
  "reqwest",
  "rsa",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

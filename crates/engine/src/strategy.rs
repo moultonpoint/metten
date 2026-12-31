@@ -432,20 +432,23 @@ impl Decimal {
     pub fn millionths(self) -> i128 {
         self.0
     }
+    /// `None` outside what `parse` reads: at most twelve whole digits.
+    pub fn from_millionths(value: i128) -> Option<Self> {
+        (value.unsigned_abs() < 10_u128.pow(18)).then_some(Self(value))
+    }
 }
 impl std::fmt::Display for Decimal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let n = self.0.abs();
-        let fraction = format!("{:06}", n % SCALE);
-        let fraction = fraction.trim_end_matches('0');
-        write!(
-            f,
-            "{}{}{}{}",
-            if self.0 < 0 { "-" } else { "" },
-            n / SCALE,
-            if fraction.is_empty() { "" } else { "." },
-            fraction
-        )
+        let sign = if self.0 < 0 { "-" } else { "" };
+        let (mut fraction, mut places) = (n % SCALE, 6);
+        if fraction == 0 {
+            return write!(f, "{sign}{}", n / SCALE);
+        }
+        while fraction % 10 == 0 {
+            (fraction, places) = (fraction / 10, places - 1);
+        }
+        write!(f, "{sign}{}.{fraction:0places$}", n / SCALE)
     }
 }
 pub(crate) fn divide_even(a: i128, b: i128) -> Option<i128> {
@@ -2169,7 +2172,7 @@ pub struct Decision {
     pub candidate: Option<Box<Candidate>>,
     pub reasons: Vec<RuleError>,
     pub repeated_waits: u64,
-    pub witnesses: Vec<RuleWitness>,
+    pub witnesses: Vec<std::sync::Arc<RuleWitness>>,
     pub more_evidence: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2193,6 +2196,52 @@ pub enum SliceResult {
     },
 }
 
+/// Compact decision summary returned to `paper::Run::input` without constructing witness text or
+/// a duplicate publication `Decision`. Full `Decision` is materialized only when `shape` changes
+/// or evidence is actually recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PaperDecision {
+    pub phase: &'static str,
+    pub evaluated_through_ms: u64,
+    pub leaves: Vec<LeafResult>,
+    pub candidate: Option<Box<Candidate>>,
+    pub shape: u64,
+    pub intermediate: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PaperSliceResult {
+    Pending {
+        phase: &'static str,
+        evaluated_through_ms: u64,
+    },
+    Complete(PaperDecision),
+    Actionable(PaperDecision),
+    Stopped,
+    Rejected(EvidenceError),
+    Failed {
+        code: &'static str,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct WitnessShape {
+    plan_index: usize,
+    node_index: usize,
+    step_index: usize,
+    side: Option<Side>,
+    kind: &'static str,
+    status: &'static str,
+    root_status: &'static str,
+    interval_state: &'static str,
+    blocked: bool,
+}
+
+enum SliceDone {
+    Full(Box<(Decision, Decision)>),
+    Paper(PaperDecision),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Truth {
     True,
@@ -2211,7 +2260,7 @@ struct Temporal {
 struct RawState {
     dependencies: u32,
     selected: bool,
-    descriptor: BindingDescriptor,
+    descriptor: std::sync::Arc<BindingDescriptor>,
     value: Option<i128>,
     number: u64,
     valid_until: u64,
@@ -2556,6 +2605,9 @@ impl Decision {
 struct DecisionCursor {
     result: Decision,
     publication: Decision,
+    paper_mode: bool,
+    witness_shapes: Vec<WitnessShape>,
+    shape: u64,
     stage: u8,
     index: usize,
     unchanged: bool,
@@ -2576,6 +2628,9 @@ struct DecisionCursor {
 }
 impl DecisionCursor {
     fn new(phase: &'static str) -> Self {
+        Self::with_mode(phase, false)
+    }
+    fn with_mode(phase: &'static str, paper_mode: bool) -> Self {
         fixed_work(1);
         let result = Decision {
             phase,
@@ -2592,6 +2647,9 @@ impl DecisionCursor {
         Self {
             publication: result.clone(),
             result,
+            paper_mode,
+            witness_shapes: Vec::new(),
+            shape: 0,
             stage: 0,
             index: 0,
             unchanged: true,
@@ -2780,6 +2838,7 @@ struct Pending {
     cleaning: bool,
     rejection: Option<EvidenceError>,
     finished: Option<(Decision, Decision)>,
+    finished_paper: Option<PaperDecision>,
     initial_frontier: u64,
     gap_cursor: GapCursor,
     gaps_ready: bool,
@@ -2812,8 +2871,8 @@ struct Pending {
     member_bindings: std::collections::BTreeMap<u32, u8>,
     applying_bindings: std::collections::BTreeMap<u32, u8>,
     entered_markets: u128,
-    catalog_context: RunContext,
-    catalog_raw: Vec<RawState>,
+    catalog_context: Option<RunContext>,
+    catalog_raw: Option<Vec<RawState>>,
     reserved_series: Vec<Series>,
     allocation: AllocationCursor,
 }
@@ -2829,9 +2888,11 @@ impl Pending {
                 self.batch.transactions.pop();
             }
         } else if self.batch.coverage.pop().is_some()
-            || self.catalog_context.markets.pop().is_some()
-            || self.catalog_context.bindings.pop().is_some()
-            || self.catalog_raw.pop().is_some()
+            || self
+                .catalog_context
+                .as_mut()
+                .is_some_and(|c| c.markets.pop().is_some() || c.bindings.pop().is_some())
+            || self.catalog_raw.as_mut().is_some_and(|r| r.pop().is_some())
             || self.reserved_series.pop().is_some()
         {
         } else if !self.action_spent.is_empty() {
@@ -3080,6 +3141,7 @@ pub struct Evaluator {
     published: Decision,
     retired: Option<Decision>,
     last_objective: Option<ObjectiveView>,
+    last_admission: Admission,
     truths: std::collections::BTreeMap<(String, usize), Truth>,
     continuities: std::collections::BTreeMap<(String, usize), bool>,
     samples: std::collections::BTreeMap<(String, usize), ConditionSample>,
@@ -3149,6 +3211,7 @@ impl Evaluator {
             },
             retired: None,
             last_objective: None,
+            last_admission: Admission::Allowed,
             truths: Default::default(),
             continuities: Default::default(),
             samples: Default::default(),
@@ -3375,12 +3438,20 @@ impl Evaluator {
     }
     pub fn begin(&mut self, batch: AdvanceBatch) -> Result<(), EvidenceError> {
         let initial_admission = batch.current_admission.clone();
-        self.begin_actionable(batch, initial_admission)
+        self.begin_inner(batch, initial_admission, false)
     }
     pub(crate) fn begin_actionable(
         &mut self,
         batch: AdvanceBatch,
         initial_admission: Admission,
+    ) -> Result<(), EvidenceError> {
+        self.begin_inner(batch, initial_admission, true)
+    }
+    fn begin_inner(
+        &mut self,
+        batch: AdvanceBatch,
+        initial_admission: Admission,
+        lazy_catalog: bool,
     ) -> Result<(), EvidenceError> {
         if self.failed {
             return Err(evidence("internal_evaluation_failure"));
@@ -3404,6 +3475,7 @@ impl Evaluator {
             cleaning: false,
             rejection: None,
             finished: None,
+            finished_paper: None,
             initial_frontier: self.frontier,
             gap_cursor: GapCursor::default(),
             gaps_ready: false,
@@ -3436,8 +3508,8 @@ impl Evaluator {
             member_bindings: Default::default(),
             applying_bindings: Default::default(),
             entered_markets: self.entered_markets,
-            catalog_context: self.context.clone(),
-            catalog_raw: self.raw.clone(),
+            catalog_context: (!lazy_catalog).then(|| self.context.clone()),
+            catalog_raw: (!lazy_catalog).then(|| self.raw.clone()),
             reserved_series: Vec::new(),
             allocation: AllocationCursor::default(),
         }));
@@ -3458,6 +3530,112 @@ impl Evaluator {
         objective: Option<ObjectiveView>,
     ) -> SliceResult {
         self.process(control, objective, true)
+    }
+    /// Paper-run fast path: evaluates the batch without building witness text or a duplicate
+    /// publication `Decision`. Full `Decision` is materialized on demand via `materialize_decision`
+    /// only when `shape` changes or evidence is recorded.
+    pub(crate) fn process_paper(
+        &mut self,
+        objective: Option<&ObjectiveView>,
+        yield_actions: bool,
+    ) -> PaperSliceResult {
+        #[cfg(test)]
+        let _work_probe = SliceWorkProbe(processing_entries());
+        fixed_work(1);
+        if self.failed {
+            return PaperSliceResult::Failed {
+                code: "internal_evaluation_failure",
+            };
+        }
+        if self.stopped {
+            self.published.candidate = None;
+            return PaperSliceResult::Stopped;
+        }
+        let objective = objective.filter(|view| view.market_id.capacity() <= 128);
+        let Some(mut pending) = self.pending.take() else {
+            return PaperSliceResult::Rejected(evidence("no_pending_batch"));
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.slice(&mut pending, objective, yield_actions, true)
+        }));
+        match result {
+            Ok(Ok(Some(SliceDone::Paper(d)))) => {
+                self.published.phase = d.phase;
+                self.published.evaluated_through_ms = d.evaluated_through_ms;
+                self.published.candidate = None;
+                let complete = pending.cleaning;
+                if !complete {
+                    self.pending = Some(pending);
+                }
+                #[cfg(debug_assertions)]
+                {
+                    let full = self.materialize_decision(d.phase, objective, d.intermediate);
+                    assert_eq!(d.phase, full.phase);
+                    assert_eq!(d.evaluated_through_ms, full.evaluated_through_ms);
+                    assert_eq!(d.leaves, full.leaves);
+                    assert_eq!(d.candidate, full.candidate);
+                    if let Some(market) = self.market.as_deref() {
+                        assert_eq!(d.shape, crate::paper::shape(market, &full));
+                    }
+                }
+                if complete {
+                    PaperSliceResult::Complete(d)
+                } else {
+                    PaperSliceResult::Actionable(d)
+                }
+            }
+            Ok(Ok(Some(SliceDone::Full(..)))) => unreachable!(),
+            Ok(Ok(None)) => {
+                let phase = pending.phase;
+                self.pending = Some(pending);
+                PaperSliceResult::Pending {
+                    phase,
+                    evaluated_through_ms: self.frontier,
+                }
+            }
+            Ok(Err(e)) if pending.phase != "evaluating" => {
+                if pending.cleaning {
+                    PaperSliceResult::Rejected(e)
+                } else {
+                    pending.cleaning = true;
+                    pending.rejection = Some(e);
+                    let phase = pending.phase;
+                    self.pending = Some(pending);
+                    PaperSliceResult::Pending {
+                        phase,
+                        evaluated_through_ms: self.frontier,
+                    }
+                }
+            }
+            _ => {
+                self.pending = Some(pending);
+                self.failed = true;
+                self.published.candidate = None;
+                PaperSliceResult::Failed {
+                    code: "internal_evaluation_failure",
+                }
+            }
+        }
+    }
+    /// Builds the full `Decision` (including all witness strings and checkpoints) from the current
+    /// evaluator state when `paper::Run::input` needs to persist evidence.
+    pub(crate) fn materialize_decision(
+        &mut self,
+        phase: &'static str,
+        objective: Option<&ObjectiveView>,
+        intermediate: bool,
+    ) -> Decision {
+        let admission = if intermediate {
+            self.pending.as_ref().map_or_else(
+                || self.last_admission.clone(),
+                |p| p.initial_admission.clone(),
+            )
+        } else {
+            self.last_admission.clone()
+        };
+        let mut out = DecisionCursor::new(phase);
+        while !self.decision_step(&mut out, objective, &admission) {}
+        out.result
     }
     fn process(
         &mut self,
@@ -3485,10 +3663,11 @@ impl Evaluator {
             return SliceResult::Rejected(evidence("no_pending_batch"));
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.slice(&mut pending, objective, yield_actions)
+            self.slice(&mut pending, objective.as_ref(), yield_actions, false)
         }));
         match result {
-            Ok(Ok(Some((d, publication)))) => {
+            Ok(Ok(Some(SliceDone::Full(pair)))) => {
+                let (d, publication) = *pair;
                 self.retired = Some(std::mem::replace(&mut self.published, publication));
                 if pending.cleaning {
                     SliceResult::Complete(d)
@@ -3497,6 +3676,7 @@ impl Evaluator {
                     SliceResult::Actionable(d)
                 }
             }
+            Ok(Ok(Some(SliceDone::Paper(..)))) => unreachable!(),
             Ok(Ok(None)) => {
                 let phase = pending.phase;
                 self.pending = Some(pending);
@@ -3532,11 +3712,12 @@ impl Evaluator {
     fn slice(
         &mut self,
         p: &mut Pending,
-        objective: Option<ObjectiveView>,
+        objective: Option<&ObjectiveView>,
         yield_actions: bool,
-    ) -> Result<Option<(Decision, Decision)>, EvidenceError> {
+        paper_mode: bool,
+    ) -> Result<Option<SliceDone>, EvidenceError> {
         fixed_work(1);
-        if let Some(view) = objective.as_ref()
+        if let Some(view) = objective
             && self.last_objective.as_ref() != Some(view)
             && self.objective_valid(view)
         {
@@ -3574,17 +3755,23 @@ impl Evaluator {
                 continue;
             }
             if p.cleaning
-                && p.finished.is_some()
-                && (p.discarding_output || p.output_objective != objective)
+                && (p.finished.is_some() || p.finished_paper.is_some())
+                && (p.discarding_output || p.output_objective.as_ref() != objective)
             {
                 p.discarding_output = true;
                 if budget < 512 {
                     return Ok(None);
                 }
                 budget -= 512;
-                let (result, publication) = p.finished.as_mut().unwrap();
-                if result.discard_step() && publication.discard_step() {
-                    p.finished = None;
+                if let Some((result, publication)) = p.finished.as_mut() {
+                    if result.discard_step() && publication.discard_step() {
+                        p.finished = None;
+                        p.cleaning = false;
+                        p.final_evaluated = true;
+                        p.discarding_output = false;
+                    }
+                } else {
+                    p.finished_paper = None;
                     p.cleaning = false;
                     p.final_evaluated = true;
                     p.discarding_output = false;
@@ -3602,7 +3789,13 @@ impl Evaluator {
                 if let Some(error) = p.rejection.take() {
                     return Err(error);
                 }
-                return Ok(p.finished.take());
+                if let Some(paper) = p.finished_paper.take() {
+                    return Ok(Some(SliceDone::Paper(paper)));
+                }
+                return Ok(p
+                    .finished
+                    .take()
+                    .map(|pair| SliceDone::Full(Box::new(pair))));
             }
             if p.phase == "validating" {
                 if p.batch.target_ms < self.frontier
@@ -3634,10 +3827,14 @@ impl Evaluator {
                                 return Ok(None);
                             }
                             budget -= 1024;
+                            let catalog_context = p
+                                .catalog_context
+                                .get_or_insert_with(|| self.context.clone());
+                            let catalog_raw = p.catalog_raw.get_or_insert_with(|| self.raw.clone());
                             if !p.registration.step(
                                 &self.strategy,
-                                &mut p.catalog_context,
-                                &mut p.catalog_raw,
+                                catalog_context,
+                                catalog_raw,
                                 descriptor,
                                 bindings,
                             )? {
@@ -3645,8 +3842,8 @@ impl Evaluator {
                             }
                         }
                         if let Some(id) = change_binding(c) {
-                            let r = p
-                                .catalog_raw
+                            let raw = p.catalog_raw.as_deref().unwrap_or(&self.raw);
+                            let r = raw
                                 .get(p.binding_lookup)
                                 .ok_or_else(|| evidence("unregistered_binding"))?;
                             #[cfg(test)]
@@ -3685,8 +3882,8 @@ impl Evaluator {
                             budget -= 128;
                         }
                         if let EvidenceChange::MarketBoundary { market_id } = c {
-                            let index = p
-                                .catalog_context
+                            let ctx = p.catalog_context.as_ref().unwrap_or(&self.context);
+                            let index = ctx
                                 .markets
                                 .iter()
                                 .inspect(inspect_entry)
@@ -3727,8 +3924,8 @@ impl Evaluator {
                     if c.start_ms >= c.end_ms || c.end_ms > p.batch.received_through_ms {
                         return Err(evidence("invalid_coverage"));
                     }
-                    let r = p
-                        .catalog_raw
+                    let raw = p.catalog_raw.as_deref().unwrap_or(&self.raw);
+                    let r = raw
                         .get(p.binding_lookup)
                         .ok_or_else(|| evidence("invalid_coverage"))?;
                     #[cfg(test)]
@@ -3745,12 +3942,11 @@ impl Evaluator {
                     return Ok(None);
                 }
                 budget -= 512;
-                if !p.allocation.step(
-                    &self.strategy,
-                    &p.catalog_context,
-                    &self.series,
-                    &mut p.reserved_series,
-                )? {
+                let ctx = p.catalog_context.as_ref().unwrap_or(&self.context);
+                if !p
+                    .allocation
+                    .step(&self.strategy, ctx, &self.series, &mut p.reserved_series)?
+                {
                     continue;
                 }
                 p.phase = "evaluating";
@@ -3828,8 +4024,8 @@ impl Evaluator {
             }
             if p.checking_action {
                 if p.output.is_none() {
-                    p.output_objective = objective.clone();
-                    p.output = Some(DecisionCursor::new("Active"));
+                    p.output_objective = objective.cloned();
+                    p.output = Some(DecisionCursor::with_mode("Active", paper_mode));
                 }
                 if p.action_ready {
                     if budget < 512 {
@@ -3843,7 +4039,20 @@ impl Evaluator {
                     }
                     p.checking_action = false;
                     p.action_ready = false;
-                    return Ok(Some((out.result, out.publication)));
+                    if out.paper_mode {
+                        return Ok(Some(SliceDone::Paper(PaperDecision {
+                            phase: out.result.phase,
+                            evaluated_through_ms: out.result.evaluated_through_ms,
+                            leaves: out.result.leaves,
+                            candidate: out.result.candidate,
+                            shape: out.shape,
+                            intermediate: true,
+                        })));
+                    }
+                    return Ok(Some(SliceDone::Full(Box::new((
+                        out.result,
+                        out.publication,
+                    )))));
                 }
                 let out = p.output.as_mut().unwrap();
                 if out.stage == 1
@@ -3874,7 +4083,12 @@ impl Evaluator {
                     return Ok(None);
                 }
                 budget -= 3968;
-                if self.decision_step(out, objective.as_ref(), &p.initial_admission) {
+                let done = if out.paper_mode {
+                    self.decision_step_paper(out, objective, &p.initial_admission)
+                } else {
+                    self.decision_step(out, objective, &p.initial_admission)
+                };
+                if done {
                     p.action_ready = true;
                     return Ok(None);
                 }
@@ -3909,7 +4123,7 @@ impl Evaluator {
                 if !self.evaluate_step(
                     p.conditions.as_mut().unwrap(),
                     transaction,
-                    objective.as_ref(),
+                    objective,
                     &p.batch,
                 ) {
                     continue;
@@ -4061,7 +4275,9 @@ impl Evaluator {
                     p.compute_event = Some(ComputeEvent::Final);
                     continue;
                 }
-                if p.output.is_some() && (p.discarding_output || p.output_objective != objective) {
+                if p.output.is_some()
+                    && (p.discarding_output || p.output_objective.as_ref() != objective)
+                {
                     p.discarding_output = true;
                     if budget < 512 {
                         return Ok(None);
@@ -4075,7 +4291,7 @@ impl Evaluator {
                     continue;
                 }
                 if p.output.is_none() {
-                    p.output_objective = objective.clone();
+                    p.output_objective = objective.cloned();
                     let phase = if self.market.is_some() {
                         "Active"
                     } else if self.market.is_none() && self.ready_at.is_some() {
@@ -4083,19 +4299,33 @@ impl Evaluator {
                     } else {
                         "Prefill — collecting live data"
                     };
-                    p.output = Some(DecisionCursor::new(phase));
+                    p.output = Some(DecisionCursor::with_mode(phase, paper_mode));
                 }
                 if budget < 3968 {
                     return Ok(None);
                 }
                 budget -= 3968;
-                if self.decision_step(
-                    p.output.as_mut().unwrap(),
-                    objective.as_ref(),
-                    &p.batch.current_admission,
-                ) {
+                let out = p.output.as_mut().unwrap();
+                let done = if out.paper_mode {
+                    self.decision_step_paper(out, objective, &p.batch.current_admission)
+                } else {
+                    self.decision_step(out, objective, &p.batch.current_admission)
+                };
+                if done {
                     let output = p.output.take().unwrap();
-                    p.finished = Some((output.result, output.publication));
+                    if output.paper_mode {
+                        self.last_admission = p.batch.current_admission.clone();
+                        p.finished_paper = Some(PaperDecision {
+                            phase: output.result.phase,
+                            evaluated_through_ms: output.result.evaluated_through_ms,
+                            leaves: output.result.leaves,
+                            candidate: output.result.candidate,
+                            shape: output.shape,
+                            intermediate: false,
+                        });
+                    } else {
+                        p.finished = Some((output.result, output.publication));
+                    }
                     p.cleaning = true;
                     continue;
                 }
@@ -5294,6 +5524,270 @@ impl Evaluator {
                     && (old.locked_side.is_none() || old.locked_side == o.locked_side)
             })
     }
+    fn decision_step_paper(
+        &mut self,
+        out: &mut DecisionCursor,
+        objective: Option<&ObjectiveView>,
+        admission: &Admission,
+    ) -> bool {
+        fixed_work(1);
+        match out.stage {
+            0 => {
+                for (index, plan) in self.leaf_plans.iter().enumerate() {
+                    let prior_candidate = out.result.candidate.is_some();
+                    self.choose(
+                        &plan.leaf,
+                        &plan.ancestors,
+                        objective,
+                        admission,
+                        &mut out.result.leaves,
+                        &mut out.result.candidate,
+                    );
+                    if out.primary_unavailable_leaf.is_none()
+                        && out
+                            .result
+                            .leaves
+                            .last()
+                            .is_some_and(|leaf| leaf.reason == "unavailable")
+                    {
+                        out.primary_unavailable_leaf = Some(index);
+                    }
+                    if !prior_candidate && out.result.candidate.is_some()
+                        || out.primary_leaf.is_none()
+                            && out
+                                .result
+                                .leaves
+                                .last()
+                                .is_some_and(|l| l.qualified_side.is_some())
+                    {
+                        out.primary_leaf = Some(index);
+                    }
+                }
+                for exit in &self.strategy.document.exits {
+                    if !out.result.candidate.as_ref().is_some_and(|c| c.exit)
+                        && let Some(sale) = self.choose_exit(exit, objective, admission)
+                    {
+                        out.result.candidate = Some(sale);
+                    }
+                }
+                out.stage = 1;
+                out.index = 0;
+                false
+            }
+            1 => {
+                if self.market.is_some() && out.result.phase == "Active" {
+                    self.collect_witness_shapes(out);
+                    out.shape = self.compute_paper_shape(out);
+                }
+                out.result.evaluated_through_ms = self.frontier;
+                true
+            }
+            _ => true,
+        }
+    }
+    fn collect_witness_shapes(&self, out: &mut DecisionCursor) {
+        let leaf = out
+            .primary_leaf
+            .or(out.primary_unavailable_leaf)
+            .unwrap_or(0);
+        let plan_index = self.strategy.document.checkpoints.len() + leaf;
+        let plan = &self.condition_plans[plan_index];
+        let mut side = out
+            .result
+            .leaves
+            .get(leaf)
+            .and_then(|l| l.qualified_side)
+            .or_else(|| plan.selector.as_ref().and_then(|s| self.selected(s)));
+        if matches!(plan.selector, Some(Selector::UniqueSide)) && side.is_none() {
+            side = Some(
+                [Side::Yes, Side::No]
+                    .into_iter()
+                    .find(|side| {
+                        plan.nodes
+                            .iter()
+                            .any(|n| self.witness_truth(&n.path, Some(*side)) == Truth::Unavailable)
+                    })
+                    .unwrap_or(Side::Yes),
+            );
+        }
+        let primary_node = plan
+            .nodes
+            .iter()
+            .position(|n| {
+                !self.in_window(n.during) || self.witness_truth(&n.path, side) != Truth::True
+            })
+            .unwrap_or(plan.nodes.len() - 1);
+        let node = &plan.nodes[primary_node];
+        let primary_candidate = if !matches!(
+            node.steps.last().unwrap().0,
+            Predicate::All { .. } | Predicate::Any { .. }
+        ) || side.is_none()
+        {
+            node.steps.len() - 1
+        } else {
+            let target = self.witness_truth(&node.path, side);
+            let mut found = node.steps.len() - 1;
+            for (step_idx, (predicate, path)) in node.steps.iter().enumerate() {
+                if !matches!(predicate, Predicate::All { .. } | Predicate::Any { .. })
+                    && self.witness_truth(path, side) == target
+                {
+                    let mut parent = path.rsplit_once('.').map(|(p, _)| p);
+                    let mut ok = true;
+                    while let Some(p) = parent {
+                        if self.witness_truth(p, side) != target {
+                            ok = false;
+                            break;
+                        }
+                        if p == node.path {
+                            break;
+                        }
+                        parent = p.rsplit_once('.').map(|(p, _)| p);
+                    }
+                    if ok {
+                        found = step_idx;
+                        break;
+                    }
+                }
+            }
+            found
+        };
+        let primary_path = node.steps[primary_candidate].1.as_str();
+        out.witness_shapes.push(self.make_witness_shape(
+            plan_index,
+            primary_node,
+            primary_candidate,
+            side,
+        ));
+        for (p_idx, plan) in self.condition_plans.iter().enumerate() {
+            let idle = matches!(plan.selector, Some(Selector::HeldSide))
+                && self.selected(&Selector::HeldSide).is_none();
+            if idle {
+                continue;
+            }
+            let unique = matches!(plan.selector, Some(Selector::UniqueSide));
+            let selected_side = if unique {
+                None
+            } else {
+                plan.selector.as_ref().and_then(|s| self.selected(s))
+            };
+            for (n_idx, node) in plan.nodes.iter().enumerate() {
+                for step_turn in 0..node.steps.len() {
+                    let s_idx = if step_turn == 0 {
+                        node.steps.len() - 1
+                    } else {
+                        step_turn - 1
+                    };
+                    let path = node.steps[s_idx].1.as_str();
+                    let sides: &[Option<Side>] = if unique {
+                        &[Some(Side::Yes), Some(Side::No)]
+                    } else {
+                        std::slice::from_ref(&selected_side)
+                    };
+                    for &w_side in sides {
+                        if path == primary_path && w_side == side {
+                            continue;
+                        }
+                        if out.witness_shapes.len() == 21 {
+                            out.result.more_evidence = true;
+                            return;
+                        }
+                        out.witness_shapes
+                            .push(self.make_witness_shape(p_idx, n_idx, s_idx, w_side));
+                    }
+                }
+            }
+        }
+    }
+    fn make_witness_shape(
+        &self,
+        plan_index: usize,
+        node_index: usize,
+        step_index: usize,
+        side: Option<Side>,
+    ) -> WitnessShape {
+        let plan = &self.condition_plans[plan_index];
+        let node = &plan.nodes[node_index];
+        let (predicate, path) = &node.steps[step_index];
+        let kind = match predicate {
+            Predicate::Compare { .. } => "compare",
+            Predicate::All { .. } => "all",
+            Predicate::Any { .. } => "any",
+            Predicate::HeldFor { .. } => "held_for",
+            Predicate::ConfirmedUpdates { .. } => "confirmed_updates",
+            Predicate::CheckpointReached { .. } => "checkpoint_reached",
+            Predicate::AfterCheckpointUpdate { .. } => "after_checkpoint_update",
+            Predicate::CrossedBelow { .. } => "crossed_below",
+            Predicate::CrossedAbove { .. } => "crossed_above",
+        };
+        let status_str = |truth| match truth {
+            Truth::True => "true",
+            Truth::False => "false",
+            Truth::Unavailable => "unavailable",
+        };
+        let status = status_str(self.witness_truth(path, side));
+        let root_status = status_str(self.witness_truth(&node.path, side));
+        let blocked =
+            matches!(plan.selector, Some(Selector::CheckpointSide { .. })) && side.is_none();
+        let interval_state = if self.market.is_none() {
+            "no_market"
+        } else if self.in_window(node.during) {
+            "within"
+        } else {
+            let open = self
+                .context
+                .markets
+                .iter()
+                .find(|m| Some(m.market_id.as_str()) == self.market.as_deref())
+                .map_or(0, |m| m.open_ms);
+            if i128::from(self.frontier) - i128::from(open)
+                < i128::from(node.during.start_seconds) * 1000
+            {
+                "before"
+            } else {
+                "ended"
+            }
+        };
+        WitnessShape {
+            plan_index,
+            node_index,
+            step_index,
+            side,
+            kind,
+            status,
+            root_status,
+            interval_state,
+            blocked,
+        }
+    }
+    fn compute_paper_shape(&self, out: &DecisionCursor) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let Some(market) = self.market.as_deref() else {
+            return 0;
+        };
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        (market, out.result.more_evidence).hash(&mut hash);
+        for id in self.checkpoints.keys() {
+            id.hash(&mut hash);
+        }
+        for w in &out.witness_shapes {
+            let plan = &self.condition_plans[w.plan_index];
+            let path = &plan.nodes[w.node_index].steps[w.step_index].1;
+            let blocked: Option<&str> = if w.blocked {
+                match &plan.selector {
+                    Some(Selector::CheckpointSide { checkpoint, .. }) => Some(checkpoint.as_str()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            (path, w.side.map(|side| side as u8), w.kind, w.status).hash(&mut hash);
+            (w.root_status, w.interval_state, &blocked).hash(&mut hash);
+        }
+        for leaf in &out.result.leaves {
+            (leaf.purchase_block, leaf.reason, leaf.eligible).hash(&mut hash);
+        }
+        hash.finish()
+    }
     fn decision_step(
         &mut self,
         out: &mut DecisionCursor,
@@ -5854,7 +6348,7 @@ fn add_binding_to(
         REGISTRATION_PROBES.with(|n| n.set(n.get() + 1));
         r.descriptor.binding_id == b.binding_id
     }) {
-        return if old.descriptor == b {
+        return if *old.descriptor == b {
             Ok(())
         } else {
             Err(evidence("unregistered_binding"))
@@ -5895,7 +6389,7 @@ fn add_binding_to(
             .get(&b.input_id)
             .map_or(0, |i| i.dependencies),
         selected: strategy.numeric_selected(&b.input_id),
-        descriptor: b.clone(),
+        descriptor: b.clone().into(),
         value: None,
         number: 0,
         valid_until: 0,
@@ -9382,6 +9876,7 @@ impl Evaluator {
         vector_growth(&out.result.witnesses);
         vector_growth(&out.publication.witnesses);
         vector_copy_work(witness.heap_bytes());
+        let witness = std::sync::Arc::new(witness);
         out.publication.witnesses.push(witness.clone());
         out.result.witnesses.push(witness);
     }

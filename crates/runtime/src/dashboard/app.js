@@ -275,6 +275,10 @@
     stopping_after_market: "Stopping after this market",
     stopped: "Stopped",
     unresolved: "Needs checking",
+    // Why a run ended (`end_reason`), where no market says it too
+    daily_loss: "Daily loss limit reached",
+    daily_profit: "Daily profit target reached",
+    storage: "Its records could not be saved",
     // How an order went (`attempt_state`)
     full: "Filled",
     partial: "Partly filled",
@@ -392,6 +396,60 @@
     return list;
   }
 
+  // What the page says about a run's end: plain words, and the engine's code when there is one. A
+  // record that does not give the reason, as after a restart, is never explained by a guess.
+  function runEnding(run) {
+    if (run.error) return { ended: "Not known", why: "Records cannot be read", code: run.error };
+    if (!["stopped", "unresolved"].includes(run.control_state)) {
+      return { ended: "Not ended", why: plainWords(run.control_state), code: run.control_state };
+    }
+    const code = run.end_reason || run.control_state;
+    let why = "Stopped, reason not saved";
+    if (["daily_loss", "daily_profit"].includes(code) || code === "unresolved") why = plainWords(code);
+    // The run may have been reopened after its error, only to sell, and ended later in another way.
+    else if (run.end_reason) why = `Error saved: ${plainWords(code)}`;
+    return { ended: run.ended_utc_ms, why, code };
+  }
+
+  // The two rows that keep the current run apart from every run together. Null means no figure.
+  // `now` is the current run by the status answer: a list read before a restart names an older one.
+  function recordRows(data, now) {
+    const current = data.runs.find((run) => run.run_id === data.current_run_id);
+    const all = data.all_time;
+    if (!current) return [];
+    const over = ["stopped", "unresolved"].includes(current.control_state);
+    const which = now && now !== current.run_id ? "previous" : over ? "latest" : "current";
+    const row = (label, note, source, since) => ({
+      label, note, since, net: source.settled_net_usd, settled: source.settled_trades,
+      wins: source.wins, losses: source.losses, fees: source.total_fees_usd, unsettled: source.unsettled_trades,
+    });
+    return [
+      row({ previous: "Previous run", latest: "Latest run", current: "Current run" }[which], `run ${current.run_id}`, current, current.started_utc_ms),
+      row("All runs", all.runs === 1 ? "1 run" : `${all.runs} runs, the ${which} one included`, all, all.first_started_utc_ms),
+    ];
+  }
+
+  function recordNote(data) {
+    const lost = data.all_time.unreadable_runs;
+    if (lost.length) {
+      return `Incomplete: ${lost.length === 1 ? "run" : "runs"} ${lost.slice(0, 5).join(", ")}${lost.length > 5 ? ` and ${lost.length - 5} more` : ""} cannot be read, so all-run totals leave ${lost.length === 1 ? "it" : "them"} out.`;
+    }
+    if (!data.all_time.runs) return "No runs recorded yet.";
+    return data.all_time.settled_net_usd === null ? "No settled trades yet." : "Settled trades only. Fees include trades not settled yet.";
+  }
+
+  // A newer first page over the rows already shown, so runs loaded earlier stay on screen.
+  function mergeRuns(shown, latest) {
+    if (!shown || !latest.runs.length || !latest.next_cursor) return latest;
+    const oldest = Number(latest.runs[latest.runs.length - 1].run_id);
+    // Joined only where the two overlap, so no run between them goes missing unnoticed.
+    if (!shown.runs.some((run) => Number(run.run_id) >= oldest)) return latest;
+    const older = shown.runs.filter((run) => Number(run.run_id) < oldest);
+    return older.length ? { ...latest, runs: [...latest.runs, ...older], next_cursor: shown.next_cursor } : latest;
+  }
+
+  const PAUSE_STATE_UNREAD = "The arena's current state could not be read.";
+
   // Null unless every strategy is held; promises a restart keeps the pause only when it is saved.
   function pauseNotice(controls) {
     if (!controls || !controls.paused) return null;
@@ -430,6 +488,10 @@
     summarizeToday,
     classifySourceConnection,
     filterJournalMarkets,
+    runEnding,
+    recordRows,
+    recordNote,
+    mergeRuns,
   };
 
   if (typeof globalThis !== "undefined") {
@@ -451,13 +513,14 @@
     selectedSlug: "",
     filter: "all",
     journalMode: "arena", // "arena" | "replay"
-    journalRows: [],
-    journalNextCursor: null,
+    replayRows: [], // the journal's markets in "replay"
+    journalRun: null, // the past run the journal shows; null for the current one
+    lastScore: null, // the selected strategy as the status answer last had it
+    runRows: new Map(), // run id -> its row in the list
     overviewReplayOutcomes: null, // populated when user clicks Run Replay Benchmark in Standby
     overviewReplayMeta: null,
     overviewChartSlug: "",
     lastArenaRenderKey: "",
-    lastSelectedSignature: "",
     lastUpdatedMs: 0,
     serverAheadMs: 0, // server clock minus this device's
     daily: new Map(), // slug -> the engine's result for one UTC day
@@ -467,9 +530,6 @@
     cmdIndex: 0,
     cmdItems: [],
     polling: null,
-    historySeq: 0,
-    historyController: null,
-    loadingMore: false,
     pendingOverwrite: null,
     controlKey: "",
     messages: new Map(), // what the banner shows, oldest first (showMessage)
@@ -484,6 +544,14 @@
     second: "2-digit",
   });
   const dateTimeFormatter = new Intl.DateTimeFormat(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+
+  const runTimeFormatter = new Intl.DateTimeFormat(undefined, {
+    year: "numeric",
     month: "short",
     day: "numeric",
     hour: "2-digit",
@@ -554,30 +622,29 @@
     if (PAUSE_CONTROLS.includes(key)) state.messages.delete("notice");
     state.messages.set(key, { text, tone, lasting });
     renderBanner();
+    $("status-banner-text").scrollTop = 0;
   }
 
   function showBanner(message, tone) {
     showMessage("other", message, tone, false);
   }
 
+  // Newest first: a small screen shows only the top of a long banner.
   function renderBanner() {
-    const messages = [...state.messages];
-    const last = messages.findLast(([key]) => PAUSE_CONTROLS.includes(key));
+    const messages = [...state.messages].reverse();
+    const latest = messages.find(([key]) => PAUSE_CONTROLS.includes(key));
     $("status-banner-text").textContent = messages
-      .map((entry) => (entry === last ? `${entry[1].text} ${state.pauseSummary}`.trim() : entry[1].text))
+      .map((entry) => (entry === latest ? `${entry[1].text} ${state.pauseSummary}`.trim() : entry[1].text))
       .join("\n");
-    $("status-banner").dataset.tone = messages.some(([, m]) => m.tone === "loss") ? "loss" : messages.length ? messages.at(-1)[1].tone : "info";
+    $("status-banner").dataset.tone = messages.some(([, m]) => m.tone === "loss") ? "loss" : messages.length ? messages[0][1].tone : "info";
     $("status-banner").hidden = !messages.length;
   }
 
-  // Takes down what was said about an earlier pause state. A failure stays when the change may be the
+  // Takes down what was said about an earlier pause state. An answer stays when the change may be the
   // work of a Pause or Resume pressed here: one control's success must not hide another's failure.
   function pauseStateChanged(controls) {
     state.pauseSummary = pauseSummary(controls);
-    for (const key of PAUSE_CONTROLS) {
-      const message = state.messages.get(key);
-      if (message && !(message.lasting && state.unsettled.size)) state.messages.delete(key);
-    }
+    if (!state.unsettled.size) for (const key of PAUSE_CONTROLS) state.messages.delete(key);
     state.messages.delete("notice");
     const notice = pauseNotice(controls);
     if (notice && !PAUSE_CONTROLS.some((key) => state.messages.has(key))) showMessage("notice", notice.message, notice.tone);
@@ -599,6 +666,9 @@
       if (panel) panel.hidden = !active;
       if (tab) tab.setAttribute("aria-selected", active ? "true" : "false");
     }
+    // The overview shows the current run, and so does the journal after it.
+    if (valid === "arena" && state.journalRun) openRun(null);
+    else syncPanels();
     placePanels();
     if (window.location.hash !== `#${valid}`) {
       window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}#${valid}`);
@@ -832,15 +902,16 @@
       $("leaderboard-meta").textContent = state.overviewReplayMeta.recordingPath;
     } else {
       $("leaderboard-title").textContent = "Strategies";
-      $("leaderboard-meta").textContent = "Best result first";
+      $("leaderboard-meta").textContent = "Current run only, best result first";
     }
 
     const settledEl = $("kpi-settled");
     settledEl.textContent = formatUsd1e8(totals.settled, true);
     settledEl.dataset.sign = totals.settled > 0n ? "pos" : totals.settled < 0n ? "neg" : "zero";
+    $("kpi-settled-label").textContent = isReplayPreview ? "Overall" : "Current Run";
     $("kpi-settled-note").textContent = isReplayPreview
       ? "Finished trades in this replay"
-      : "Finished trades since each strategy last started or restarted itself";
+      : "Finished trades since each strategy last started or restarted itself. Earlier runs are in the Journal.";
     renderToday(isReplayPreview ? null : strategies);
 
     $("kpi-pending").textContent = formatUsd1e8(totals.pending, false);
@@ -878,7 +949,7 @@
   }
 
   function strategySignature(s) {
-    return `${s.slug}|${s.markets_seen}|${s.attempts}|${s.settled_net_usd}|${s.pending_holdings_usd}|${s.control_state}`;
+    return `${s.slug}|${s.run_id}|${s.markets_seen}|${s.attempts}|${s.settled_net_usd}|${s.pending_holdings_usd}|${s.control_state}`;
   }
 
   // The status answer has no daily figure, so each strategy's is read from its history when it may
@@ -942,6 +1013,7 @@
     if (liveStrategies.length > 0 && state.overviewReplayOutcomes) {
       state.overviewReplayOutcomes = null;
       state.overviewReplayMeta = null;
+      renderCurrentChart();
     }
 
     const isLiveMode = data.mode === "live";
@@ -1049,16 +1121,7 @@
     syncStrategySelector(liveStrategies);
     loadDaily(liveStrategies);
 
-    if (state.journalMode === "arena" && state.selectedSlug) {
-      const active = liveStrategies.find((s) => s.slug === state.selectedSlug);
-      if (active) {
-        const sig = strategySignature(active);
-        if (state.lastSelectedSignature && sig !== state.lastSelectedSignature) {
-          loadStrategyHistory(state.selectedSlug, null);
-        }
-        state.lastSelectedSignature = sig;
-      }
-    }
+    syncPanels();
 
     const serverStamp = data.server_utc_ms
       ? timeFormatter.format(new Date(Number(data.server_utc_ms)))
@@ -1182,9 +1245,7 @@
     if (strategies.length) {
       if (!strategies.some((s) => s.slug === state.selectedSlug)) {
         state.selectedSlug = strategies[0].slug;
-        if (state.journalMode === "arena") {
-          loadStrategyHistory(state.selectedSlug, null);
-        }
+        state.journalRun = null;
       }
       select.value = state.selectedSlug;
     }
@@ -1195,6 +1256,8 @@
     const wrap = $("skip-bar");
     wrap.replaceChildren();
     let skipMap = overrideSkipReasons;
+    // The status answer counts these for the current run only.
+    if (!skipMap && state.journalRun) return;
     if (!skipMap) {
       const strategies = (state.status && state.status.scorecard && state.status.scorecard.strategies) || [];
       const active = strategies.find((s) => s.slug === state.selectedSlug);
@@ -1211,27 +1274,226 @@
     }
   }
 
-  async function selectStrategy(slug, openJournalView) {
+  function selectStrategy(slug, openJournalView) {
     state.journalMode = "arena";
     $("badge-journal-origin").hidden = true;
     $("btn-exit-replay").hidden = true;
     const stratField = $("journal-strategy-select").closest(".field-group");
     if (stratField) stratField.hidden = false;
     state.selectedSlug = slug;
+    state.journalRun = null;
     $("journal-strategy-select").value = slug;
     state.lastArenaRenderKey = "";
     if (state.status && state.status.scorecard) {
       renderArenaTableIfChanged(state.status.scorecard.strategies || [], false);
     }
     renderSkipBar();
-    await loadStrategyHistory(slug, null);
+    syncPanels();
+    renderJournalTable();
     if (openJournalView) switchView("journal");
+  }
+
+  const RETRY_MS = 30000;
+  const ANSWER_LIMIT_MS = 60000;
+
+  // One panel's list, read page by page, newest first. It owns everything about its loading and has
+  // at most one request open; `step` alone decides what to ask next. At rest it is in one of:
+  //   loading: a request is open;
+  //   shown:   `data` was read for the latest figures;
+  //   old:     `data` was read for earlier figures, `error` says why and a retry is planned;
+  //   failed:  there is no `data`, `error` says why and a retry is planned.
+  // While its panel is hidden it asks nothing, and catches up once it is needed again.
+  // `join(data, page)` adds an earlier page, or gives null if the page is not part of `data`.
+  function pagedList({ url, first, join, render, failed }) {
+    let asked = null; // the target last asked for: whose list this is
+    let shown = null; // the target `data` turned out to belong to
+    let figures = null; // the figures the list should match, and those it was read for
+    let readFor = null;
+    let needed = false;
+    let request = null;
+    let retryAt = 0;
+    const list = {
+      data: null,
+      error: "",
+      more: false, // an earlier page was asked for and has not come yet
+      get loading() { return Boolean(request); },
+      get old() { return readFor !== figures; },
+      get needed() { return needed; },
+      // Says whose list is needed, for which figures.
+      sync(isNeeded, target, wanted) {
+        needed = isNeeded;
+        if (target !== asked) {
+          asked = target;
+          if (target !== shown) clear();
+        }
+        if (wanted !== figures) {
+          figures = wanted;
+          retryAt = 0;
+          if (request) render(list);
+        }
+        step();
+      },
+      // Reads the first page again now, in place of any request still open.
+      refresh() {
+        drop();
+        readFor = null;
+        retryAt = 0;
+        step();
+      },
+      // Asks for the page after the last one shown. Old figures are read again before it.
+      loadMore() {
+        list.more = true;
+        retryAt = 0;
+        step();
+      },
+      tick() {
+        if (request && Date.now() - request.at > ANSWER_LIMIT_MS) {
+          drop();
+          fail(new Error("no answer within a minute"));
+        }
+        step();
+      },
+    };
+
+    function drop() {
+      if (request) request.controller.abort();
+      request = null;
+    }
+
+    function clear() {
+      drop();
+      Object.assign(list, { data: null, error: "", more: false });
+      shown = asked;
+      readFor = null;
+      retryAt = 0;
+      render(list);
+    }
+
+    function fail(err) {
+      const again = Boolean(list.error);
+      list.error = err.message;
+      retryAt = Date.now() + RETRY_MS;
+      render(list);
+      if (failed && !again) failed(err);
+    }
+
+    function step() {
+      if (!needed || request || Date.now() < retryAt) return;
+      if (!list.old) {
+        list.more = Boolean(list.more && list.data.cursor);
+        if (!list.more) return;
+      }
+      const before = list.old ? null : list.data.cursor;
+      const mine = { at: Date.now(), controller: new AbortController(), figures };
+      request = mine;
+      render(list);
+      fetchJson(url(asked, before), mine.controller.signal).then(
+        (page) => { if (request === mine) accept(page, before, mine.figures); },
+        (err) => { if (request === mine) { request = null; fail(err); } }
+      );
+    }
+
+    function accept(page, before, readNow) {
+      request = null;
+      const data = before ? join(list.data, page) : first(list.data, page);
+      if (!data) {
+        clear();
+      } else {
+        list.data = data;
+        list.error = "";
+        shown = data.target || asked;
+        if (before) list.more = false;
+        else readFor = readNow;
+        render(list);
+      }
+      step();
+    }
+    return list;
+  }
+
+  async function fetchJson(url, signal) {
+    const res = await fetch(url, { headers: { Accept: "application/json" }, signal });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data) throw new Error((data && data.error) || `HTTP ${res.status}`);
+    return data;
+  }
+
+  // Lists are named "strategy" or "strategy/run".
+  const marketsTarget = (slug, run) => `${slug}/${run || ""}`;
+  const apiPath = (target, list, params) => {
+    const query = params.filter(([, value]) => value).map(([key, value]) => `${key}=${encodeURIComponent(value)}`);
+    return `/api/strategies/${encodeURIComponent(target.split("/")[0])}/${list}${query.length ? `?${query.join("&")}` : ""}`;
+  };
+  const marketsPage = (_, page) => ({
+    // The answer may already be of a newer run than the status answer named.
+    target: page.run && page.run.run_id ? marketsTarget(page.slug, page.run.run_id) : "",
+    name: page.name, live: page.mode === "live", rows: page.markets || [], cursor: page.next_cursor || null,
+  });
+  const marketsList = (ofPastRun) => pagedList({
+    url: (target, before) => apiPath(target, "history", [["run", ofPastRun && target.split("/")[1]], ["before", before]]),
+    first: marketsPage,
+    join(data, page) {
+      const next = marketsPage(null, page);
+      if (next.target !== data.target) return null;
+      const seen = new Set(data.rows.map((row) => String(row.paper_market_id)));
+      return { ...next, rows: [...data.rows, ...next.rows.filter((row) => !seen.has(String(row.paper_market_id)))] };
+    },
+    render(list) {
+      if (list === currentMarkets) renderCurrentChart();
+      if (list === journalMarkets()) renderJournalTable();
+    },
+    failed: (err) => showBanner(`Unable to load journal for ${state.selectedSlug}: ${err.message}`, "loss"),
+  });
+  const currentMarkets = marketsList(false); // the journal's and the overview chart's
+  const pastMarkets = marketsList(true);
+  const journalMarkets = () => (state.journalMode !== "arena" ? null : state.journalRun ? pastMarkets : currentMarkets);
+
+  // Past runs are read only while the journal shows them.
+  const runsList = pagedList({
+    url: (target, before) => apiPath(target, "runs", [["before", before]]),
+    first(data, page) {
+      const merged = mergeRuns(data, page);
+      return { ...merged, cursor: merged.next_cursor };
+    },
+    join: (data, page) => (page.current_run_id === data.current_run_id ? { ...page, cursor: page.next_cursor, runs: [...data.runs, ...page.runs] } : null),
+    render: () => renderRuns(),
+  });
+
+  // Tells every list whose figures its panel needs now. Called when that may have changed.
+  function syncPanels() {
+    const arena = state.journalMode === "arena";
+    $("record-panel").hidden = $("runs-panel").hidden = !arena;
+    const strategies = (state.status && state.status.scorecard && state.status.scorecard.strategies) || [];
+    const score = strategies.find((s) => s.slug === state.selectedSlug) || state.lastScore;
+    if (!score || score.slug !== state.selectedSlug) return;
+    state.lastScore = score;
+    const figures = strategySignature(score);
+    const overview = state.activeView === "arena";
+    const past = arena && state.journalRun;
+    currentMarkets.sync(overview || (arena && !past), marketsTarget(score.slug, score.run_id), figures);
+    pastMarkets.sync(Boolean(past), past ? marketsTarget(score.slug, past) : "", "");
+    runsList.sync(arena && state.activeView === "journal", score.slug, figures);
+  }
+
+  // What stands in place of the rows, and what warns that rows shown may be old.
+  const emptyNote = (list) => (list.data ? "" : list.error ? "These markets could not be loaded. Trying again soon." : list.loading ? "Loading…" : "Not loaded yet.");
+  const oldNote = (list) => (list.data && list.error ? (list.old ? "These markets may be old: they could not be refreshed. Trying again soon." : "Earlier markets could not be loaded. Trying again soon.") : "");
+
+  function renderCurrentChart() {
+    if (state.overviewReplayOutcomes || !state.lastScore) return;
+    const { data, old } = currentMarkets;
+    $("overview-chart-title").textContent = `Profit Over Time: ${data ? data.name : state.lastScore.name}`;
+    $("overview-chart-meta").textContent = !data ? "" : (old && oldNote(currentMarkets)) || (data.cursor
+      ? `Latest ${data.rows.length} markets only, counted from $0.00`
+      : "Adds up each finished market");
+    renderEquityChart($("overview-chart-wrap"), data ? data.rows : [], emptyNote(currentMarkets) || "No finished trades yet for this strategy.");
   }
 
   function showReplayInJournal(outcome, recordingPath, openJournalView) {
     state.journalMode = "replay";
-    state.journalRows = Array.isArray(outcome.markets) ? outcome.markets : [];
-    state.journalNextCursor = null;
+    state.replayRows = Array.isArray(outcome.markets) ? outcome.markets : [];
+    state.journalRun = null;
+    syncPanels();
 
     const badge = $("badge-journal-origin");
     badge.hidden = false;
@@ -1251,63 +1513,154 @@
     if (openJournalView) switchView("journal");
   }
 
-  async function loadStrategyHistory(slug, beforeCursor) {
-    if (!slug) return;
-    if (beforeCursor && state.loadingMore) return;
-    const seq = ++state.historySeq;
-    if (!beforeCursor && state.historyController) state.historyController.abort();
-    const controller = new AbortController();
-    state.historyController = controller;
-    if (beforeCursor) state.loadingMore = true;
+  // Shows the markets of one past run, or of the current run for null.
+  function openRun(run) {
+    state.journalRun = run;
+    syncPanels();
+    renderSkipBar();
+    renderJournalTable();
+  }
 
-    const url = beforeCursor
-      ? `/api/strategies/${encodeURIComponent(slug)}/history?before=${encodeURIComponent(beforeCursor)}`
-      : `/api/strategies/${encodeURIComponent(slug)}/history`;
-    try {
-      const res = await fetch(url, { headers: { Accept: "application/json" }, signal: controller.signal });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      if (seq !== state.historySeq || state.journalMode !== "arena") return;
+  const startedText = (ms) => (ms ? runTimeFormatter.format(new Date(ms)) : "Not saved");
+  const signClass = (usd) => {
+    const value = usd === null ? 0n : parseFixed1e8(usd);
+    return value > 0n ? "num num--pos" : value < 0n ? "num num--neg" : "num";
+  };
 
-      const incoming = Array.isArray(data.markets) ? data.markets : [];
-      if (beforeCursor) {
-        const seen = new Set(state.journalRows.map((r) => String(r.paper_market_id)));
-        for (const row of incoming) {
-          if (!seen.has(String(row.paper_market_id))) state.journalRows.push(row);
-        }
-      } else {
-        state.journalRows = incoming;
-      }
-      state.journalNextCursor = data.next_cursor || null;
-      $("journal-subtitle").textContent = `${data.name}, ${data.mode === "live" ? "real money" : "paper money"}`;
-      renderJournalTable();
+  function runsNote({ data, error, old, loading }) {
+    if (!data && error) return `Past runs could not be loaded: ${error}. Trying again soon.`;
+    if (!data) return loading ? "Loading…" : "Not loaded yet.";
+    if (!error) return recordNote(data);
+    return old
+      ? `Past runs could not be loaded, so these figures may be old: ${error}. Trying again soon.`
+      : `Earlier runs could not be loaded: ${error}. Trying again soon.`;
+  }
 
-      if (!state.overviewReplayOutcomes) {
-        $("overview-chart-title").textContent = `Profit Over Time: ${data.name}`;
-        $("overview-chart-meta").textContent = state.journalNextCursor
-          ? `Latest ${state.journalRows.length} markets only, counted from $0.00`
-          : "Adds up each finished market";
-        renderEquityChart($("overview-chart-wrap"), state.journalRows, "No finished trades yet for this strategy.");
-      }
-    } catch (err) {
-      if (err && err.name === "AbortError") return;
-      showBanner(`Unable to load journal for ${slug}: ${err.message}`, "loss");
-    } finally {
-      if (beforeCursor) state.loadingMore = false;
+  function renderRuns() {
+    const data = runsList.data;
+    const note = runsNote(runsList);
+    const now = currentRunId();
+    if ($("record-note").textContent !== note) $("record-note").textContent = note;
+    const record = $("record-tbody");
+    const list = $("runs-tbody");
+    record.replaceChildren();
+    const more = $("btn-more-runs");
+    const listed = list.children.length;
+    const onMore = document.activeElement === more;
+    more.hidden = !(data && data.next_cursor);
+    $("runs-count").textContent = data ? `${data.runs.length} of ${data.all_time.runs} runs shown` : "";
+    const count = (value) => (value === null || value === undefined ? "—" : String(value));
+    const empty = (tbody) => {
+      const tr = tableRow();
+      tr.appendChild(el("td", { role: "cell", colspan: "7", class: "empty-cell" }, data && !data.all_time.runs ? "No runs recorded yet." : "—"));
+      tbody.appendChild(tr);
+    };
+
+    const rows = data ? recordRows(data, now) : [];
+    if (!rows.length) empty(record);
+    for (const row of rows) {
+      const tr = tableRow();
+      const name = tableCell("Counted");
+      name.appendChild(el("strong", null, row.label));
+      name.appendChild(el("span", { class: "code-note" }, row.note));
+      tr.appendChild(name);
+      tr.appendChild(tableCell("Profit / loss", formatUsdString(row.net, true), signClass(row.net)));
+      tr.appendChild(tableCell("Settled trades", count(row.settled), "num"));
+      tr.appendChild(tableCell("Won–lost", row.settled ? `${row.wins}–${row.losses}` : "—", "num"));
+      tr.appendChild(tableCell("Fees", formatUsdString(row.fees, false), "num"));
+      tr.appendChild(tableCell("Not settled yet", count(row.unsettled), "num"));
+      tr.appendChild(tableCell("First started", startedText(row.since)));
+      record.appendChild(tr);
+    }
+
+    if (!data || !data.runs.length) {
+      state.runRows.clear();
+      list.replaceChildren();
+      return empty(list);
+    }
+    // Rows stay in place and only their cells change, so a reader keeps the button they are on.
+    const kept = new Set(data.runs.map((run) => state.runRows.get(run.run_id)));
+    for (const tr of [...list.children]) if (!kept.has(tr)) list.removeChild(tr);
+    for (const id of [...state.runRows.keys()]) if (!data.runs.some((run) => run.run_id === id)) state.runRows.delete(id);
+    data.runs.forEach((run, i) => {
+      const current = run.run_id === now;
+      const ending = runEnding(run);
+      const tr = state.runRows.get(run.run_id) || runRow(run.run_id);
+      state.runRows.set(run.run_id, tr);
+      if (list.children[i] !== tr) list.insertBefore(tr, list.children[i] || null);
+      const name = tableCell("Run");
+      name.appendChild(el("strong", null, `Run ${run.run_id}${current ? (typeof ending.ended === "string" ? ", current" : ", latest") : ""}`));
+      name.appendChild(el("span", { class: "code-note" }, run.strategy_version_id ? `strategy version ${run.strategy_version_id}` : "strategy version not known"));
+      const why = tableCell("Why it ended");
+      why.appendChild(withCode(ending.why, ending.code));
+      const cells = [
+        name,
+        tableCell("Started", startedText(run.started_utc_ms)),
+        tableCell("Ended", typeof ending.ended === "string" ? ending.ended : startedText(ending.ended)),
+        why,
+        tableCell("Trades made", run.unsettled_trades ? `${run.trades} (${run.unsettled_trades} not settled)` : count(run.trades), "num"),
+        tableCell("Profit / loss", formatUsdString(run.settled_net_usd, true), signClass(run.settled_net_usd)),
+      ];
+      cells.forEach((cell, n) => tr.replaceChild(cell, tr.children[n]));
+      tr.children[cells.length].children[0].disabled = Boolean(run.error);
+    });
+    // The button goes with the last page; a keyboard user goes on at the first run it brought.
+    if (onMore && more.hidden && list.children[listed]) list.children[listed].children[6].children[0].focus();
+    renderJournalRun();
+  }
+
+  // A run's row, its cells still empty and its button in the last one.
+  function runRow(id) {
+    const tr = tableRow();
+    for (let n = 0; n < 6; n += 1) tr.appendChild(tableCell(""));
+    const act = tableCell("Markets", null, "num");
+    const btn = el("button", { type: "button", class: "btn btn--sm", "aria-label": `Markets of run ${id}` }, "Markets");
+    btn.addEventListener("click", () => {
+      openRun(id === currentRunId() ? null : id);
+      $("journal-run-title").scrollIntoView({ block: "start" });
+      $("journal-run-title").focus({ preventScroll: true });
+    });
+    act.appendChild(btn);
+    tr.appendChild(act);
+    return tr;
+  }
+
+  // The newer of what the status answer and the list say: after a restart one of them is behind.
+  function currentRunId() {
+    const known = [state.lastScore && state.lastScore.run_id, runsList.data && runsList.data.current_run_id];
+    return known.filter(Boolean).sort((a, b) => Number(b) - Number(a))[0];
+  }
+
+  // Names the run whose markets are shown, and marks it in the list.
+  function renderJournalRun() {
+    const replay = state.journalMode !== "arena";
+    const past = state.journalRun;
+    $("journal-run-title").textContent = replay ? "Markets in This Replay" : past ? `Markets in Run ${past}` : "Markets in the Current Run";
+    $("btn-current-run").hidden = replay || !past;
+    for (const [id, tr] of state.runRows) {
+      tr.dataset.selected = !replay && id === (past || currentRunId()) ? "true" : "false";
     }
   }
 
   function renderJournalTable() {
+    renderJournalRun();
     const tbody = $("journal-tbody");
     tbody.replaceChildren();
-    const filtered = filterJournalMarkets(state.journalRows, state.filter);
-    $("nav-count-journal").textContent = String(state.journalRows.length);
+    const list = journalMarkets();
+    const all = list ? (list.data ? list.data.rows : []) : state.replayRows;
+    const filtered = filterJournalMarkets(all, state.filter);
+    if (list && state.lastScore) {
+      const { data } = list;
+      const of = data ? `${data.name}, ${data.live ? "real money" : "paper money"}` : state.lastScore.name;
+      $("journal-subtitle").textContent = [of, oldNote(list)].filter(Boolean).join(". ");
+    }
+    $("nav-count-journal").textContent = String(all.length);
     $("journal-count").textContent = `${filtered.length} ${filtered.length === 1 ? "market" : "markets"} shown`;
-    $("btn-load-more").hidden = state.journalMode !== "arena" || !state.journalNextCursor;
+    $("btn-load-more").hidden = !(list && list.data && list.data.cursor);
 
     if (!filtered.length) {
       const tr = tableRow();
-      const empty = state.journalRows.length ? "No markets match this filter." : "No markets recorded yet.";
+      const empty = (list && emptyNote(list)) || (all.length ? "No markets match this filter." : state.journalRun ? "No markets recorded in this run." : "No markets recorded yet.");
       tr.appendChild(el("td", { role: "cell", colspan: "9", class: "empty-cell" }, empty));
       tbody.appendChild(tr);
       return;
@@ -1361,10 +1714,15 @@
       const res = await fetch("/api/status", { headers: { Accept: "application/json" } });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
+      if (!data.controls) throw new Error(data.error || "status not available");
       try {
         renderStatus(data);
       } catch (renderErr) {
         showBanner(`Display update error: ${renderErr.message}`, "warn");
+      }
+      if (state.pauseSummary === PAUSE_STATE_UNREAD) {
+        state.pauseSummary = pauseSummary(data.controls);
+        renderBanner();
       }
       for (const press of answered) state.unsettled.delete(press);
       return true;
@@ -1766,12 +2124,11 @@
     press.answered = true;
     state.pauseSummary = "";
     show(answer, tone);
-    // A poll already running may have read the old state. The answer is shown again after the
-    // refresh, with what is true by then: another Pause or Resume may have landed since.
+    // A poll already running may have read the old state. After the refresh the answer
+    // says what is true by then: another Pause or Resume may have landed since.
     await state.polling;
     const fresh = await pollStatus();
-    state.pauseSummary = fresh ? pauseSummary(state.status.controls) : "The arena's current state could not be read.";
-    if (PAUSE_CONTROLS.includes(label)) show(answer, tone);
+    state.pauseSummary = fresh ? pauseSummary(state.status.controls) : PAUSE_STATE_UNREAD;
     renderBanner();
   }
 
@@ -1864,7 +2221,10 @@
     $("btn-dismiss-banner").addEventListener("click", hideBanner);
     $("btn-refresh").addEventListener("click", () => {
       pollStatus();
-      if (state.journalMode === "arena" && state.selectedSlug) loadStrategyHistory(state.selectedSlug, null);
+      const markets = journalMarkets() || currentMarkets;
+      if (markets.needed) markets.refresh();
+      // Past runs are read again by themselves when they change; this frees or repeats a stuck read.
+      if (runsList.needed && (runsList.loading || runsList.error)) runsList.refresh();
     });
     $("btn-open-lab").addEventListener("click", () => switchView("lab"));
     $("btn-quick-benchmark").addEventListener("click", () => runBenchmarkAll(true));
@@ -1875,6 +2235,7 @@
       state.lastArenaRenderKey = "";
       $("overview-chart-title").textContent = "Profit Over Time";
       renderEquityChart($("overview-chart-wrap"), [], "No finished trades yet.");
+      renderCurrentChart();
       if (state.status) renderStatus(state.status);
     });
 
@@ -1935,10 +2296,14 @@
       });
     }
 
+    $("btn-current-run").addEventListener("click", () => {
+      openRun(null);
+      $("journal-run-title").focus({ preventScroll: true });
+    });
+    $("btn-more-runs").addEventListener("click", runsList.loadMore);
     $("btn-load-more").addEventListener("click", () => {
-      if (state.journalMode === "arena" && state.selectedSlug && state.journalNextCursor) {
-        loadStrategyHistory(state.selectedSlug, state.journalNextCursor);
-      }
+      const markets = journalMarkets();
+      if (markets) markets.loadMore();
     });
 
     $("inspector-preset").addEventListener("change", (e) => {
@@ -2011,7 +2376,9 @@
     loadRecordings();
     window.setInterval(renderMarketClock, 1000);
     window.setInterval(() => {
-      if (!document.hidden) pollStatus();
+      if (document.hidden) return;
+      for (const list of [currentMarkets, pastMarkets, runsList]) list.tick();
+      pollStatus();
     }, 2000);
   }
 

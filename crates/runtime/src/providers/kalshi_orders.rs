@@ -792,17 +792,35 @@ impl KalshiIocVenue {
     }
 }
 
+impl KalshiIocVenue {
+    fn run_async<F: std::future::Future + Send>(future: F) -> F::Output
+    where
+        F::Output: Send,
+    {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| crate::block_on(future))
+                    .join()
+                    .expect("kalshi venue task panicked")
+            })
+        } else {
+            crate::block_on(future)
+        }
+    }
+}
+
 impl Venue for KalshiIocVenue {
     fn is_exchange(&self) -> bool {
         true
     }
 
     fn submit(&mut self, order: &Order) -> Option<Fill> {
-        crate::block_on(self.submit_async(order))
+        Self::run_async(self.submit_async(order))
     }
 
     fn lookup(&mut self, client_order_id: &str) -> Option<(Order, Fill)> {
-        crate::block_on(self.lookup_async(client_order_id))
+        Self::run_async(self.lookup_async(client_order_id))
     }
 }
 
@@ -1775,5 +1793,22 @@ mod tests {
         assert!(encode_cursor_param("").is_none());
         assert!(encode_cursor_param("bad\ncursor").is_none());
         assert!(encode_cursor_param(&"x".repeat(513)).is_none());
+    }
+
+    #[test]
+    fn kalshi_ioc_venue_submits_from_async_tokio_task() {
+        let srv = MockServer::start(vec!["full"]);
+        let (mut venue, _vk) = make_venue(srv.base_url(), authorized_caps());
+        let order = test_order("async-task-order-1", Side::Yes, 1, "40");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let fill = rt.block_on(async move { venue.submit(&order) });
+        assert!(
+            matches!(fill, Some(Fill::Full { quantity: 1, .. })),
+            "expected fill from async task, got {fill:?}"
+        );
+        assert_eq!(srv.state.recorded_posts.lock().unwrap().len(), 1);
     }
 }

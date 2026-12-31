@@ -171,10 +171,10 @@ impl From<&FrameValue> for WireValue {
             source: source_to_str(v.source).into(),
             field: v.field.into(),
             side: v.side.map(|s| side_to_str(s).into()),
-            market: v.market.clone(),
+            market: v.market.as_deref().map(Into::into),
             value: v.value.map(|d| d.to_string()),
             quantity: v.quantity.map(|d| d.to_string()),
-            identity: v.identity.clone(),
+            identity: v.identity.to_string(),
         }
     }
 }
@@ -190,10 +190,10 @@ impl TryFrom<WireValue> for FrameValue {
                 None => None,
                 Some(s) => Some(str_to_side(s)?),
             },
-            market: w.market,
+            market: w.market.map(Into::into),
             value: parse_decimal_opt(w.value.as_deref())?,
             quantity: parse_decimal_opt(w.quantity.as_deref())?,
-            identity: w.identity,
+            identity: w.identity.into(),
         })
     }
 }
@@ -393,6 +393,7 @@ impl RecordedFrame {
             now_utc: self.now_utc,
             deferred: false,
             open: self.open,
+            outage: None,
             heard_utc: self.heard_utc,
             epochs: self.epochs,
             lost: self.lost,
@@ -471,7 +472,7 @@ struct RecorderCounters {
 pub struct TickRecorder {
     config: RecorderConfig,
     counters: Arc<RecorderCounters>,
-    sender: Mutex<Option<SyncSender<Frame>>>,
+    sender: Mutex<Option<SyncSender<Arc<Frame>>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -588,10 +589,28 @@ struct SegmentWriter {
     failed_utc: Option<i64>,
 }
 
+/// Counts compressed bytes written to the underlying file without per-frame `fstat` syscalls.
+struct CountingWriter {
+    file: File,
+    bytes: u64,
+}
+
+impl Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.file.write(buf)?;
+        self.bytes = self.bytes.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
 /// The segment being written. It starts from nothing, so it reads without any other.
 struct Segment {
     path: PathBuf,
-    writer: GzEncoder<File>,
+    writer: GzEncoder<CountingWriter>,
     encoder: Encoder,
     /// Compressed bytes on disk.
     bytes: u64,
@@ -646,7 +665,7 @@ impl SegmentWriter {
             .open(&path)?;
         Ok(Segment {
             path,
-            writer: GzEncoder::new(file, Compression::default()),
+            writer: GzEncoder::new(CountingWriter { file, bytes: 0 }, Compression::default()),
             encoder: Encoder::default(),
             bytes: 0,
             flushed_utc: now_utc,
@@ -654,7 +673,7 @@ impl SegmentWriter {
         })
     }
 
-    fn write_frame(&mut self, frame: Frame) {
+    fn write_frame(&mut self, frame: &Frame) {
         if frame.deferred {
             return;
         }
@@ -698,7 +717,16 @@ impl SegmentWriter {
     /// Counts what a write did. After a failed one the segment ends there, and the next frame
     /// starts a new one: later lines would build on a line that is not on disk.
     fn count(&self, segment: &mut Segment, written: std::io::Result<()>) -> bool {
-        let bytes = segment.writer.get_ref().metadata().map_or(0, |m| m.len());
+        let bytes = if written.is_ok() {
+            segment.writer.get_ref().bytes
+        } else {
+            segment
+                .writer
+                .get_ref()
+                .file
+                .metadata()
+                .map_or(segment.writer.get_ref().bytes, |m| m.len())
+        };
         self.counters
             .bytes_written
             .fetch_add(bytes.saturating_sub(segment.bytes), Ordering::Relaxed);
@@ -725,9 +753,9 @@ impl SegmentWriter {
 }
 
 impl Segment {
-    fn write(&mut self, frame: Frame) -> std::io::Result<()> {
-        let line = (self.encoder.line(frame)).map_err(std::io::Error::other)?;
-        self.writer.write_all(&line)
+    fn write(&mut self, frame: &Frame) -> std::io::Result<()> {
+        let line = self.encoder.line(frame).map_err(std::io::Error::other)?;
+        self.writer.write_all(line)
     }
 }
 
@@ -740,7 +768,7 @@ impl TickRecorder {
             )
         })?;
         let counters = Arc::new(RecorderCounters::default());
-        let (tx, rx) = mpsc::sync_channel::<Frame>(config.queue_capacity.max(1));
+        let (tx, rx) = mpsc::sync_channel::<Arc<Frame>>(config.queue_capacity.max(1));
         let worker_cfg = config.clone();
         let worker_counters = counters.clone();
         let handle = thread::Builder::new()
@@ -748,7 +776,7 @@ impl TickRecorder {
             .spawn(move || {
                 let mut writer = SegmentWriter::new(worker_cfg, worker_counters);
                 while let Ok(frame) = rx.recv() {
-                    writer.write_frame(frame);
+                    writer.write_frame(&frame);
                 }
                 writer.close();
             })
@@ -766,12 +794,12 @@ impl TickRecorder {
     /// Never blocks live quote ingestion; counts dropped frames if the writer queue fills.
     pub fn frame_sink(self: &Arc<Self>) -> FrameSink {
         let recorder = self.clone();
-        Arc::new(move |frame: &Frame| {
+        Arc::new(move |frame: &Arc<Frame>| {
             recorder.record(frame);
         })
     }
 
-    pub fn record(&self, frame: &Frame) {
+    pub fn record(&self, frame: &Arc<Frame>) {
         if frame.deferred {
             return;
         }
@@ -782,7 +810,7 @@ impl TickRecorder {
         let Some(tx) = guard.as_ref() else {
             return;
         };
-        match tx.try_send(frame.clone_payload()) {
+        match tx.try_send(frame.clone()) {
             Ok(()) => {}
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
                 self.counters.frames_dropped.fetch_add(1, Ordering::Relaxed);
@@ -1257,7 +1285,7 @@ mod tests {
         let dir = parent.path().join("recordings");
         let (mut writer, counters) = segment_writer(&dir);
         let mut write = |now_utc| {
-            writer.write_frame(Frame {
+            writer.write_frame(&Frame {
                 now_utc,
                 ..Default::default()
             });
@@ -1286,14 +1314,14 @@ mod tests {
             )
         };
         let write = |writer: &mut SegmentWriter, now_utc| {
-            writer.write_frame(Frame {
+            writer.write_frame(&Frame {
                 now_utc,
                 ..Default::default()
             });
         };
         let break_disk = |writer: &mut SegmentWriter| {
             let segment = writer.active.as_mut().unwrap();
-            *segment.writer.get_mut() = File::open(&segment.path).unwrap();
+            segment.writer.get_mut().file = File::open(&segment.path).unwrap();
         };
 
         // Flushed at 1000, so only the reads after it are lost.
@@ -1327,6 +1355,61 @@ mod tests {
     }
 
     #[test]
+    fn segment_writer_enforces_size_caps_after_restart_and_failed_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_writer = |max_segment_bytes, max_total_bytes| {
+            let counters = Arc::new(RecorderCounters::default());
+            let config = RecorderConfig {
+                dir: dir.path().to_path_buf(),
+                max_segment_bytes,
+                max_total_bytes,
+                max_age: Duration::from_secs(3600),
+                queue_capacity: 16,
+            };
+            (SegmentWriter::new(config, counters.clone()), counters)
+        };
+        let (mut writer, counters) = make_writer(256, 768);
+        for i in 0..40_i64 {
+            writer.write_frame(&Frame {
+                now_utc: 1_700_000_000_000 + i * 2_000,
+                read_utc: 1_700_000_000_000 + i * 2_000,
+                ..Default::default()
+            });
+        }
+        // Before any failed write, `CountingWriter` must have counted compressed bytes and rotated
+        // at least one segment under `max_segment_bytes = 256`.
+        assert!(
+            counters.bytes_written.load(Ordering::Relaxed) > 0,
+            "CountingWriter must count bytes on normal writes"
+        );
+        assert!(
+            list_segment_files(dir.path()).len() >= 2,
+            "CountingWriter must trigger segment rotation at max_segment_bytes"
+        );
+        // Simulate a failed write on the active segment and confirm empty/failed tracking holds.
+        if let Some(mut seg) = writer.active.take() {
+            assert!(!writer.count(&mut seg, Err(std::io::Error::other("disk full"))));
+        }
+        writer.close();
+        // Restarting a fresh SegmentWriter on the same directory must enforce `max_total_bytes`.
+        let (mut restarted, _) = make_writer(256, 512);
+        restarted.write_frame(&Frame {
+            now_utc: 1_700_000_200_000,
+            read_utc: 1_700_000_200_000,
+            ..Default::default()
+        });
+        restarted.close();
+        let total_on_disk: u64 = list_segment_files(dir.path())
+            .into_iter()
+            .map(|p| fs::metadata(p).map_or(0, |m| m.len()))
+            .sum();
+        assert!(
+            total_on_disk <= 512,
+            "restarted SegmentWriter exceeded max_total_bytes: {total_on_disk} > 512"
+        );
+    }
+
+    #[test]
     fn recorded_frame_roundtrips_exact_decimals_and_events() {
         let original = Frame {
             series: Default::default(),
@@ -1334,6 +1417,7 @@ mod tests {
             now_utc: 1_700_000_000_120,
             deferred: false,
             open: [true, true, false, true],
+            outage: None,
             heard_utc: [
                 Some(1_700_000_000_100),
                 Some(1_700_000_000_110),
@@ -1465,12 +1549,12 @@ mod tests {
                         market: Some("KXBTC15M-PRUNE".into()),
                         value: Some(Decimal::parse("42").unwrap()),
                         quantity: Some(Decimal::parse("10").unwrap()),
-                        identity: format!("tick-{i}"),
+                        identity: format!("tick-{i}").into(),
                     }],
                 )],
                 ..Default::default()
             };
-            recorder.record(&frame);
+            recorder.record(&Arc::new(frame));
         }
 
         let stats = recorder.flush_and_stop();
@@ -1502,7 +1586,7 @@ mod tests {
                 market: Some(ticker.into()),
                 value: Some(Decimal::parse(price).unwrap()),
                 quantity: Some(Decimal::parse(quantity).unwrap()),
-                identity: format!("{price}-{quantity}"),
+                identity: format!("{price}-{quantity}").into(),
             })
             .into()
     }

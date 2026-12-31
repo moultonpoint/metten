@@ -14,7 +14,7 @@ const MAX_MARKET_TRADES: usize = 4_096;
 /// Bound distinct unknown informational metadata message names logged per connection.
 const MAX_IGNORED_METADATA_KINDS: usize = 32;
 #[derive(Deserialize)]
-struct Message<'a> {
+pub(super) struct Message<'a> {
     #[serde(rename = "type")]
     kind: &'a str,
     sid: Option<u64>,
@@ -174,8 +174,11 @@ impl Kalshi {
         }
         Ok(())
     }
-    pub fn stream(&self, bytes: &[u8], disabled: &[bool; 6]) -> Result<Option<Stream>, Failure> {
-        let message: Message<'_> = decode(bytes)?;
+    pub fn stream(
+        &self,
+        message: &Message<'_>,
+        disabled: &[bool; 6],
+    ) -> Result<Option<Stream>, Failure> {
         let stream = match Self::stream_kind(message.kind) {
             Some(stream) => Some(stream),
             None if !Self::is_control_kind(message.kind)
@@ -198,14 +201,15 @@ impl Kalshi {
         self.retired.values().any(|owned| *owned == stream)
     }
     pub fn retired_frame(&self, bytes: &[u8]) -> bool {
-        decode::<Message<'_>>(bytes).is_ok_and(|m| {
-            m.sid
-                .and_then(|sid| self.retired.get(&sid))
-                .is_some_and(|stream| match Self::stream_kind(m.kind) {
-                    Some(kind_stream) => kind_stream == *stream,
-                    None => *stream == Stream::Metadata && !Self::is_control_kind(m.kind),
-                })
-        })
+        !self.retired.is_empty()
+            && decode::<Message<'_>>(bytes).is_ok_and(|m| {
+                m.sid
+                    .and_then(|sid| self.retired.get(&sid))
+                    .is_some_and(|stream| match Self::stream_kind(m.kind) {
+                        Some(kind_stream) => kind_stream == *stream,
+                        None => *stream == Stream::Metadata && !Self::is_control_kind(m.kind),
+                    })
+            })
     }
     pub fn sid(&self, stream: Stream) -> Option<u32> {
         self.sids
@@ -236,13 +240,24 @@ impl Kalshi {
         self.books.clear();
     }
 
+    pub fn message(bytes: &[u8]) -> Result<Message<'_>, Failure> {
+        decode(bytes)
+    }
+    #[cfg(test)]
     pub fn decode(
         &mut self,
         bytes: &[u8],
         tickers: &[String],
+        emit: impl FnMut(Event) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        self.accept(Self::message(bytes)?, tickers, emit)
+    }
+    pub fn accept(
+        &mut self,
+        m: Message<'_>,
+        tickers: &[String],
         mut emit: impl FnMut(Event) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
-        let m: Message<'_> = decode(bytes)?;
         if m.kind == "unsubscribed" {
             m.seq.ok_or(Failure::Protocol)?;
             let sid = m.sid.ok_or(Failure::Protocol)?;
@@ -503,103 +518,162 @@ impl Kalshi {
             }
             return emit(Event::Heartbeat);
         }
+        if m.kind == "orderbook_delta" {
+            // Outer `Message` already passed `wire::decode` bounds; decode full `Payload` so all
+            // field type/duplicate checks match `main` identically.
+            let raw = m.msg.ok_or(Failure::Protocol)?.get();
+            let d: Payload<'_> = serde_json::from_str(raw).map_err(|_| Failure::Protocol)?;
+            let ticker = d.market_ticker.ok_or(Failure::Protocol)?;
+            identity(ticker)?;
+            if !tickers.iter().any(|t| t == ticker) {
+                return Ok(());
+            }
+            let Some(book) = self.books.get_mut(ticker) else {
+                return Ok(());
+            };
+            let levels = match d.side {
+                Some("yes") => &mut book.yes,
+                Some("no") => &mut book.no,
+                _ => return Err(Failure::Protocol),
+            };
+            let price = cents(d.price_dollars.ok_or(Failure::Protocol)?)?.millionths();
+            let delta = number(d.delta_fp.ok_or(Failure::Protocol)?)?.millionths();
+            let quantity = levels
+                .get(&price)
+                .copied()
+                .unwrap_or(0)
+                .checked_add(delta)
+                .ok_or(Failure::Protocol)?;
+            scaled(quantity)?;
+            if quantity < 0 {
+                return Err(Failure::Protocol);
+            }
+            if quantity == 0 {
+                levels.remove(&price);
+            } else {
+                if !levels.contains_key(&price) && levels.len() == 8192 {
+                    return Err(Failure::Capacity);
+                }
+                levels.insert(price, quantity);
+            }
+            let after_yes = book.yes.last_key_value().map(|(&p, &q)| (p, q));
+            let after_no = book.no.last_key_value().map(|(&p, &q)| (p, q));
+            let yes = after_yes.map(|(p, _)| p);
+            let no = after_no.map(|(p, _)| p);
+            let yes_qty = after_yes.map(|(_, q)| scaled(q)).transpose()?;
+            let no_qty = after_no.map(|(_, q)| scaled(q)).transpose()?;
+            let readings = vec![
+                Reading {
+                    field: "bid",
+                    side: Some(Side::Yes),
+                    value: yes.map(scaled).transpose()?,
+                },
+                Reading {
+                    field: "bid",
+                    side: Some(Side::No),
+                    value: no.map(scaled).transpose()?,
+                },
+                Reading {
+                    field: "buyable_ask",
+                    side: Some(Side::Yes),
+                    value: no.map(|n| scaled(100_000_000 - n)).transpose()?,
+                },
+                Reading {
+                    field: "buyable_ask",
+                    side: Some(Side::No),
+                    value: yes.map(|n| scaled(100_000_000 - n)).transpose()?,
+                },
+            ];
+            return emit(Event::Prices(Prices {
+                stream: Stream::Book,
+                market: Some(ticker.into()),
+                readings,
+                identity: format!("{}:{}", m.sid.unwrap(), m.seq.unwrap()),
+                time: d.ts_ms.map(|t| t.to_string()),
+                initialize: false,
+                details: Some(Details::Book {
+                    sending_ts_ms: m.sending_ts_ms,
+                    clock: d.clock,
+                    sid: m.sid.unwrap(),
+                    sequence: m.seq.unwrap(),
+                    quantities: [yes_qty, no_qty, no_qty, yes_qty],
+                }),
+            }));
+        }
         let p: Payload<'_> = decode(m.msg.ok_or(Failure::Protocol)?.get().as_bytes())?;
         match m.kind {
-            "orderbook_snapshot" | "orderbook_delta" => {
+            "orderbook_snapshot" => {
                 let ticker = p.market_ticker.ok_or(Failure::Protocol)?;
                 identity(ticker)?;
                 if !tickers.iter().any(|t| t == ticker) {
                     return Ok(());
                 }
-                if m.kind == "orderbook_snapshot" {
-                    if !self.books.contains_key(ticker) && self.books.len() == 2 {
-                        return Err(Failure::Capacity);
-                    }
-                    let charge = self.memory.reserve(BOOK_BYTES)?;
-                    let yes = p
-                        .yes_dollars_fp
-                        .map(levels)
-                        .transpose()?
-                        .unwrap_or_default();
-                    let no = p.no_dollars_fp.map(levels).transpose()?.unwrap_or_default();
-                    self.books.insert(
-                        ticker.into(),
-                        Book {
-                            yes,
-                            no,
-                            _charge: charge,
-                        },
-                    );
-                } else {
-                    let Some(book) = self.books.get_mut(ticker) else {
-                        return Ok(());
-                    };
-                    let levels = match p.side {
-                        Some("yes") => &mut book.yes,
-                        Some("no") => &mut book.no,
-                        _ => return Err(Failure::Protocol),
-                    };
-                    let price = cents(p.price_dollars.ok_or(Failure::Protocol)?)?.millionths();
-                    let delta = number(p.delta_fp.ok_or(Failure::Protocol)?)?.millionths();
-                    let quantity = levels
-                        .get(&price)
-                        .copied()
-                        .unwrap_or(0)
-                        .checked_add(delta)
-                        .ok_or(Failure::Protocol)?;
-                    scaled(quantity)?;
-                    if quantity < 0 {
-                        return Err(Failure::Protocol);
-                    }
-                    if quantity == 0 {
-                        levels.remove(&price);
-                    } else {
-                        if !levels.contains_key(&price) && levels.len() == 8192 {
-                            return Err(Failure::Capacity);
-                        }
-                        levels.insert(price, quantity);
-                    }
+                if !self.books.contains_key(ticker) && self.books.len() == 2 {
+                    return Err(Failure::Capacity);
                 }
+                let charge = self.memory.reserve(BOOK_BYTES)?;
+                let yes = p
+                    .yes_dollars_fp
+                    .map(levels)
+                    .transpose()?
+                    .unwrap_or_default();
+                let no = p.no_dollars_fp.map(levels).transpose()?.unwrap_or_default();
+                self.books.insert(
+                    ticker.into(),
+                    Book {
+                        yes,
+                        no,
+                        _charge: charge,
+                    },
+                );
                 let book = self.books.get(ticker).unwrap();
-                let yes = book.yes.last_key_value().map(|(p, _)| *p);
-                let no = book.no.last_key_value().map(|(p, _)| *p);
-                let values = [
-                    ("bid", Side::Yes, yes),
-                    ("bid", Side::No, no),
-                    ("buyable_ask", Side::Yes, no.map(|n| 100_000_000 - n)),
-                    ("buyable_ask", Side::No, yes.map(|n| 100_000_000 - n)),
+                let yes = book.yes.last_key_value().map(|(&p, _)| p);
+                let no = book.no.last_key_value().map(|(&p, _)| p);
+                let yes_qty = book
+                    .yes
+                    .last_key_value()
+                    .map(|(_, &q)| scaled(q))
+                    .transpose()?;
+                let no_qty = book
+                    .no
+                    .last_key_value()
+                    .map(|(_, &q)| scaled(q))
+                    .transpose()?;
+                let readings = vec![
+                    Reading {
+                        field: "bid",
+                        side: Some(Side::Yes),
+                        value: yes.map(scaled).transpose()?,
+                    },
+                    Reading {
+                        field: "bid",
+                        side: Some(Side::No),
+                        value: no.map(scaled).transpose()?,
+                    },
+                    Reading {
+                        field: "buyable_ask",
+                        side: Some(Side::Yes),
+                        value: no.map(|n| scaled(100_000_000 - n)).transpose()?,
+                    },
+                    Reading {
+                        field: "buyable_ask",
+                        side: Some(Side::No),
+                        value: yes.map(|n| scaled(100_000_000 - n)).transpose()?,
+                    },
                 ];
-                let mut readings = Vec::with_capacity(4);
-                for (field, side, value) in values {
-                    readings.push(Reading {
-                        field,
-                        side: Some(side),
-                        value: value.map(scaled).transpose()?,
-                    });
-                }
                 emit(Event::Prices(Prices {
                     stream: Stream::Book,
                     market: Some(ticker.into()),
                     readings,
                     identity: format!("{}:{}", m.sid.unwrap(), m.seq.unwrap()),
                     time: p.ts_ms.map(|t| t.to_string()),
-                    initialize: m.kind == "orderbook_snapshot",
+                    initialize: true,
                     details: Some(Details::Book {
                         sending_ts_ms: m.sending_ts_ms,
                         clock: p.clock,
                         sid: m.sid.unwrap(),
                         sequence: m.seq.unwrap(),
-                        quantities: [
-                            book.yes.last_key_value().map(|(_, q)| *q),
-                            book.no.last_key_value().map(|(_, q)| *q),
-                            book.no.last_key_value().map(|(_, q)| *q),
-                            book.yes.last_key_value().map(|(_, q)| *q),
-                        ]
-                        .map(|q| q.map(scaled).transpose())
-                        .into_iter()
-                        .collect::<Result<Vec<_>, _>>()?
-                        .try_into()
-                        .map_err(|_| Failure::Protocol)?,
+                        quantities: [yes_qty, no_qty, no_qty, yes_qty],
                     }),
                 }))
             }
@@ -800,7 +874,7 @@ mod tests {
         }
         assert_eq!(
             adapter.stream(
-                br#"{"type":"milestone_updated","sid":1,"seq":3}"#,
+                &Kalshi::message(br#"{"type":"milestone_updated","sid":1,"seq":3}"#).unwrap(),
                 &[false; 6]
             ),
             Ok(Some(Stream::Metadata))
@@ -993,7 +1067,9 @@ mod tests {
         // Unknown informational frame on active metadata subscription keeps sequence and emits Heartbeat.
         assert_eq!(
             adapter.stream(
-                br#"{"type":"event_future_notice","sid":1,"seq":1,"msg":{"event_ticker":"E1"}}"#,
+                &Kalshi::message(
+                br#"{"type":"event_future_notice","sid":1,"seq":1,"msg":{"event_ticker":"E1"}}"#)
+                .unwrap(),
                 &[false; 6]
             ),
             Ok(Some(Stream::Metadata))
@@ -1101,5 +1177,157 @@ mod tests {
             adapter.decode(conflict.as_bytes(), &tickers, |_| Ok(())),
             Err(Failure::Protocol)
         );
+    }
+
+    #[test]
+    fn quiet_orderbook_delta_preserves_depth_and_detects_hidden_sequence_gap() {
+        let mut adapter = Kalshi::new(Memory::default(), <&MarketSeries>::default().asset);
+        let tickers = vec!["KXBTC15M-M".into()];
+        adapter
+            .decode(
+                br#"{"type":"subscribed","msg":{"sid":1,"channel":"orderbook_delta"}}"#,
+                &tickers,
+                |_| Ok(()),
+            )
+            .unwrap();
+        let mut saw_snapshot = false;
+        adapter
+            .decode(
+                br#"{"type":"orderbook_snapshot","sid":1,"seq":1,"msg":{"market_ticker":"KXBTC15M-M","yes_dollars_fp":[["0.35","10"],["0.40","5"]],"no_dollars_fp":[["0.55","8"],["0.58","4"]]}}"#,
+                &tickers,
+                |event| {
+                    saw_snapshot = matches!(event, Event::Prices(p) if p.initialize);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(saw_snapshot);
+
+        // Quiet deltas below top-of-book keep top-of-book unchanged while updating deeper levels.
+        let mut quiet_seqs = Vec::new();
+        for (seq, side, price, delta) in [
+            (2, "yes", "0.35", "7"),
+            (3, "no", "0.55", "3"),
+            (4, "yes", "0.30", "12"),
+        ] {
+            let msg = format!(
+                r#"{{"type":"orderbook_delta","sid":1,"seq":{seq},"sending_ts_ms":1000,"msg":{{"market_ticker":"KXBTC15M-M","side":"{side}","price_dollars":"{price}","delta_fp":"{delta}","clock":{seq}}}}}"#
+            );
+            adapter
+                .decode(msg.as_bytes(), &tickers, |event| {
+                    match event {
+                        Event::Prices(p) => {
+                            assert_eq!(p.market.as_deref(), Some("KXBTC15M-M"));
+                            assert_eq!(
+                                p.readings[0].value.map(|v| v.millionths()),
+                                Some(40_000_000)
+                            );
+                            assert_eq!(
+                                p.readings[1].value.map(|v| v.millionths()),
+                                Some(58_000_000)
+                            );
+                            let Some(Details::Book {
+                                clock,
+                                sequence,
+                                quantities,
+                                ..
+                            }) = p.details
+                            else {
+                                panic!("expected Book details");
+                            };
+                            assert_eq!(quantities[0].map(|v| v.millionths()), Some(5_000_000));
+                            assert_eq!(quantities[1].map(|v| v.millionths()), Some(4_000_000));
+                            assert_eq!(clock, Some(seq));
+                            quiet_seqs.push(sequence);
+                        }
+                        _ => panic!("expected Prices for below-top delta seq {seq}"),
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(quiet_seqs, vec![2, 3, 4]);
+
+        // Removing the top yes bid exposes the updated 0.35 level with quantity 17 (10 + 7).
+        let mut new_yes_bid = None;
+        let mut new_yes_qty = None;
+        adapter
+            .decode(
+                br#"{"type":"orderbook_delta","sid":1,"seq":5,"msg":{"market_ticker":"KXBTC15M-M","side":"yes","price_dollars":"0.40","delta_fp":"-5"}}"#,
+                &tickers,
+                |event| {
+                    if let Event::Prices(p) = event {
+                        new_yes_bid = p.readings[0].value.map(|v| v.millionths());
+                        if let Some(Details::Book { quantities, .. }) = p.details {
+                            new_yes_qty = quantities[0].map(|v| v.millionths());
+                        }
+                    } else {
+                        panic!("expected Prices when top-of-book changed");
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(new_yes_bid, Some(35_000_000));
+        assert_eq!(new_yes_qty, Some(17_000_000));
+
+        // Invalid quiet delta (negative quantity) still fails closed.
+        assert_eq!(
+            adapter.decode(
+                br#"{"type":"orderbook_delta","sid":1,"seq":6,"msg":{"market_ticker":"KXBTC15M-M","side":"yes","price_dollars":"0.30","delta_fp":"-99"}}"#,
+                &tickers,
+                |_| Ok(()),
+            ),
+            Err(Failure::Protocol)
+        );
+
+        // Missing sequence number hidden in a run of quiet deltas (seq 7 skipped -> seq 8) triggers Gap.
+        let mut saw_gap = false;
+        adapter
+            .decode(
+                br#"{"type":"orderbook_delta","sid":1,"seq":8,"msg":{"market_ticker":"KXBTC15M-M","side":"yes","price_dollars":"0.30","delta_fp":"1"}}"#,
+                &tickers,
+                |event| {
+                    saw_gap = matches!(event, Event::Gap(Stream::Book, 1));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(
+            saw_gap,
+            "sequence gap inside quiet deltas must emit Event::Gap"
+        );
+    }
+
+    #[test]
+    fn malformed_fields_in_orderbook_delta_still_fail_closed() {
+        let tickers = vec!["KXBTC15M-M".into()];
+        let malformed = [
+            r#"{"type":"orderbook_delta","sid":1,"seq":2,"msg":{"market_ticker":"KXBTC15M-M","side":"yes","price_dollars":"0.35","delta_fp":"1","trade_id":7}}"#,
+            r#"{"type":"orderbook_delta","sid":1,"seq":2,"msg":{"market_ticker":"KXBTC15M-M","side":"yes","price_dollars":"0.35","delta_fp":"1","is_block_trade":"no"}}"#,
+            r#"{"type":"orderbook_delta","sid":1,"seq":2,"msg":{"market_ticker":"KXBTC15M-M","side":"yes","price_dollars":"0.35","delta_fp":"1","trade_id":"a","trade_id":"b"}}"#,
+        ];
+        for bad in malformed {
+            let mut adapter = Kalshi::new(Memory::default(), <&MarketSeries>::default().asset);
+            adapter
+                .decode(
+                    br#"{"type":"subscribed","msg":{"sid":1,"channel":"orderbook_delta"}}"#,
+                    &tickers,
+                    |_| Ok(()),
+                )
+                .unwrap();
+            adapter
+                .decode(
+                    br#"{"type":"orderbook_snapshot","sid":1,"seq":1,"msg":{"market_ticker":"KXBTC15M-M","yes_dollars_fp":[["0.35","10"],["0.40","5"]],"no_dollars_fp":[["0.55","8"],["0.58","4"]]}}"#,
+                    &tickers,
+                    |_| Ok(()),
+                )
+                .unwrap();
+            assert_eq!(
+                adapter.decode(bad.as_bytes(), &tickers, |_| Ok(())),
+                Err(Failure::Protocol),
+                "malformed orderbook_delta must fail closed: {bad}"
+            );
+        }
     }
 }

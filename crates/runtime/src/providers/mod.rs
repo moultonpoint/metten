@@ -9,7 +9,7 @@ pub mod memory;
 pub mod signing;
 mod source;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 pub mod transport;
 #[cfg(test)]
 pub use source::PAPER_BOOK_CHANGES;
@@ -317,30 +317,44 @@ impl Drop for WorkerLifetime {
         self.0.send_replace(true);
     }
 }
+/// Each provider's current fence. A `Revocation` shares it, so it always stops the tasks running now.
+type Fences = Arc<std::sync::Mutex<[Fence; 3]>>;
+fn lock_fences(fences: &Fences) -> std::sync::MutexGuard<'_, [Fence; 3]> {
+    fences
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 pub struct Coordinator {
-    fences: [Fence; 3],
+    fences: Fences,
     stop: watch::Sender<bool>,
     provider_stop: [watch::Sender<bool>; 3],
     tasks: Vec<(Provider, JoinHandle<()>)>,
     worker: Option<std::thread::JoinHandle<()>>,
     stopping: bool,
+    #[cfg(test)]
+    pub(super) test_intake_capacity: Option<usize>,
 }
 impl Default for Coordinator {
     fn default() -> Self {
         Self::new()
     }
 }
+/// Stops a coordinator's providers and worker without waiting for its owner. It stays valid when a
+/// provider or the whole coordinator is started again.
 #[derive(Clone)]
 pub struct Revocation {
-    fences: [Fence; 3],
+    fences: Fences,
     stop: watch::Sender<bool>,
 }
 impl Revocation {
     pub fn revoke(&self) {
-        self.stop.send_replace(true);
-        for fence in &self.fences {
+        // Under the lock that replaces a fence, so none is replaced between the two signals. Fences
+        // first: a provider task woken by `stop` alone would log that its source worker died.
+        let fences = lock_fences(&self.fences);
+        for fence in fences.iter() {
             fence.revoke();
         }
+        self.stop.send_replace(true);
     }
 }
 impl Coordinator {
@@ -359,16 +373,20 @@ impl Coordinator {
     pub fn new() -> Self {
         let (stop, _) = watch::channel(false);
         Self {
-            fences: std::array::from_fn(|_| Fence::with_worker_stop(stop.clone())),
+            fences: Arc::new(std::sync::Mutex::new(std::array::from_fn(|_| {
+                Fence::with_worker_stop(stop.clone())
+            }))),
             stop,
             provider_stop: std::array::from_fn(|_| watch::channel(false).0),
             tasks: Vec::new(),
             worker: None,
             stopping: false,
+            #[cfg(test)]
+            test_intake_capacity: None,
         }
     }
     pub fn fence(&self, provider: Provider) -> Fence {
-        self.fences[provider.index()].clone()
+        lock_fences(&self.fences)[provider.index()].clone()
     }
     pub fn cancellation(&self, provider: Provider) -> watch::Receiver<bool> {
         self.provider_stop[provider.index()].subscribe()
@@ -433,7 +451,7 @@ impl Coordinator {
         provider: Provider,
         deadline: Instant,
     ) -> Result<(), Failure> {
-        self.fences[provider.index()].revoke();
+        self.fence(provider).revoke();
         self.provider_stop[provider.index()].send_replace(true);
         if let Some(index) = self.tasks.iter().position(|(owned, _)| *owned == provider) {
             if tokio::time::timeout_at(deadline, &mut self.tasks[index].1)
@@ -449,10 +467,7 @@ impl Coordinator {
     }
     pub fn revoke(&mut self) {
         self.stopping = true;
-        for fence in &self.fences {
-            fence.revoke();
-        }
-        self.stop.send_replace(true);
+        self.revocation().revoke();
         for stop in &self.provider_stop {
             stop.send_replace(true);
         }
@@ -493,6 +508,7 @@ impl Coordinator {
         Ok(())
     }
     pub fn recover_provider(&mut self, provider: Provider, quitting: bool) -> Result<(), Failure> {
+        let mut fences = lock_fences(&self.fences);
         if quitting
             || self.stopping
             || *self.stop.borrow()
@@ -500,7 +516,8 @@ impl Coordinator {
         {
             return Err(Failure::StillStopping);
         }
-        self.fences[provider.index()] = Fence::with_worker_stop(self.stop.clone());
+        fences[provider.index()] = Fence::with_worker_stop(self.stop.clone());
+        drop(fences);
         self.provider_stop[provider.index()] = watch::channel(false).0;
         Ok(())
     }
@@ -512,8 +529,10 @@ impl Coordinator {
         if !self.tasks.is_empty() || self.worker.is_some() {
             return Err(Failure::StillStopping);
         }
-        self.fences = std::array::from_fn(|_| Fence::with_worker_stop(self.stop.clone()));
+        let mut fences = lock_fences(&self.fences);
+        *fences = std::array::from_fn(|_| Fence::with_worker_stop(self.stop.clone()));
         self.stop.send_replace(false);
+        drop(fences);
         self.provider_stop = std::array::from_fn(|_| watch::channel(false).0);
         self.stopping = false;
         Ok(())
@@ -538,6 +557,10 @@ impl Default for IntakeWake {
     }
 }
 impl IntakeWake {
+    /// Whether it wakes the calling thread: only the thread that made it can wait on it.
+    pub(super) fn wakes_caller(&self) -> bool {
+        self.worker.id() == std::thread::current().id()
+    }
     pub(super) fn wait(&self, duration: Duration) {
         // A separate sticky flag survives other waits consuming the thread's park token.
         if !self.notified.swap(false, Ordering::Acquire) {

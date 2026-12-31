@@ -33,17 +33,17 @@ pub use crate::ledger::{StrategyDocSummary, StrategyEntry};
 /// protecting the shared hub and faster peers from unbounded memory growth or head-of-line stalls.
 pub const MAX_SUBSCRIBER_FRAMES: usize = 512;
 const HUB_HEARTBEAT: Duration = Duration::from_millis(250);
-const ARENA_STOP_FILE: &str = "stop-after-market";
 /// Present while the operator's Pause All is in force.
 const ARENA_PAUSE_FILE: &str = "arena-paused";
 
 /// Optional observer hook invoked once per non-deferred upstream frame (used by tick recording).
-pub type FrameSink = Arc<dyn Fn(&Frame) + Send + Sync>;
+pub type FrameSink = Arc<dyn Fn(&Arc<Frame>) + Send + Sync>;
 
 struct Subscriber {
     id: usize,
     active: bool,
-    queue: VecDeque<Frame>,
+    /// Frames are shared with the other subscribers and the recorder until one is read.
+    queue: VecDeque<Arc<Frame>>,
     overflowed: bool,
     wanted: Vec<Wanted>,
     wake: Arc<IntakeWake>,
@@ -52,7 +52,7 @@ struct Subscriber {
 struct HubState {
     next_id: usize,
     subscribers: Vec<Subscriber>,
-    latest: Option<Frame>,
+    latest: Option<Arc<Frame>>,
     reader: Option<Arc<PaperReader>>,
     frame_sink: Option<FrameSink>,
     /// Closed markets observed while recording (`(ticker, close_utc_ms)`) so `read_one_result`
@@ -64,6 +64,7 @@ struct HubState {
 /// Fans out a single upstream `Observe` source to multiple independent paper runners.
 pub struct FeedHub {
     upstream: Observe,
+    /// What the strategies read; with a frame sink the hub reads every stream.
     read_streams: [bool; 6],
     state: Mutex<HubState>,
     hub_wake: Arc<IntakeWake>,
@@ -153,7 +154,7 @@ impl FeedHub {
                 .state
                 .lock()
                 .ok()
-                .and_then(|s| s.latest.as_ref().map(Frame::clone_state_snapshot));
+                .and_then(|s| s.latest.as_ref().map(|f| f.clone_state_snapshot()));
             if cached.is_some() {
                 return cached;
             }
@@ -161,7 +162,8 @@ impl FeedHub {
         }
         let wanted = wanted.unwrap();
         let mut state = self.state.lock().ok()?;
-        let latest_snapshot = state.latest.as_ref().map(Frame::clone_state_snapshot);
+        let latest = state.latest.clone();
+        let snapshot = || latest.as_ref().map(|f| f.clone_state_snapshot());
         let sub = state.subscribers.iter_mut().find(|s| s.id == id)?;
         let wanted_changed = sub.wanted.as_slice() != wanted;
         if wanted_changed {
@@ -169,12 +171,17 @@ impl FeedHub {
             sub.wanted.extend_from_slice(wanted);
             std::task::Wake::wake_by_ref(&self.hub_wake);
         }
+        // The runner subscribes and reads first; then its playback thread waits. Waking the thread
+        // that subscribed left each new price to that thread's 250 ms heartbeat.
+        if !sub.wake.wakes_caller() {
+            sub.wake = Arc::new(IntakeWake::default());
+        }
         let wake = sub.wake.clone();
         if !sub.active {
             sub.active = true;
             sub.queue.clear();
             sub.overflowed = false;
-            if let Some(mut frame) = latest_snapshot {
+            if let Some(mut frame) = snapshot() {
                 frame.wake = Some(wake);
                 return Some(frame);
             }
@@ -183,26 +190,28 @@ impl FeedHub {
             frame.wake = Some(wake);
             return Some(frame);
         }
-        if let Some(mut frame) = sub.queue.pop_front() {
-            if sub.overflowed {
-                frame.lost = [true; 6];
-                sub.overflowed = false;
-            }
-            frame.wake = Some(wake.clone());
+        if let Some(frame) = sub.queue.pop_front() {
+            let overflowed = std::mem::take(&mut sub.overflowed);
             if !sub.queue.is_empty() {
                 std::task::Wake::wake_by_ref(&wake);
             }
+            drop(state);
+            let mut frame = frame.clone_payload();
+            if overflowed {
+                frame.lost = [true; 6];
+            }
+            frame.wake = Some(wake);
             return Some(frame);
         }
         if sub.overflowed {
             sub.overflowed = false;
-            if let Some(mut frame) = latest_snapshot {
+            if let Some(mut frame) = snapshot() {
                 frame.lost = [true; 6];
                 frame.wake = Some(wake);
                 return Some(frame);
             }
         }
-        latest_snapshot.map(|mut frame| {
+        snapshot().map(|mut frame| {
             frame.wake = Some(wake);
             frame
         })
@@ -212,17 +221,17 @@ impl FeedHub {
         let mut wake: Option<Arc<IntakeWake>> = None;
         while !self.stop.load(Ordering::SeqCst) {
             let merged_wanted = self.collect_wanted();
-            if let Some(frame) = (self.upstream)(Some(&merged_wanted)) {
-                if let Some(ref w) = frame.wake {
-                    wake = Some(w.clone());
+            if let Some(mut frame) = (self.upstream)(Some(&merged_wanted)) {
+                if let Some(w) = frame.wake.take() {
+                    wake = Some(w);
                 }
-                if let Some(ref reader) = frame.reader {
-                    reader.reads(self.read_streams);
-                }
-                let payload = frame.clone_payload();
+                // The payload carries no claim on the source owner's memory or subscription.
+                let (reader, charge) = (frame.reader.take(), frame.charge.take());
+                let payload = Arc::new(frame);
                 let sink = {
                     let mut state = self.state.lock().unwrap();
-                    if let Some(reader) = frame.reader {
+                    if let Some(reader) = reader {
+                        reader.shared(self.read_streams, state.frame_sink.is_some());
                         state.reader = Some(reader);
                     }
                     if !payload.deferred {
@@ -257,7 +266,7 @@ impl FeedHub {
                                 });
                             }
                         }
-                        state.latest = Some(payload.clone_payload());
+                        state.latest = Some(payload.clone());
                         for sub in &mut state.subscribers {
                             if !sub.active {
                                 continue;
@@ -281,12 +290,12 @@ impl FeedHub {
                                     && !back.lost.iter().any(|&l| l)
                             });
                             if is_quiet_confirm && tail_is_quiet_confirm {
-                                *sub.queue.back_mut().unwrap() = payload.clone_payload();
+                                *sub.queue.back_mut().unwrap() = payload.clone();
                             } else if sub.queue.len() >= MAX_SUBSCRIBER_FRAMES {
                                 sub.queue.clear();
                                 sub.overflowed = true;
                             } else {
-                                sub.queue.push_back(payload.clone_payload());
+                                sub.queue.push_back(payload.clone());
                             }
                             std::task::Wake::wake_by_ref(&sub.wake);
                         }
@@ -298,6 +307,7 @@ impl FeedHub {
                 {
                     sink(&payload);
                 }
+                drop(charge);
             }
             if self.stop.load(Ordering::SeqCst) {
                 break;
@@ -436,6 +446,8 @@ pub struct StrategyScore {
     pub name: String,
     pub strategy_file: String,
     pub mode: &'static str,
+    /// The run every figure here belongs to; the page reads past runs again when it changes.
+    pub run_id: Option<String>,
     pub control_state: String,
     pub cash_usd: String,
     pub starting_balance_usd: String,
@@ -475,6 +487,18 @@ pub struct ArenaScorecard {
     pub strategies: Vec<StrategyScore>,
 }
 
+impl ArenaScorecard {
+    /// Whether the arena ends with an error: some strategy failed, and none came to a clean end.
+    /// One that left a holding open does not hide another's failure.
+    pub fn failed(&self) -> bool {
+        self.strategies.iter().any(|s| s.error.is_some())
+            && self
+                .strategies
+                .iter()
+                .all(|s| s.error.is_some() || s.unsettled_markets > 0)
+    }
+}
+
 pub fn score_from_parts(
     entry: &StrategyEntry,
     run: Option<&RunSummary>,
@@ -487,6 +511,7 @@ pub fn score_from_parts(
         name: entry.name.clone(),
         strategy_file: entry.path.display().to_string(),
         mode: "paper",
+        run_id: run.map(|run| run.run_id.clone()),
         control_state: m.control_state,
         cash_usd: ledger::format_usd_1e8(m.cash),
         starting_balance_usd: ledger::format_usd_1e8(m.starting_balance),
@@ -547,6 +572,7 @@ pub struct ArenaControl {
     errors: Mutex<Vec<Option<String>>>,
     stop_signal: Arc<AtomicBool>,
     source_snapshot: Option<Arc<dyn Fn() -> Value + Send + Sync>>,
+    workspace: PathBuf,
     pause_file: PathBuf,
     /// One Pause or Resume at a time, so the saved pause always matches the last one.
     pause_order: Mutex<()>,
@@ -620,6 +646,7 @@ impl ArenaControl {
             errors: Mutex::new(vec![None; count]),
             stop_signal,
             source_snapshot,
+            workspace: workspace.to_owned(),
             pause_file,
             pause_order: Mutex::new(()),
         };
@@ -729,6 +756,8 @@ impl ArenaControl {
     }
 
     pub fn stop_all(&self) {
+        // First, so that whoever sees the stop accepted can rely on it after a crash.
+        paper::save_stop(&self.workspace);
         self.stop_signal.store(true, Ordering::SeqCst);
         for engine in &self.engines {
             if let Ok(Some(run)) = engine.paper_latest()
@@ -843,12 +872,7 @@ fn run_arena_inner(
     on_ready: Option<Box<dyn FnOnce(Arc<ArenaControl>) + Send>>,
 ) -> Result<ArenaScorecard, String> {
     let _lock = WorkspaceLock::acquire(workspace)?;
-    let stop_file = workspace.join(ARENA_STOP_FILE);
-    if let Err(e) = std::fs::remove_file(&stop_file)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(format!("cannot remove {}: {e}", stop_file.display()));
-    }
+    let finishing = paper::begin(workspace)?;
 
     // Open each strategy's isolated SQLite workspace up front so any storage failure aborts cleanly.
     let mut engines = Vec::with_capacity(entries.len());
@@ -857,6 +881,7 @@ fn run_arena_inner(
         let dir = workspace.join("arena").join(&entry.slug);
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("cannot create arena folder {}: {e}", dir.display()))?;
+        paper::remove_stop(&dir)?;
         let engine = Arc::new(Engine::open(dir.join("session.sqlite"))?);
         engines.push(engine);
         workspaces.push(dir);
@@ -882,7 +907,7 @@ fn run_arena_inner(
     // One hub per series: its frames reach only the strategies trading that series.
     let mut hubs = BTreeMap::new();
     for series in series_of(&entries) {
-        let mut union_streams = [frame_sink.is_some(); 6];
+        let mut union_streams = [false; 6];
         for entry in entries.iter().filter(|e| e.series == series) {
             for (read, needed) in union_streams.iter_mut().zip(entry.streams) {
                 *read |= needed;
@@ -892,21 +917,18 @@ fn run_arena_inner(
         hubs.insert(series.ticker, hub);
     }
 
-    // Watch the root stop file so `touch <workspace>/stop-after-market` stops all arena runners.
+    // Watch the root stop file so `touch <workspace>/stop-after-market` stops all arena runners,
+    // and leave it for a stop signal. When finishing an earlier stop it is there from the start.
     let watcher_stop = stop_signal.clone();
     let watcher_done = Arc::new(AtomicBool::new(false));
     let watcher_done_flag = watcher_done.clone();
-    let root_stop_file = stop_file.clone();
+    let root = workspace.to_owned();
     let watcher = thread::Builder::new()
         .name("metten-arena-stop-watch".into())
         .spawn(move || {
-            while !watcher_done_flag.load(Ordering::SeqCst) {
-                if root_stop_file.exists() {
-                    watcher_stop.store(true, Ordering::SeqCst);
-                    break;
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
+            watch_stop(&root, finishing, &watcher_stop, &watcher_done_flag, || {
+                thread::sleep(Duration::from_millis(50))
+            })
         })
         .expect("failed to spawn arena stop watcher");
 
@@ -932,11 +954,12 @@ fn run_arena_inner(
                 let paper_state = Mutex::new(native);
                 let engine_res = Ok(engine.clone());
                 let files = [entry.path.clone(), settings];
-                let outcome = paper::paper_run_with_stop(
+                let outcome = paper::run_or_finish(
                     &strategy_workspace,
                     &engine_res,
                     &files,
                     &stop,
+                    finishing,
                     &mut |series, source| match &reconnect {
                         Some(cb) => cb(series, source),
                         None => Ok(()),
@@ -977,6 +1000,34 @@ fn run_arena_inner(
         let _ = std::fs::rename(&tmp_path, &scorecard_path);
     }
     Ok(scorecard)
+}
+
+/// Until the strategies have ended (`done`): turns the root stop file into the stop signal, and a
+/// stop signal into the stop file, calling `wait` between two looks. The last look for a signal
+/// comes after that end, so none is missed however fast the strategies stop (issue #182).
+fn watch_stop(
+    root: &Path,
+    finishing: bool,
+    stop: &AtomicBool,
+    done: &AtomicBool,
+    mut wait: impl FnMut(),
+) {
+    loop {
+        // Read before the signal: an end seen here leaves no signal of this arena unread.
+        let ended = done.load(Ordering::SeqCst);
+        if stop.load(Ordering::SeqCst) {
+            paper::save_stop(root);
+            break;
+        }
+        if ended {
+            break;
+        }
+        if !finishing && root.join(paper::STOP_FILE).exists() {
+            stop.store(true, Ordering::SeqCst);
+            break;
+        }
+        wait();
+    }
 }
 
 /// Runs a live observed Strategy Arena on one shared `SourceFeed`, connecting every series its
@@ -1122,7 +1173,7 @@ mod tests {
                         market: Some("KXBTC15M-TEST".into()),
                         value: Some(Decimal::parse("35").unwrap()),
                         quantity: Some(Decimal::parse("50").unwrap()),
-                        identity: format!("1:{n}"),
+                        identity: format!("1:{n}").into(),
                     }],
                 )],
                 ..Default::default()
@@ -1176,6 +1227,63 @@ mod tests {
         );
     }
 
+    /// A run subscribes and reads first on the thread that starts it, then a playback thread
+    /// waits for prices. Each must wake that thread: it had waited out a 250 ms heartbeat.
+    #[test]
+    fn a_new_price_wakes_the_thread_that_reads_it() {
+        let wake = Arc::new(Mutex::new(None));
+        let (upstream_wake, sent) = (wake.clone(), Arc::new(AtomicUsize::new(0)));
+        let upstream_sent = sent.clone();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let upstream: Observe = Arc::new(move |wanted| {
+            let mut frame = Frame::default();
+            if wanted.is_some() {
+                // The pump's own thread asks first, so it is the one woken below.
+                let mut wake = upstream_wake.lock().unwrap();
+                let wake = wake.get_or_insert_with(|| Arc::new(IntakeWake::default()));
+                frame.wake = Some(wake.clone());
+                let sent = upstream_sent.load(Ordering::SeqCst);
+                if seen.swap(sent, Ordering::SeqCst) != sent {
+                    frame.changes = vec![(sent as i64, 0, vec![])];
+                }
+            }
+            Some(frame)
+        });
+        let hub = FeedHub::start(upstream, [true; 6]);
+        let read = hub.subscribe();
+        assert!(read(Some(&[])).is_some());
+        while wake.lock().unwrap().is_none() {
+            thread::sleep(Duration::from_millis(1)); // The pump has not asked yet.
+        }
+        let mut waits = thread::spawn(move || {
+            let mut waits = vec![];
+            for price in 1..=8 {
+                // Nothing is queued: wait as playback does.
+                let mut frame = read(Some(&[])).unwrap();
+                assert!(frame.changes.is_empty());
+                thread::sleep(Duration::from_millis(5));
+                sent.store(price, Ordering::SeqCst);
+                let from = Instant::now();
+                std::task::Wake::wake_by_ref(wake.lock().unwrap().as_ref().unwrap());
+                while frame.changes.is_empty() {
+                    frame
+                        .wake
+                        .as_ref()
+                        .unwrap()
+                        .wait(Duration::from_millis(500));
+                    frame = read(Some(&[])).unwrap();
+                }
+                waits.push(from.elapsed());
+            }
+            waits
+        })
+        .join()
+        .unwrap();
+        hub.stop();
+        waits.sort_unstable();
+        assert!(waits[4] < Duration::from_millis(100), "{waits:?}");
+    }
+
     #[test]
     fn slow_subscriber_overflow_fences_only_itself_without_blocking_fast_peers() {
         let counter = Arc::new(AtomicUsize::new(0));
@@ -1204,7 +1312,7 @@ mod tests {
                         market: Some("KXBTC15M-OVF".into()),
                         value: Some(Decimal::parse("40").unwrap()),
                         quantity: Some(Decimal::parse("10").unwrap()),
-                        identity: format!("1:{n}"),
+                        identity: format!("1:{n}").into(),
                     }],
                 )],
                 confirmations: vec![(now, 0)],
@@ -1409,6 +1517,7 @@ mod tests {
             None,
             Some(stopper),
         )
+        .inspect(|_| paper::finished(workspace).unwrap())
         .unwrap()
     }
 
@@ -1697,10 +1806,10 @@ mod tests {
                         source: Source::Kalshi,
                         field,
                         side: Some(side),
-                        market: Some(m.ticker.clone()),
+                        market: Some(m.ticker.as_str().into()),
                         value: Some(Decimal::parse(&value.to_string()).unwrap()),
                         quantity: Some(Decimal::parse("100").unwrap()),
-                        identity: format!("1:{at}"),
+                        identity: format!("1:{at}").into(),
                     })
                 })
                 .collect();
@@ -1777,6 +1886,23 @@ mod tests {
         assert_eq!(first.attempt_count, "1", "bought more while paused");
         let next = &card.strategies[0];
         assert_eq!((next.markets_seen, next.attempts), (1, 0), "{next:?}");
+        // Killed, reopened to sell and only then ended, run 1 is still one run with one trade.
+        let path = ws.join("arena/01-seller/session.sqlite");
+        let past = ledger::KeptRuns::default().read(&path, None).unwrap();
+        let ids: Vec<_> = past.runs.iter().map(|r| r.run_id.as_str()).collect();
+        assert_eq!(ids, ["2", "1"]);
+        let all = &past.all_time;
+        assert_eq!((all.runs, all.settled_trades), (2, Some(1)));
+        assert_eq!(
+            (past.runs[0].trades, past.runs[1].losses),
+            (Some(0), Some(1))
+        );
+        let export = crate::backup::export(&ws, Some("01-seller"), &[]).unwrap();
+        let sold = &export["databases"][0]["runs"][0]["accounting"]["settled_net_sum"];
+        assert_eq!(
+            past.all_time.settled_net_usd,
+            sold.as_i64().map(ledger::format_usd_1e8)
+        );
         let _ = std::fs::remove_dir_all(&ws);
     }
 
@@ -1885,6 +2011,128 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         arena.join().unwrap().unwrap();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Issue #142: a stop covers every strategy and outlives a crash, though one of them had failed:
+    /// the next start opens no run and ends by itself; the one after it trades again.
+    #[test]
+    fn a_stop_of_the_whole_arena_outlives_a_crash() {
+        let root = temp_workspace("stop-final");
+        let strategies = root.join("strategies");
+        std::fs::create_dir_all(&strategies).unwrap();
+        let btc = strategy_with_cap("BTC", 40);
+        let eth = btc.replacen('{', r#"{"series":"KXETH15M","#, 1);
+        std::fs::write(strategies.join("btc.json"), btc).unwrap();
+        std::fs::write(strategies.join("eth.json"), eth).unwrap();
+        let settings = root.join("settings.json");
+        std::fs::write(
+            &settings,
+            include_str!("../../../examples/paper-settings.example.json"),
+        )
+        .unwrap();
+        let workspace = root.join("workspace");
+        // How each strategy ended, BTC first; `None` for no stop in this process.
+        let start = |stop: Option<fn(&ArenaControl, &AtomicBool)>, eth_fails: bool| {
+            let signal = Arc::new(AtomicBool::new(false));
+            let stopped = signal.clone();
+            let card = run_arena_with_feed(
+                &workspace,
+                discover_strategies(&strategies, &settings).unwrap(),
+                &settings,
+                &|_| Arc::new(|_| None),
+                signal,
+                None,
+                Arc::new(move |series| {
+                    (eth_fails && series.ticker == "KXETH15M").then(|| "eth refused".into())
+                }),
+                None,
+                Some(Box::new(move |control| {
+                    // Without a stop, nothing outlives the arena that could hold its databases.
+                    if let Some(stop) = stop {
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(500));
+                            stop(&control, &stopped);
+                        });
+                    }
+                })),
+            )
+            .unwrap();
+            ["btc", "eth"].map(|slug| {
+                let mut all = card.strategies.iter();
+                all.find(|s| s.slug == slug).unwrap().error.clone()
+            })
+        };
+        let file = workspace.join(paper::STOP_FILE);
+        let dashboard: fn(&ArenaControl, &AtomicBool) = |control, _| control.stop_all();
+        let signal: fn(&ArenaControl, &AtomicBool) = |_, signal| {
+            signal.store(true, Ordering::SeqCst);
+        };
+        for stop in [dashboard, signal] {
+            assert_eq!(start(Some(stop), true), [None, Some("eth refused".into())]);
+            assert!(file.exists());
+            // The process died before it could say that it had finished: Docker starts it again.
+            assert_eq!(start(None, true), [None, None]);
+            assert!(file.exists());
+            paper::finished(&workspace).unwrap();
+            let traded = start(None, false).map(|error| error.unwrap());
+            assert!(traded.iter().all(|e| e.contains("no usable data")));
+            assert!(!file.exists());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Issue #182: the strategies can end between two looks of the stop watcher. A stop asked for in
+    /// that moment is still saved, and nothing else is.
+    #[test]
+    fn a_stop_between_the_watchers_last_two_looks_is_saved() {
+        let root = temp_workspace("stop-watch");
+        let file = root.join(paper::STOP_FILE);
+        // What happens while the watcher waits after its first look, just before the last strategy
+        // ends; then whether the file is there and whether the signal is set.
+        let watch = |finishing: bool, meanwhile: &dyn Fn(&AtomicBool)| {
+            let (stop, done) = (AtomicBool::new(false), AtomicBool::new(false));
+            watch_stop(&root, finishing, &stop, &done, || {
+                assert!(!done.load(Ordering::SeqCst), "it waited after the end");
+                meanwhile(&stop);
+                done.store(true, Ordering::SeqCst);
+            });
+            (file.exists(), stop.into_inner())
+        };
+        let nothing: &dyn Fn(&AtomicBool) = &|_| ();
+        let signal: &dyn Fn(&AtomicBool) = &|stop| stop.store(true, Ordering::SeqCst);
+        assert_eq!(watch(false, nothing), (false, false), "nobody asked");
+        assert_eq!(watch(false, signal), (true, true), "a stop was lost");
+        // The file of an earlier stop is no new signal, and stays; a new signal keeps it too.
+        assert_eq!(watch(true, nothing), (true, false));
+        assert_eq!(watch(true, signal), (true, true));
+        // A touched file is the signal. Seen, it is not written again.
+        let unseen: &dyn Fn(&AtomicBool) = &|_| panic!("the file was not seen at once");
+        assert_eq!(watch(false, unseen), (true, true));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A strategy stopped with its holding open is no clean end that hides another's failure.
+    #[test]
+    fn an_open_holding_hides_no_failure() {
+        let (ws, _, control, _) = one_strategy("failed");
+        let score = |error: bool, open: u64| {
+            let mut score = control.scorecard().strategies.remove(0);
+            score.error = error.then(|| "failed".into());
+            score.unsettled_markets = open;
+            score
+        };
+        for (first, second, failed) in [
+            ((true, 0), (true, 0), true),
+            ((true, 0), (false, 1), true),
+            ((true, 0), (false, 0), false),
+            ((false, 1), (false, 0), false),
+            ((false, 1), (false, 1), false),
+        ] {
+            let mut card = control.scorecard();
+            card.strategies = [first, second].map(|(e, open)| score(e, open)).into();
+            assert_eq!(card.failed(), failed, "{first:?} {second:?}");
+        }
+        std::fs::remove_dir_all(ws).unwrap();
     }
 
     #[test]

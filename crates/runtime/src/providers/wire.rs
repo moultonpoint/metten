@@ -132,15 +132,7 @@ pub fn number(raw: &RawValue) -> Result<Decimal, Failure> {
     Decimal::parse(text).map_err(|_| Failure::Protocol)
 }
 pub fn scaled(value: i128) -> Result<Decimal, Failure> {
-    let negative = value < 0;
-    let n = value.unsigned_abs();
-    Decimal::parse(&format!(
-        "{}{}.{:06}",
-        if negative { "-" } else { "" },
-        n / 1_000_000,
-        n % 1_000_000
-    ))
-    .map_err(|_| Failure::Protocol)
+    Decimal::from_millionths(value).ok_or(Failure::Protocol)
 }
 pub fn usd(raw: &RawValue) -> Result<Decimal, Failure> {
     let n = number(raw)?;

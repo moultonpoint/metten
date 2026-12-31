@@ -205,6 +205,46 @@ pub struct StrategyRecord {
     pub qualification: Option<paper::Qualification>,
 }
 
+/// Reads a workspace's runs one at a time, for a caller that needs only some of what
+/// `Engine::inspect_readonly_workspace` reads. Strictly read-only and without the workspace lock,
+/// so a live run is neither blocked nor changed.
+pub struct RunReader(Recorder);
+
+impl RunReader {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
+        let (recorder, _) = Engine::readonly_snapshot(path.as_ref())?;
+        recorder.end_snapshot()?;
+        Ok(Self(recorder))
+    }
+    /// Runs `read` on one snapshot. Keep it short: while a snapshot is held SQLite cannot fold its
+    /// log, and the live run's own writes then pay for the longer one.
+    pub fn at_once<T>(&self, read: impl FnOnce(&Self) -> T) -> Result<T, String> {
+        self.0.begin_snapshot()?;
+        let result = read(self);
+        self.0.end_snapshot()?;
+        Ok(result)
+    }
+    /// Every recorded run, oldest first.
+    pub fn run_ids(&self) -> Result<Vec<i64>, String> {
+        self.0.run_ids()
+    }
+    pub fn run(&self, id: i64) -> Result<paper::RunSummary, String> {
+        self.0
+            .paper_summary(id)
+            .map_err(|e| format!("failed to read strategy run: {}", e.code))
+    }
+    /// All of a run's markets, newest first.
+    pub fn markets(&self, id: i64) -> Result<Vec<paper::MarketReceipt>, String> {
+        Engine::readonly_markets(&self.0, &id.to_string())
+    }
+    /// One page of a run's markets, as `Engine::paper_history`.
+    pub fn history(&self, id: i64, before: Option<i64>) -> Result<paper::HistoryPage, String> {
+        self.0
+            .paper_history(Some(id), before, None)
+            .map_err(|e| format!("failed to read strategy history: {}", e.code))
+    }
+}
+
 static EPHEMERAL_DB_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -266,6 +306,7 @@ struct Shared {
     generation: u64,
     stop_requested: bool,
     paper_busy: bool,
+    paper_panicked: bool,
     paper_run_id: Option<i64>,
     paper_summary: Option<paper::RunSummary>,
     paper_context: Option<paper::InputContext>,
@@ -278,26 +319,37 @@ struct Shared {
     pause_recording_barrier: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     #[cfg(test)]
     paper_publication_barrier: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    #[cfg(test)]
+    paper_admission_barrier: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    #[cfg(test)]
+    stop_control_barrier: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Operation {
     Control(Action),
     Stop,
-    Paper,
 }
-type PaperCompletion = mpsc::Sender<Result<paper::Reply, paper::Failure>>;
 struct Request {
-    paper: Option<(paper::Job, u64, PaperCompletion)>,
     operation: Operation,
     generation: u64,
     completion: Option<mpsc::Sender<Result<(), String>>>,
 }
 
+struct PaperRuntime {
+    owner: paper::Owner,
+    venue: Box<dyn paper::Venue>,
+}
+
+/// Lock ordering (strictly acyclic):
+///   `paper_runtime` -> `recorder` -> `shared` -> `paper_fence`
+/// (`control_worker` is acquired only outside `paper_runtime` and `recorder`;
+/// `paper_idle` is waited on while holding only `shared`.)
 pub struct Engine {
     recorder: Arc<Mutex<Recorder>>,
-    sender: Option<mpsc::SyncSender<Request>>,
+    paper_runtime: Arc<Mutex<PaperRuntime>>,
+    paper_idle: Arc<std::sync::Condvar>,
+    control_worker: Mutex<Option<(mpsc::SyncSender<Request>, thread::JoinHandle<()>)>>,
     shared: Arc<Mutex<Shared>>,
-    worker: Option<thread::JoinHandle<()>>,
     paper_fence: Arc<Mutex<paper::Fence>>,
 }
 
@@ -401,10 +453,8 @@ impl Engine {
         }
     }
 
-    /// Reads every strategy version, run and market from one snapshot, strictly read-only and
-    /// without the workspace lock, so a live run is neither blocked nor changed.
-    pub fn inspect_readonly_workspace(path: impl AsRef<Path>) -> Result<WorkspaceHistory, String> {
-        let recorder = Recorder::open_readonly(path.as_ref())?;
+    fn readonly_snapshot(path: &Path) -> Result<(Recorder, DatabaseSummary), String> {
+        let recorder = Recorder::open_readonly(path)?;
         recorder.begin_snapshot()?;
         let summary = recorder.database_summary()?;
         if summary.schema_version != storage::SCHEMA_VERSION {
@@ -413,6 +463,13 @@ impl Engine {
                 summary.schema_version
             ));
         }
+        Ok((recorder, summary))
+    }
+
+    /// Reads every strategy version, run and market from one snapshot, strictly read-only and
+    /// without the workspace lock, so a live run is neither blocked nor changed.
+    pub fn inspect_readonly_workspace(path: impl AsRef<Path>) -> Result<WorkspaceHistory, String> {
+        let (recorder, summary) = Self::readonly_snapshot(path.as_ref())?;
         let strategy_error = |e: StrategyFailure| format!("failed to read strategies: {}", e.code);
         let mut strategies = Vec::new();
         let mut before = None;
@@ -555,6 +612,7 @@ impl Engine {
             generation: 0,
             stop_requested: false,
             paper_busy: false,
+            paper_panicked: false,
             paper_run_id: initial_paper.as_ref().and_then(|r| r.run_id.parse().ok()),
             paper_summary: initial_paper,
             paper_context: None,
@@ -564,217 +622,226 @@ impl Engine {
             pause_recording_barrier: None,
             #[cfg(test)]
             paper_publication_barrier: None,
+            #[cfg(test)]
+            paper_admission_barrier: None,
+            #[cfg(test)]
+            stop_control_barrier: None,
         }));
-        let (sender, receiver) = mpsc::sync_channel::<Request>(8);
-        let state = shared.clone();
-        let writer = recorder.clone();
+        let paper_runtime = Arc::new(Mutex::new(PaperRuntime {
+            owner: paper::Owner::new(),
+            venue,
+        }));
+        let paper_idle = Arc::new(std::sync::Condvar::new());
         let paper_fence = Arc::new(Mutex::new(paper::Fence::default()));
-        let worker_fence = paper_fence.clone();
-        let worker = thread::Builder::new()
+        Ok(Self {
+            recorder,
+            paper_runtime,
+            paper_idle,
+            control_worker: Mutex::new(None),
+            shared,
+            paper_fence,
+        })
+    }
+
+    fn execute_control_request(
+        request: Request,
+        state: &Arc<Mutex<Shared>>,
+        writer: &Arc<Mutex<Recorder>>,
+        paper_runtime: &Arc<Mutex<PaperRuntime>>,
+        paper_idle: &Arc<std::sync::Condvar>,
+    ) -> bool {
+        let stopping = request.operation == Operation::Stop;
+        let Request {
+            operation,
+            generation,
+            completion,
+        } = request;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (tick, failed) = {
+                let state = state.lock().expect("engine state poisoned");
+                (
+                    state.snapshot.history[0].tick,
+                    state.snapshot.recording_error.is_some(),
+                )
+            };
+            if failed && !stopping {
+                state
+                    .lock()
+                    .expect("engine state poisoned")
+                    .snapshot
+                    .pending -= 1;
+                return (false, None);
+            }
+            #[cfg(test)]
+            if operation == Operation::Control(Action::Pause) {
+                let barrier = state.lock().unwrap().pause_recording_barrier.take();
+                if let Some((entered, resume)) = barrier {
+                    entered.send(()).unwrap();
+                    resume.recv().unwrap();
+                }
+            }
+            let (status, tick, reason) = match operation {
+                Operation::Control(Action::Start) => {
+                    (Status::Running, tick, "Controlled session started")
+                }
+                Operation::Control(Action::Pause) => {
+                    (Status::Paused, tick, "Controlled session paused")
+                }
+                Operation::Control(Action::Advance) => (
+                    Status::Running,
+                    tick.checked_add(1).unwrap_or(-1),
+                    "Test clock advanced one second",
+                ),
+                Operation::Stop => (Status::Stopped, tick, "Workspace closed — stopped"),
+            };
+            let (paper_stopped, panicked) = if stopping {
+                // Wait for any already-admitted paper job to finish before stopping, preserving
+                // FIFO order without holding `paper_runtime` while waiting.
+                let already_panicked = {
+                    let mut s = state.lock().expect("engine state poisoned");
+                    while s.paper_busy && !s.paper_panicked {
+                        s = paper_idle.wait(s).expect("engine state poisoned");
+                    }
+                    s.paper_panicked
+                };
+                if already_panicked {
+                    (None, true)
+                } else {
+                    match paper_runtime.lock() {
+                        Ok(mut rt) => {
+                            if state.lock().expect("engine state poisoned").paper_panicked {
+                                (None, true)
+                            } else {
+                                let PaperRuntime { owner, venue } = &mut *rt;
+                                (Some(owner.stop(writer, venue.as_mut())), false)
+                            }
+                        }
+                        Err(_) => (None, true),
+                    }
+                }
+            } else {
+                (None, false)
+            };
+            if panicked {
+                let mut s = state.lock().expect("engine state poisoned");
+                s.snapshot.pending -= 1;
+                s.stop_requested = false;
+                return (
+                    false,
+                    Some(Err(
+                        "Quit canceled: recorder unavailable. Reopen Metten after checking the workspace."
+                            .to_string(),
+                    )),
+                );
+            }
+            let mut recorder = writer.lock().expect("recorder poisoned");
+            let result = if let Some(paper_stopped) = paper_stopped {
+                paper_stopped
+                    .map_err(|_| "Paper stopped state is not confirmed saved.".to_string())
+                    .and_then(|()| {
+                        recorder
+                            .latest()
+                            .and_then(|rows| recorder.append(status, rows[0].tick, reason))
+                    })
+            } else if tick < 0 {
+                Err("The test clock reached its supported limit.".into())
+            } else {
+                recorder.append(status, tick, reason)
+            };
+            let reply_result = result.as_ref().map(|_| ()).map_err(|error| {
+                let error = recording_error(error);
+                if stopping {
+                    format!("Quit canceled. {error} After fixing the problem, try Quit again.")
+                } else {
+                    error
+                }
+            });
+            let mut s = state.lock().expect("engine state poisoned");
+            s.snapshot.pending -= 1;
+            if stopping {
+                s.paper_summary = recorder.paper_latest().ok().flatten();
+            }
+            match result {
+                Ok(history) => {
+                    s.snapshot.history = history;
+                    if stopping {
+                        s.snapshot.recording_error = None;
+                    }
+                    if s.generation == generation {
+                        s.snapshot.running = status == Status::Running;
+                    }
+                }
+                Err(_) => {
+                    if stopping {
+                        s.stop_requested = false;
+                    }
+                    s.snapshot.running = false;
+                    s.snapshot.recording_error = reply_result.as_ref().err().cloned();
+                }
+            }
+            drop(s);
+            let stopped = stopping && reply_result.is_ok();
+            (stopped, Some(reply_result))
+        }));
+        match outcome {
+            Ok((stopped, reply_result)) => {
+                if let (Some(reply), Some(res)) = (completion, reply_result) {
+                    let _ = reply.send(res);
+                }
+                stopped
+            }
+            Err(_) => {
+                let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                s.snapshot.pending = s.snapshot.pending.saturating_sub(1);
+                if stopping {
+                    s.stop_requested = false;
+                    s.paper_panicked = true;
+                    paper_idle.notify_all();
+                }
+                drop(s);
+                if let Some(reply) = completion {
+                    let _ = reply.send(Err(
+                        "Quit canceled: recorder unavailable. Reopen Metten after checking the workspace."
+                            .to_string(),
+                    ));
+                }
+                false
+            }
+        }
+    }
+
+    fn ensure_control_worker(&self) -> Result<mpsc::SyncSender<Request>, String> {
+        let mut worker = self
+            .control_worker
+            .lock()
+            .map_err(|_| "Engine closed".to_string())?;
+        if let Some((sender, _)) = worker.as_ref() {
+            return Ok(sender.clone());
+        }
+        let (sender, receiver) = mpsc::sync_channel::<Request>(8);
+        let state = self.shared.clone();
+        let writer = self.recorder.clone();
+        let paper_runtime = self.paper_runtime.clone();
+        let paper_idle = self.paper_idle.clone();
+        let handle = thread::Builder::new()
             .name("metten-recorder".into())
             .spawn(move || {
-                let mut paper_owner = paper::Owner::new();
                 for request in receiver {
-                    if let Some((job, admitted_generation, completion)) = request.paper {
-                        let starting =
-                            matches!(&job, paper::Job::Start(..) | paper::Job::Reopen(..));
-                        let resuming =
-                            matches!(&job, paper::Job::Control(_, paper::Control::Resume));
-                        let mut result =
-                            paper_owner.handle(job, &writer, venue.as_mut(), &worker_fence);
-                        #[cfg(test)]
-                        {
-                            let barrier = state.lock().unwrap().paper_publication_barrier.take();
-                            if let Some((entered, proceed)) = barrier {
-                                let _ = entered.send(());
-                                let _ = proceed.recv_timeout(std::time::Duration::from_secs(5));
-                            }
-                        }
-                        let created_context = result
-                            .as_ref()
-                            .is_ok_and(|reply| starting && reply.created_context);
-                        if result.is_ok() && (created_context || resuming) {
-                            let mut fence = worker_fence.lock().unwrap();
-                            if fence.generation == admitted_generation
-                                && !fence.quit
-                                && (!fence.input_stopped || created_context)
-                            {
-                                fence.paused = fence.held;
-                                fence.source_losses = 0;
-                                if created_context {
-                                    fence.stop_after_market = false;
-                                    fence.input_stopped = false;
-                                }
-                            }
-                        }
-                        let mut confirmed = writer
-                            .lock()
-                            .expect("recorder poisoned")
-                            .paper_latest()
-                            .ok()
-                            .flatten()
-                            // An open-context reply already contains committed current-run state.
-                            // A historical reply cannot replace the current admission context.
-                            .or_else(|| {
-                                result
-                                    .as_ref()
-                                    .ok()
-                                    .filter(|reply| reply.context.is_some())
-                                    .map(|reply| reply.summary.clone())
-                            });
-                        let mut revocation_recorded = false;
-                        // Admission and idle publication share this lock so a Busy revocation cannot be missed.
-                        loop {
-                            let mut shared = state.lock().unwrap();
-                            let must_stop = worker_fence.lock().unwrap().input_stopped;
-                            if must_stop && !revocation_recorded {
-                                drop(shared);
-                                let mut recorder = writer.lock().expect("recorder poisoned");
-                                if let Err(error) = paper_owner.revoke_input(&mut recorder) {
-                                    result = Err(error);
-                                }
-                                confirmed = recorder.paper_latest().ok().flatten();
-                                if let Ok(reply) = &mut result
-                                    && let Some(summary) = &confirmed
-                                    && reply.summary.run_id == summary.run_id
-                                {
-                                    reply.summary = summary.clone();
-                                    reply.context = None;
-                                }
-                                revocation_recorded = true;
-                                continue;
-                            }
-                            if let Ok(reply) = &mut result {
-                                let fence = worker_fence.lock().unwrap();
-                                reply.effective_paused = fence.purchases_blocked() || fence.quit;
-                                reply.effective_generation = fence.generation;
-                            }
-                            shared.paper_busy = false;
-                            if let Some(summary) = confirmed {
-                                shared.paper_run_id = summary.run_id.parse().ok();
-                                if summary.control_state == "stopped"
-                                    || summary.control_state == "unresolved"
-                                {
-                                    shared.paper_context = None;
-                                } else if let Ok(reply) = &result
-                                    && reply.summary.run_id == summary.run_id
-                                {
-                                    shared.paper_context = reply.context;
-                                    shared.paper_retired = reply.retired.clone();
-                                    shared.paper_observations = reply.observations.clone();
-                                }
-                                shared.paper_summary = Some(summary);
-                            }
-                            break;
-                        }
-                        let _ = completion.send(result);
-                        continue;
-                    }
-                    let (tick, failed) = {
-                        let state = state.lock().expect("engine state poisoned");
-                        (
-                            state.snapshot.history[0].tick,
-                            state.snapshot.recording_error.is_some(),
-                        )
-                    };
-                    let stopping = request.operation == Operation::Stop;
-                    if failed && !stopping {
-                        state
-                            .lock()
-                            .expect("engine state poisoned")
-                            .snapshot
-                            .pending -= 1;
-                        continue;
-                    }
-                    #[cfg(test)]
-                    if request.operation == Operation::Control(Action::Pause) {
-                        let barrier = state.lock().unwrap().pause_recording_barrier.take();
-                        if let Some((entered, resume)) = barrier {
-                            entered.send(()).unwrap();
-                            resume.recv().unwrap();
-                        }
-                    }
-                    let (status, tick, reason) = match request.operation {
-                        Operation::Control(Action::Start) => {
-                            (Status::Running, tick, "Controlled session started")
-                        }
-                        Operation::Control(Action::Pause) => {
-                            (Status::Paused, tick, "Controlled session paused")
-                        }
-                        Operation::Control(Action::Advance) => (
-                            Status::Running,
-                            tick.checked_add(1).unwrap_or(-1),
-                            "Test clock advanced one second",
-                        ),
-                        Operation::Stop => (Status::Stopped, tick, "Workspace closed — stopped"),
-                        Operation::Paper => unreachable!(),
-                    };
-                    let paper_stopped = stopping.then(|| paper_owner.stop(&writer, venue.as_mut()));
-                    let mut recorder = writer.lock().expect("recorder poisoned");
-                    let result = if let Some(paper_stopped) = paper_stopped {
-                        paper_stopped
-                            .map_err(|_| "Paper stopped state is not confirmed saved.".to_string())
-                            .and_then(|()| {
-                                recorder
-                                    .latest()
-                                    .and_then(|rows| recorder.append(status, rows[0].tick, reason))
-                            })
-                    } else if tick < 0 {
-                        Err("The test clock reached its supported limit.".into())
-                    } else {
-                        recorder.append(status, tick, reason)
-                    };
-                    let completion = result.as_ref().map(|_| ()).map_err(|error| {
-                        let error = recording_error(error);
-                        if stopping {
-                            format!(
-                                "Quit canceled. {error} After fixing the problem, try Quit again."
-                            )
-                        } else {
-                            error
-                        }
-                    });
-                    let mut state = state.lock().expect("engine state poisoned");
-                    state.snapshot.pending -= 1;
-                    if stopping {
-                        state.paper_summary = recorder.paper_latest().ok().flatten();
-                    }
-                    match result {
-                        Ok(history) => {
-                            state.snapshot.history = history;
-                            if stopping {
-                                state.snapshot.recording_error = None;
-                            }
-                            if state.generation == request.generation {
-                                state.snapshot.running = status == Status::Running;
-                            }
-                        }
-                        Err(_) => {
-                            if stopping {
-                                state.stop_requested = false;
-                            }
-                            state.snapshot.running = false;
-                            state.snapshot.recording_error = completion.as_ref().err().cloned();
-                        }
-                    }
-                    drop(state);
-                    let stopped = stopping && completion.is_ok();
-                    if let Some(reply) = request.completion {
-                        let _ = reply.send(completion);
-                    }
-                    if stopped {
+                    if Self::execute_control_request(
+                        request,
+                        &state,
+                        &writer,
+                        &paper_runtime,
+                        &paper_idle,
+                    ) {
                         break;
                     }
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(Self {
-            recorder,
-            sender: Some(sender),
-            shared,
-            worker: Some(worker),
-            paper_fence,
-        })
+        let out = sender.clone();
+        *worker = Some((sender, handle));
+        Ok(out)
     }
 
     /// Acceptance means queued, never saved. Observe pending/error and committed history.
@@ -786,8 +853,61 @@ impl Engine {
     /// On failure the engine stays stopped and this operation may be retried.
     pub fn stop_and_save(&self) -> Result<(), String> {
         self.fence_paper_quit();
+        // Hold `control_worker` while checking whether a worker exists and (if not) setting
+        // `stop_requested = true`, so a concurrent `Engine::request` cannot spawn a worker and
+        // enqueue a control row after `stop_and_save` has chosen the direct path.
+        let generation = {
+            let worker = self
+                .control_worker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if worker.is_some() {
+                drop(worker);
+                let (reply, result) = mpsc::channel();
+                self.enqueue(Operation::Stop, Some(reply))?;
+                return result.recv().map_err(|_| {
+                    "Quit canceled: recorder unavailable. Reopen Metten after checking the workspace."
+                        .to_string()
+                })?;
+            }
+            #[cfg(test)]
+            {
+                let barrier = self
+                    .shared
+                    .lock()
+                    .ok()
+                    .and_then(|mut s| s.stop_control_barrier.take());
+                if let Some((entered, proceed)) = barrier {
+                    let _ = entered.send(());
+                    let _ = proceed.recv_timeout(std::time::Duration::from_secs(5));
+                }
+            }
+            let mut state = self
+                .shared
+                .lock()
+                .map_err(|_| "Engine unavailable. Quit and reopen Metten.".to_string())?;
+            if state.stop_requested {
+                return Err("The session is stopping or closed.".into());
+            }
+            state.snapshot.running = false;
+            state.generation += 1;
+            state.stop_requested = true;
+            state.snapshot.pending += 1;
+            state.generation
+        };
         let (reply, result) = mpsc::channel();
-        self.enqueue(Operation::Stop, Some(reply))?;
+        let request = Request {
+            operation: Operation::Stop,
+            generation,
+            completion: Some(reply),
+        };
+        Self::execute_control_request(
+            request,
+            &self.shared,
+            &self.recorder,
+            &self.paper_runtime,
+            &self.paper_idle,
+        );
         result.recv().map_err(|_| {
             "Quit canceled: recorder unavailable. Reopen Metten after checking the workspace."
                 .to_string()
@@ -799,6 +919,7 @@ impl Engine {
         operation: Operation,
         completion: Option<mpsc::Sender<Result<(), String>>>,
     ) -> Result<(), String> {
+        let sender = self.ensure_control_worker()?;
         let mut state = self
             .shared
             .lock()
@@ -836,19 +957,14 @@ impl Engine {
             _ => (),
         }
         let request = Request {
-            paper: None,
             operation,
             generation: state.generation,
             completion,
         };
-        self.sender
-            .as_ref()
-            .ok_or("Engine closed")?
-            .try_send(request)
-            .map_err(|_| {
-                "Controls are busy. The session remains paused; wait for recording to finish."
-                    .to_string()
-            })?;
+        sender.try_send(request).map_err(|_| {
+            "Controls are busy. The session remains paused; wait for recording to finish."
+                .to_string()
+        })?;
         if operation == Operation::Stop {
             state.stop_requested = true;
         }
@@ -857,7 +973,7 @@ impl Engine {
     }
 
     pub fn fence_paper_quit(&self) {
-        let mut fence = self.paper_fence.lock().unwrap();
+        let mut fence = self.paper_fence.lock().unwrap_or_else(|e| e.into_inner());
         fence.quit = true;
         fence.paused = true;
         fence.generation = fence.generation.saturating_add(1);
@@ -866,7 +982,7 @@ impl Engine {
     /// Pauses purchases now and in every later run, with or without a run open. Releasing the
     /// hold leaves an open run paused: it still needs its own Resume, which a hold outranks.
     pub fn hold_paper(&self, held: bool) {
-        let mut fence = self.paper_fence.lock().unwrap();
+        let mut fence = self.paper_fence.lock().unwrap_or_else(|e| e.into_inner());
         fence.held = held;
         if held {
             fence.paused = true;
@@ -874,7 +990,10 @@ impl Engine {
         }
     }
     pub fn paper_held(&self) -> bool {
-        self.paper_fence.lock().unwrap().held
+        self.paper_fence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .held
     }
 
     pub fn paper_start(&self, start: paper::Start) -> Result<paper::Reply, paper::Failure> {
@@ -898,7 +1017,7 @@ impl Engine {
     }
 
     pub fn paper_input(&self, input: paper::Input) -> Result<paper::Reply, paper::Failure> {
-        self.paper_job(paper::Job::Input(Box::new(input), false), None)
+        self.paper_job(paper::Job::Input(Arc::new(input), false, None), None)
     }
     pub fn paper_context(&self, run: i64) -> Result<paper::InputContext, paper::Failure> {
         self.paper_job(paper::Job::Context(run), None)?
@@ -930,11 +1049,14 @@ impl Engine {
         control: paper::Control,
     ) -> Result<u64, paper::Failure> {
         {
-            let state = self.shared.lock().unwrap();
+            let state = self
+                .shared
+                .lock()
+                .map_err(|_| paper::Failure::new("unconfirmed"))?;
             if state.paper_run_id != Some(run) {
                 return Err(paper::Failure::new("stale_run"));
             }
-            let mut fence = self.paper_fence.lock().unwrap();
+            let mut fence = self.paper_fence.lock().unwrap_or_else(|e| e.into_inner());
             match control {
                 paper::Control::Pause => {
                     fence.paused = true;
@@ -988,7 +1110,7 @@ impl Engine {
             .paper_summary(run)
     }
     pub fn paper_effective(&self) -> (bool, bool, u64) {
-        let fence = self.paper_fence.lock().unwrap();
+        let fence = self.paper_fence.lock().unwrap_or_else(|e| e.into_inner());
         (
             fence.purchases_blocked() || fence.quit,
             fence.stop_after_market,
@@ -1054,55 +1176,199 @@ impl Engine {
         mut job: paper::Job,
         admitted_generation: Option<u64>,
     ) -> Result<paper::Reply, paper::Failure> {
-        let (reply, result) = mpsc::channel();
-        {
-            let mut state = self.shared.lock().unwrap();
-            if state.stop_requested || self.paper_fence.lock().unwrap().quit {
+        let admitted_generation = {
+            let mut state = self
+                .shared
+                .lock()
+                .map_err(|_| paper::Failure::new("unconfirmed"))?;
+            let quit = self
+                .paper_fence
+                .lock()
+                .map_err(|_| paper::Failure::new("unconfirmed"))?
+                .quit;
+            if state.stop_requested || quit {
                 return Err(paper::Failure::new("stopped_context"));
             }
-            let revocation = matches!(&job, paper::Job::Input(input, _)
+            let revocation = matches!(&job, paper::Job::Input(input, ..)
                 if state.paper_context.as_ref().is_some_and(|current| input.revokes(current, &state.paper_retired)));
-            if let paper::Job::Input(_, loss) = &mut job {
+            if let paper::Job::Input(_, loss, _) = &mut job {
                 *loss = revocation;
             }
             if revocation {
-                let mut fence = self.paper_fence.lock().unwrap();
+                let mut fence = self
+                    .paper_fence
+                    .lock()
+                    .map_err(|_| paper::Failure::new("unconfirmed"))?;
                 fence.source_losses = fence.source_losses.saturating_add(1);
                 fence.generation = fence.generation.saturating_add(1);
                 fence.input_stopped |= state.paper_busy;
             }
-            if state.paper_busy {
+            if state.paper_busy || state.paper_panicked || state.snapshot.pending >= 8 {
+                if revocation {
+                    self.paper_fence
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .input_stopped = true;
+                }
                 return Err(paper::Failure::new("busy"));
             }
-            if let paper::Job::Input(input, _) = &job {
-                input.canonical()?;
+            if let paper::Job::Input(input, _, canonical) = &mut job {
+                *canonical = input.validate_canonical()?;
                 input.resent(&state.paper_observations)?;
             }
             if let paper::Job::Start(start, _) = &job {
                 start.validate()?;
             }
-            let generation =
-                admitted_generation.unwrap_or_else(|| self.paper_fence.lock().unwrap().generation);
-            self.sender
-                .as_ref()
-                .ok_or_else(|| paper::Failure::new("stopped_context"))?
-                .try_send(Request {
-                    paper: Some((job, generation, reply)),
-                    operation: Operation::Paper,
-                    generation: 0,
-                    completion: None,
-                })
-                .map_err(|_| {
-                    if revocation {
-                        self.paper_fence.lock().unwrap().input_stopped = true;
-                    }
-                    paper::Failure::new("busy")
-                })?;
+            let generation = match admitted_generation {
+                Some(g) => g,
+                None => {
+                    self.paper_fence
+                        .lock()
+                        .map_err(|_| paper::Failure::new("unconfirmed"))?
+                        .generation
+                }
+            };
             state.paper_busy = true;
+            generation
+        };
+        let executed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let starting = matches!(&job, paper::Job::Start(..) | paper::Job::Reopen(..));
+            let resuming = matches!(&job, paper::Job::Control(_, paper::Control::Resume));
+            let is_input = matches!(&job, paper::Job::Input(..));
+            #[cfg(test)]
+            {
+                let barrier = self.shared.lock().unwrap().paper_admission_barrier.take();
+                if let Some((entered, proceed)) = barrier {
+                    let _ = entered.send(());
+                    let _ = proceed.recv_timeout(std::time::Duration::from_secs(5));
+                }
+            }
+            let mut rt = self.paper_runtime.lock().expect("paper runtime poisoned");
+            let mut result = {
+                let PaperRuntime { owner, venue } = &mut *rt;
+                owner.handle(job, &self.recorder, venue.as_mut(), &self.paper_fence)
+            };
+            #[cfg(test)]
+            {
+                let barrier = self.shared.lock().unwrap().paper_publication_barrier.take();
+                if let Some((entered, proceed)) = barrier {
+                    let _ = entered.send(());
+                    let _ = proceed.recv_timeout(std::time::Duration::from_secs(5));
+                }
+            }
+            let created_context = result
+                .as_ref()
+                .is_ok_and(|reply| starting && reply.created_context);
+            if result.is_ok() && (created_context || resuming) {
+                let mut fence = self.paper_fence.lock().unwrap();
+                if fence.generation == admitted_generation
+                    && !fence.quit
+                    && (!fence.input_stopped || created_context)
+                {
+                    fence.paused = fence.held;
+                    fence.source_losses = 0;
+                    if created_context {
+                        fence.stop_after_market = false;
+                        fence.input_stopped = false;
+                    }
+                }
+            }
+            let mut confirmed = if is_input
+                && let Ok(reply) = &result
+                && reply.context.is_some()
+            {
+                #[cfg(debug_assertions)]
+                {
+                    let latest = self
+                        .recorder
+                        .lock()
+                        .expect("recorder poisoned")
+                        .paper_latest()
+                        .ok()
+                        .flatten();
+                    assert_eq!(latest.as_ref(), Some(&reply.summary));
+                }
+                Some(reply.summary.clone())
+            } else {
+                self.recorder
+                    .lock()
+                    .expect("recorder poisoned")
+                    .paper_latest()
+                    .ok()
+                    .flatten()
+                    // An open-context reply already contains committed current-run state.
+                    // A historical reply cannot replace the current admission context.
+                    .or_else(|| {
+                        result
+                            .as_ref()
+                            .ok()
+                            .filter(|reply| reply.context.is_some())
+                            .map(|reply| reply.summary.clone())
+                    })
+            };
+            let mut revocation_recorded = false;
+            // Admission and idle publication share this lock so a Busy revocation cannot be missed.
+            loop {
+                let mut shared = self.shared.lock().unwrap();
+                let must_stop = self.paper_fence.lock().unwrap().input_stopped;
+                if must_stop && !revocation_recorded {
+                    drop(shared);
+                    let mut recorder = self.recorder.lock().expect("recorder poisoned");
+                    if let Err(error) = rt.owner.revoke_input(&mut recorder) {
+                        result = Err(error);
+                    }
+                    confirmed = recorder.paper_latest().ok().flatten();
+                    if let Ok(reply) = &mut result
+                        && let Some(summary) = &confirmed
+                        && reply.summary.run_id == summary.run_id
+                    {
+                        reply.summary = summary.clone();
+                        reply.context = None;
+                    }
+                    revocation_recorded = true;
+                    continue;
+                }
+                if let Ok(reply) = &mut result {
+                    let fence = self.paper_fence.lock().unwrap();
+                    reply.effective_paused = fence.purchases_blocked() || fence.quit;
+                    reply.effective_generation = fence.generation;
+                }
+                shared.paper_busy = false;
+                if let Some(summary) = confirmed {
+                    shared.paper_run_id = summary.run_id.parse().ok();
+                    if summary.control_state == "stopped" || summary.control_state == "unresolved" {
+                        shared.paper_context = None;
+                    } else if let Ok(reply) = &result
+                        && reply.summary.run_id == summary.run_id
+                    {
+                        shared.paper_context = reply.context;
+                        shared.paper_retired = reply.retired.clone();
+                        shared.paper_observations = reply.observations.clone();
+                    }
+                    shared.paper_summary = Some(summary);
+                }
+                if shared.stop_requested {
+                    self.paper_idle.notify_all();
+                }
+                break;
+            }
+            result
+        }));
+        match executed {
+            Ok(result) => result,
+            Err(_) => {
+                // Keep `paper_busy = true` and mark `paper_panicked = true` so this engine
+                // permanently refuses every later paper job and never reports a clean stop.
+                self.paper_fence
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .paused = true;
+                let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                shared.paper_panicked = true;
+                self.paper_idle.notify_all();
+                Err(paper::Failure::new("unconfirmed"))
+            }
         }
-        result
-            .recv()
-            .map_err(|_| paper::Failure::new("unconfirmed"))?
     }
 
     /// All writes revalidate the exact reviewed bytes under the fixed format-2 meaning.
@@ -1193,9 +1459,11 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.fence_paper_quit();
-        self.sender.take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+        if let Ok(mut worker) = self.control_worker.lock()
+            && let Some((sender, handle)) = worker.take()
+        {
+            drop(sender);
+            let _ = handle.join();
         }
     }
 }
@@ -2852,5 +3120,556 @@ mod tests {
             .unwrap();
         assert_eq!(reply.summary.control_state, "collecting");
         engine.stop_and_save().unwrap();
+    }
+
+    #[test]
+    fn panic_in_paper_job_poisons_engine_permanently_and_preserves_crash_recovery() {
+        struct PanicOnSubmit(Box<dyn paper::Venue>);
+        impl paper::Venue for PanicOnSubmit {
+            fn submit(&mut self, _order: &paper::Order) -> Option<paper::Fill> {
+                panic!("simulated mid-job panic after paper_dispatch");
+            }
+            fn sell(&mut self, order: &paper::Order) -> Option<paper::Fill> {
+                self.0.sell(order)
+            }
+            fn lookup(&mut self, client_order_id: &str) -> Option<(paper::Order, paper::Fill)> {
+                self.0.lookup(client_order_id)
+            }
+        }
+
+        let dir1 = tempfile::tempdir().unwrap();
+        let path1 = dir1.path().join("paper1.sqlite");
+        let engine1 = Engine::open_with_venue(&path1, |v| Box::new(PanicOnSubmit(v))).unwrap();
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let engine2 = Engine::open(dir2.path().join("paper2.sqlite")).unwrap();
+
+        let mut d1 = Driver::start(&engine1);
+        d1.prepare();
+        let mut d2 = Driver::start(&engine2);
+        d2.prepare();
+
+        // Trigger a purchase attempt: `paper_dispatch` commits the pending dispatch, then
+        // `PanicOnSubmit::submit` panics mid-job before saving the outcome.
+        let trigger = paper::Input {
+            context: d1.context,
+            ordinal: d1.ordinal + 1,
+            virtual_ms: 61_000,
+            payload: Payload::Book(d1.book(100_000_000)),
+        };
+        assert_eq!(
+            engine1.paper_input(trigger.clone()).unwrap_err().code,
+            "unconfirmed"
+        );
+        // Finding 4: the panic path must pause the fence immediately.
+        assert!(engine1.paper_effective().0);
+
+        // Every subsequent paper job on the panicked engine is permanently refused.
+        assert_eq!(engine1.paper_input(trigger).unwrap_err().code, "busy");
+        assert_eq!(
+            engine1
+                .paper_control(d1.context.run_id, Control::Pause)
+                .unwrap_err()
+                .code,
+            "busy"
+        );
+        // `stop_and_save` must NOT report a clean save it did not make.
+        assert!(engine1.stop_and_save().is_err());
+
+        // The second independent engine (another arena strategy) carries on unaffected.
+        d2.input(61_000, Payload::Book(d2.book(100_000_000)));
+        assert_eq!(
+            engine2
+                .paper_history(Some(d2.context.run_id), None)
+                .unwrap()
+                .markets[0]
+                .attempt_count,
+            "1"
+        );
+        engine2.stop_and_save().unwrap();
+
+        // Reopening the crashed workspace recovers identically to an unexpected crash:
+        // the dispatched order was never confirmed, so recovery marks the run unresolved.
+        let run_id1 = d1.context.run_id;
+        drop(d1);
+        drop(engine1);
+        let recovered = Engine::open(&path1).unwrap();
+        let latest = recovered.paper_latest().unwrap().unwrap();
+        assert_eq!(latest.control_state, "unresolved");
+        let market = &recovered
+            .paper_history(Some(run_id1), None)
+            .unwrap()
+            .markets[0];
+        assert_eq!(market.attempt_count, "1");
+        recovered.stop_and_save().unwrap();
+    }
+
+    #[test]
+    fn concurrent_stop_pause_status_and_input_race_without_deadlock() {
+        for _ in 0..8 {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = Arc::new(Engine::open(dir.path().join("race.sqlite")).unwrap());
+            let mut driver = Driver::start(&engine);
+            driver.prepare();
+            let run_id = driver.context.run_id;
+            let e_input = engine.clone();
+            let e_pause = engine.clone();
+            let e_status = engine.clone();
+            let e_stop = engine.clone();
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    for step in 1..=20 {
+                        let res = e_input.paper_input(paper::Input {
+                            context: driver.context,
+                            ordinal: driver.ordinal + step,
+                            virtual_ms: 61_000 + step as u64 * 100,
+                            payload: Payload::Advance,
+                        });
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                });
+                scope.spawn(move || {
+                    for _ in 0..10 {
+                        let _ = e_pause.paper_control(run_id, Control::Pause);
+                    }
+                });
+                scope.spawn(move || {
+                    for _ in 0..20 {
+                        let _ = e_status.paper_latest();
+                        let _ = e_status.snapshot();
+                    }
+                });
+                scope.spawn(move || {
+                    std::thread::sleep(Duration::from_millis(1));
+                    let _ = e_stop.stop_and_save();
+                });
+            });
+            let latest = engine.paper_latest().unwrap().unwrap();
+            assert_eq!(latest.control_state, "stopped");
+        }
+    }
+
+    #[test]
+    fn lazy_catalog_sees_market_registered_in_same_batch_as_boundary() {
+        let rules =
+            ValidatedStrategy::parse(include_str!("../../../examples/learning.json")).unwrap();
+        let mut eval = strategy::Evaluator::new(
+            rules,
+            strategy::RunContext {
+                strategy_version: "1".into(),
+                run_id: "1".into(),
+                go_time: "0".into(),
+                series_id: "kalshi_btc_15m".into(),
+                markets: vec![],
+                bindings: vec![],
+            },
+        )
+        .unwrap();
+        let descriptor = strategy::MarketDescriptor {
+            series_id: "kalshi_btc_15m".into(),
+            market_id: "KXBTC15M-SAMEBATCH".into(),
+            contract_id: "KXBTC15M-SAMEBATCH".into(),
+            open_ms: 1000,
+            close_ms: 901_000,
+        };
+        let bindings = vec![
+            strategy::BindingDescriptor {
+                binding_id: 1,
+                input_id: "selected_side_ask".into(),
+                scope: strategy::BindingScope::Contract {
+                    market_id: descriptor.market_id.clone(),
+                    contract_id: descriptor.contract_id.clone(),
+                    side: strategy::Side::Yes,
+                },
+            },
+            strategy::BindingDescriptor {
+                binding_id: 2,
+                input_id: "selected_side_ask".into(),
+                scope: strategy::BindingScope::Contract {
+                    market_id: descriptor.market_id.clone(),
+                    contract_id: descriptor.contract_id.clone(),
+                    side: strategy::Side::No,
+                },
+            },
+        ];
+        let batch = strategy::AdvanceBatch {
+            target_ms: 1000,
+            received_through_ms: 1000,
+            current_admission: strategy::Admission::Allowed,
+            coverage: vec![],
+            transactions: vec![strategy::NormalizedTransaction {
+                number: 1,
+                at_ms: 1000,
+                changes: vec![
+                    strategy::EvidenceChange::RegisterMarket {
+                        descriptor,
+                        bindings,
+                    },
+                    strategy::EvidenceChange::MarketBoundary {
+                        market_id: "KXBTC15M-SAMEBATCH".into(),
+                    },
+                ],
+            }],
+        };
+        eval.begin_actionable(batch, strategy::Admission::Allowed)
+            .unwrap();
+        let done = loop {
+            match eval.process_paper(None, false) {
+                strategy::PaperSliceResult::Pending { .. } => continue,
+                strategy::PaperSliceResult::Complete(d) => break d,
+                other => panic!("unexpected slice result: {other:?}"),
+            }
+        };
+        assert_eq!(done.phase, "Active");
+        assert_eq!(eval.current_market(), Some("KXBTC15M-SAMEBATCH"));
+    }
+
+    #[test]
+    fn stop_waits_for_admitted_start_and_input_before_stopping() {
+        // Case 1: `stop_and_save` arrives in the gap after `paper_start` is admitted.
+        // `paper_start` must finish before `stop_and_save`, leaving the run saved as `stopped`.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = Arc::new(Engine::open(dir.path().join("start_gap.sqlite")).unwrap());
+            let start = learning_paper_start(&engine);
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (proceed_tx, proceed_rx) = mpsc::channel();
+            engine.shared.lock().unwrap().paper_admission_barrier = Some((entered_tx, proceed_rx));
+            let e_start = engine.clone();
+            let t_start = thread::spawn(move || e_start.paper_start(start));
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let e_stop = engine.clone();
+            let t_stop = thread::spawn(move || e_stop.stop_and_save());
+            // Give `stop_and_save` time to reach the wait point; it must NOT finish while
+            // `paper_start` is still admitted.
+            thread::sleep(Duration::from_millis(30));
+            assert!(
+                !t_stop.is_finished(),
+                "stop_and_save finished before admitted paper_start"
+            );
+            proceed_tx.send(()).unwrap();
+            t_start.join().unwrap().unwrap();
+            t_stop.join().unwrap().unwrap();
+            let latest = engine.paper_latest().unwrap().unwrap();
+            assert_eq!(
+                latest.control_state, "stopped",
+                "stop_and_save overtook admitted paper_start"
+            );
+        }
+
+        // Case 2: `stop_and_save` arrives in the gap after `paper_input` is admitted.
+        // `stop_and_save` must wait for the admitted input to exit (never overtake it while held).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = Arc::new(Engine::open(dir.path().join("input_gap.sqlite")).unwrap());
+            let mut driver = Driver::start(&engine);
+            driver.prepare();
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (proceed_tx, proceed_rx) = mpsc::channel();
+            engine.shared.lock().unwrap().paper_admission_barrier = Some((entered_tx, proceed_rx));
+            let input = paper::Input {
+                context: driver.context,
+                ordinal: driver.ordinal + 1,
+                virtual_ms: 0,
+                payload: Payload::Advance,
+            };
+            let e_in = engine.clone();
+            let t_in = thread::spawn(move || e_in.paper_input(input));
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let e_stop = engine.clone();
+            let t_stop = thread::spawn(move || e_stop.stop_and_save());
+            thread::sleep(Duration::from_millis(30));
+            assert!(
+                !t_stop.is_finished(),
+                "stop_and_save overtook admitted paper_input"
+            );
+            proceed_tx.send(()).unwrap();
+            let _ = t_in.join().unwrap();
+            t_stop.join().unwrap().unwrap();
+            let latest = engine.paper_latest().unwrap().unwrap();
+            assert_eq!(latest.control_state, "stopped");
+        }
+
+        // Case 3: `stop_and_save` arrives in the gap after `Resume` is admitted.
+        // `Resume` must finish (not fail with `stale_run`) before `stop_and_save` stops the run.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = Arc::new(Engine::open(dir.path().join("resume_gap.sqlite")).unwrap());
+            let mut driver = Driver::start(&engine);
+            driver.prepare();
+            engine
+                .paper_control(driver.context.run_id, Control::Pause)
+                .unwrap();
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (proceed_tx, proceed_rx) = mpsc::channel();
+            engine.shared.lock().unwrap().paper_admission_barrier = Some((entered_tx, proceed_rx));
+            let run_id = driver.context.run_id;
+            let e_res = engine.clone();
+            let t_res = thread::spawn(move || e_res.paper_control(run_id, Control::Resume));
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let e_stop = engine.clone();
+            let t_stop = thread::spawn(move || e_stop.stop_and_save());
+            thread::sleep(Duration::from_millis(30));
+            assert!(
+                !t_stop.is_finished(),
+                "stop_and_save overtook admitted Resume"
+            );
+            proceed_tx.send(()).unwrap();
+            t_res
+                .join()
+                .unwrap()
+                .expect("admitted Resume must complete before stop_and_save");
+            t_stop.join().unwrap().unwrap();
+            let latest = engine.paper_latest().unwrap().unwrap();
+            assert_eq!(latest.control_state, "stopped");
+        }
+    }
+
+    #[test]
+    fn panics_in_stop_venue_lookup_and_poisoned_recorder_return_errors_never_unwind() {
+        // Case A: Venue::lookup panics during `stop_and_save` (reconciling an unanswered dispatch).
+        {
+            struct PanicOnLookup(Box<dyn paper::Venue>);
+            impl paper::Venue for PanicOnLookup {
+                fn submit(&mut self, _order: &paper::Order) -> Option<paper::Fill> {
+                    None // leave unconfirmed so `stop_and_save` calls `lookup`
+                }
+                fn sell(&mut self, order: &paper::Order) -> Option<paper::Fill> {
+                    self.0.sell(order)
+                }
+                fn lookup(
+                    &mut self,
+                    _client_order_id: &str,
+                ) -> Option<(paper::Order, paper::Fill)> {
+                    panic!("simulated venue lookup panic during stop_and_save");
+                }
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let engine = Engine::open_with_venue(dir.path().join("lookup_panic.sqlite"), |v| {
+                Box::new(PanicOnLookup(v))
+            })
+            .unwrap();
+            let mut driver = Driver::start(&engine);
+            driver.prepare();
+            driver.input(61_000, Payload::Book(driver.book(100_000_000)));
+            let stopped =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.stop_and_save()));
+            let res = stopped.expect("stop_and_save must return Err, not unwind into caller");
+            assert!(res.is_err());
+        }
+
+        // Case B: Poisoned recorder lock must return Err on input, pause, and stop_and_save,
+        // never unwinding into the caller.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = Arc::new(Engine::open(dir.path().join("poisoned.sqlite")).unwrap());
+            let mut driver = Driver::start(&engine);
+            driver.prepare();
+            let e_poison = engine.clone();
+            let _ = thread::spawn(move || {
+                let _guard = e_poison.recorder.lock().unwrap();
+                panic!("poison recorder lock");
+            })
+            .join();
+            let input = paper::Input {
+                context: driver.context,
+                ordinal: driver.ordinal + 1,
+                virtual_ms: 1000,
+                payload: Payload::Advance,
+            };
+            let res_in = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                engine.paper_input(input)
+            }));
+            assert_eq!(
+                res_in
+                    .expect("paper_input must not unwind on poisoned recorder")
+                    .unwrap_err()
+                    .code,
+                "unconfirmed"
+            );
+            let res_pause = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                engine.paper_control(driver.context.run_id, Control::Pause)
+            }));
+            assert!(
+                res_pause
+                    .expect("paper_control must not unwind on poisoned recorder")
+                    .is_err()
+            );
+            let res_stop =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.stop_and_save()));
+            assert!(
+                res_stop
+                    .expect("stop_and_save must not unwind on poisoned recorder")
+                    .is_err()
+            );
+        }
+
+        // Case C: Panic while `stop_and_save` is already waiting on `paper_idle` must wake the
+        // waiting stop (never hang) and make it return `Err`.
+        {
+            struct PanicOnSubmit {
+                inner: Box<dyn paper::Venue>,
+                entered: Mutex<Option<mpsc::Sender<()>>>,
+                proceed: Mutex<Option<mpsc::Receiver<()>>>,
+            }
+            impl paper::Venue for PanicOnSubmit {
+                fn submit(&mut self, _order: &paper::Order) -> Option<paper::Fill> {
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.proceed.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                    panic!("panic while stop_and_save is waiting");
+                }
+                fn sell(&mut self, order: &paper::Order) -> Option<paper::Fill> {
+                    self.inner.sell(order)
+                }
+                fn lookup(&mut self, client_order_id: &str) -> Option<(paper::Order, paper::Fill)> {
+                    self.inner.lookup(client_order_id)
+                }
+            }
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (proceed_tx, proceed_rx) = mpsc::channel();
+            let dir = tempfile::tempdir().unwrap();
+            let engine = Arc::new(
+                Engine::open_with_venue(dir.path().join("wake_on_panic.sqlite"), |v| {
+                    Box::new(PanicOnSubmit {
+                        inner: v,
+                        entered: Mutex::new(Some(entered_tx)),
+                        proceed: Mutex::new(Some(proceed_rx)),
+                    })
+                })
+                .unwrap(),
+            );
+            let mut driver = Driver::start(&engine);
+            driver.prepare();
+            let trigger = paper::Input {
+                context: driver.context,
+                ordinal: driver.ordinal + 1,
+                virtual_ms: 61_000,
+                payload: Payload::Book(driver.book(100_000_000)),
+            };
+            let e_in = engine.clone();
+            let t_in = thread::spawn(move || e_in.paper_input(trigger));
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let e_stop = engine.clone();
+            let (stop_done_tx, stop_done_rx) = mpsc::channel();
+            let t_stop = thread::spawn(move || {
+                let res = e_stop.stop_and_save();
+                let _ = stop_done_tx.send(res);
+            });
+            thread::sleep(Duration::from_millis(30));
+            proceed_tx.send(()).unwrap();
+            assert_eq!(t_in.join().unwrap().unwrap_err().code, "unconfirmed");
+            let stop_res = stop_done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("stop_and_save hung instead of waking on panic");
+            assert!(stop_res.is_err());
+            t_stop.join().unwrap();
+        }
+
+        // Case D: Poisoned `paper_fence` or `shared` returns `unconfirmed` at admission and
+        // never unwinds `hold_paper`, `paper_effective`, or `fence_paper_control`.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = Arc::new(Engine::open(dir.path().join("poison_fence.sqlite")).unwrap());
+            let mut driver = Driver::start(&engine);
+            driver.prepare();
+            let e_poison = engine.clone();
+            let _ = thread::spawn(move || {
+                let _g = e_poison.paper_fence.lock().unwrap();
+                panic!("poison paper_fence");
+            })
+            .join();
+            engine.hold_paper(true);
+            assert!(engine.paper_held());
+            assert!(engine.paper_effective().0);
+            let input = paper::Input {
+                context: driver.context,
+                ordinal: driver.ordinal + 1,
+                virtual_ms: 61_100,
+                payload: Payload::Advance,
+            };
+            assert_eq!(engine.paper_input(input).unwrap_err().code, "unconfirmed");
+        }
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = Arc::new(Engine::open(dir.path().join("poison_shared.sqlite")).unwrap());
+            let mut driver = Driver::start(&engine);
+            driver.prepare();
+            let e_poison = engine.clone();
+            let _ = thread::spawn(move || {
+                let _g = e_poison.shared.lock().unwrap();
+                panic!("poison shared");
+            })
+            .join();
+            let input = paper::Input {
+                context: driver.context,
+                ordinal: driver.ordinal + 1,
+                virtual_ms: 61_100,
+                payload: Payload::Advance,
+            };
+            assert_eq!(engine.paper_input(input).unwrap_err().code, "unconfirmed");
+            assert_eq!(
+                engine
+                    .fence_paper_control(driver.context.run_id, Control::Pause)
+                    .unwrap_err()
+                    .code,
+                "unconfirmed"
+            );
+        }
+    }
+
+    #[test]
+    fn stop_and_save_blocks_concurrent_control_request_from_saving_late_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stop_control_race.sqlite");
+        let engine = Arc::new(Engine::open(&path).unwrap());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (proceed_tx, proceed_rx) = mpsc::channel();
+        engine.shared.lock().unwrap().stop_control_barrier = Some((entered_tx, proceed_rx));
+
+        let e_stop = engine.clone();
+        let t_stop = thread::spawn(move || e_stop.stop_and_save());
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // While `stop_and_save` holds `control_worker` before setting `stop_requested`, a
+        // concurrent `Engine::request(Action::Start)` must block on `control_worker` rather than
+        // spawning a worker and writing a control row after the clean stop.
+        let (req_done_tx, req_done_rx) = mpsc::channel();
+        let e_req = engine.clone();
+        let t_req = thread::spawn(move || {
+            let res = e_req.request(Action::Start);
+            let _ = req_done_tx.send(res);
+        });
+        assert!(
+            req_done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "Engine::request bypassed stop_and_save's control_worker lock"
+        );
+        proceed_tx.send(()).unwrap();
+        t_stop.join().unwrap().unwrap();
+        let req_res = req_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Engine::request did not finish");
+        t_req.join().unwrap();
+        assert!(
+            req_res.is_err(),
+            "concurrent Engine::request must be refused after stop_and_save: {req_res:?}"
+        );
+        // Reopen and verify no Start control row was saved after the clean stop.
+        drop(engine);
+        let reopened = Engine::open(&path).unwrap();
+        assert!(!reopened.snapshot().running);
+        assert!(
+            !reopened
+                .snapshot()
+                .history
+                .iter()
+                .any(|entry| entry.status == Status::Running),
+            "no late Start row may be saved after stop_and_save"
+        );
     }
 }

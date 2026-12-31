@@ -1,6 +1,9 @@
 //! Synchronous trusted source evidence. Provider protocols and evaluator history live elsewhere.
 use crate::strategy::{self, *};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 const BINDINGS: usize = 128;
 const VIEW_BYTES: usize = 256 * 1024;
@@ -252,18 +255,18 @@ pub enum Preparation {
 }
 #[derive(Clone, Debug)]
 pub struct MarketView {
-    pub descriptor: MarketDescriptor,
+    pub descriptor: Arc<MarketDescriptor>,
     pub verified: bool,
     pub preparation: Preparation,
 }
 #[derive(Clone, Debug)]
 pub struct BindingView {
-    pub binding: BindingDescriptor,
-    pub requirement: SourceRequirement,
+    pub binding: Arc<BindingDescriptor>,
+    pub requirement: Arc<SourceRequirement>,
     pub capabilities: Capabilities,
     pub value: Option<Decimal>,
-    pub provider_identity: Option<String>,
-    pub provider_time_utc: Option<String>,
+    pub provider_identity: Option<Arc<str>>,
+    pub provider_time_utc: Option<Arc<str>>,
     pub age_ms: Option<u64>,
     pub valid_until_ms: u64,
     pub usable: bool,
@@ -286,7 +289,7 @@ pub struct SourceSnapshot {
     pub bindings: Vec<BindingView>,
 }
 struct Bound {
-    descriptor: BindingDescriptor,
+    descriptor: Arc<BindingDescriptor>,
     requirement: usize,
     caps: Capabilities,
     stream: Stream,
@@ -298,14 +301,14 @@ struct Bound {
     initialized: bool,
     valid_until: u64,
     receipt: Option<u64>,
-    provider_identity: Option<String>,
-    provider_time: Option<String>,
+    provider_identity: Option<Arc<str>>,
+    provider_time: Option<Arc<str>>,
     coverage: Option<(u64, u64)>,
     recovery_at: u64,
     reason: Option<Unavailable>,
 }
 struct Market {
-    descriptor: MarketDescriptor,
+    descriptor: Arc<MarketDescriptor>,
     verified: bool,
     entered: bool,
     ready_since: Option<u64>,
@@ -314,6 +317,8 @@ struct Market {
 pub struct SourceState {
     owner: u64,
     requirements: Vec<SourceRequirement>,
+    /// The same requirements, shared with every snapshot instead of copied into it.
+    shared: Vec<Arc<SourceRequirement>>,
     bindings: Vec<Bound>,
     series: &'static strategy::MarketSeries,
     markets: Vec<Market>,
@@ -438,6 +443,7 @@ impl SourceState {
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                 .map_err(|_| failure("resource_limit"))?,
             series,
+            shared: requirements.iter().cloned().map(Arc::new).collect(),
             requirements,
             bindings: Vec::new(),
             markets: Vec::new(),
@@ -461,7 +467,7 @@ impl SourceState {
                 state.series_id = Some(m.series_id.clone());
             }
             state.markets.push(Market {
-                descriptor: m.clone(),
+                descriptor: Arc::new(m.clone()),
                 verified: false,
                 entered: false,
                 ready_since: None,
@@ -520,7 +526,11 @@ impl SourceState {
         {
             return Err(failure("resource_limit"));
         }
-        let mut markets: Vec<_> = self.markets.iter().map(|m| m.descriptor.clone()).collect();
+        let mut markets: Vec<_> = self
+            .markets
+            .iter()
+            .map(|m| (*m.descriptor).clone())
+            .collect();
         if let Some(m) = extra {
             markets.push(m.clone());
         }
@@ -578,7 +588,7 @@ impl SourceState {
                 Source::Kraken => Stream::Kraken,
             };
             self.bindings.push(Bound {
-                descriptor: b.clone(),
+                descriptor: Arc::new(b.clone()),
                 requirement,
                 caps: caps
                     .iter()
@@ -768,7 +778,7 @@ impl SourceState {
                         .find(|b| b.descriptor.binding_id == u.binding.binding_id)
                         .ok_or_else(|| failure("identity_mismatch"))?;
                     if b.stream != stream
-                        || b.descriptor != u.binding
+                        || *b.descriptor != u.binding
                         || self.requirements[b.requirement].unit != u.unit
                         || ids.contains(&u.binding.binding_id)
                     {
@@ -884,6 +894,8 @@ impl SourceState {
                     }
                 }
                 let mut effect = self.effect(c, vec![changes], accepted_coverage, &ids)?;
+                let identity: Option<Arc<str>> = envelope.provider_identity.map(Into::into);
+                let time: Option<Arc<str>> = envelope.provider_time_utc.map(Into::into);
                 for u in updates {
                     let b = self
                         .bindings
@@ -904,8 +916,8 @@ impl SourceState {
                             _ => (),
                         }
                         b.receipt = Some(c.receipt_ms);
-                        b.provider_identity = envelope.provider_identity.clone();
-                        b.provider_time = envelope.provider_time_utc.clone();
+                        b.provider_identity = identity.clone();
+                        b.provider_time = time.clone();
                     }
                     if let Some(until) = u.valid_until_ms {
                         b.valid_until = if b.caps.current.is_none() { until } else { 0 };
@@ -1040,7 +1052,7 @@ impl SourceState {
                     self.series_id = Some(descriptor.series_id.clone());
                 }
                 self.markets.push(Market {
-                    descriptor,
+                    descriptor: Arc::new(descriptor),
                     verified: false,
                     entered: false,
                     ready_since: None,
@@ -1068,7 +1080,7 @@ impl SourceState {
                 let index = self
                     .markets
                     .iter()
-                    .position(|m| m.descriptor == expected)
+                    .position(|m| *m.descriptor == expected)
                     .ok_or_else(|| failure("identity_mismatch"))?;
                 if [
                     &replacement.series_id,
@@ -1111,7 +1123,7 @@ impl SourceState {
                         | (1 << Stream::Metadata.index());
                     return Err(failure("identity_mismatch"));
                 }
-                self.markets[index].descriptor = replacement;
+                self.markets[index].descriptor = Arc::new(replacement);
                 self.current = self
                     .markets
                     .iter()
@@ -1443,21 +1455,18 @@ impl SourceState {
             return Preparation::Identified;
         }
         for (r, requirement) in self.requirements.iter().enumerate() {
-            let matching: Vec<_> = self
-                .bindings
-                .iter()
-                .filter(|b| {
-                    b.requirement == r
-                        && market_id_of(&b.descriptor.scope)
-                            .is_none_or(|id| id == m.descriptor.market_id)
-                })
-                .collect();
-            if matching.is_empty()
-                || (requirement.side == Some(SourceSide::Selected) && matching.len() != 2)
-                || matching
-                    .iter()
-                    .any(|b| !self.usable(b, now) || !self.history_ready(b, now, coverage))
-            {
+            let mut matching = 0;
+            for b in self.bindings.iter().filter(|b| {
+                b.requirement == r
+                    && market_id_of(&b.descriptor.scope)
+                        .is_none_or(|id| id == m.descriptor.market_id)
+            }) {
+                if !self.usable(b, now) || !self.history_ready(b, now, coverage) {
+                    return Preparation::Collecting;
+                }
+                matching += 1;
+            }
+            if matching == 0 || (requirement.side == Some(SourceSide::Selected) && matching != 2) {
                 return Preparation::Collecting;
             }
         }
@@ -1466,6 +1475,34 @@ impl SourceState {
     /// Retained market identities in snapshot order, without constructing a view.
     pub fn market_ids(&self) -> impl Iterator<Item = &str> {
         self.markets.iter().map(|m| m.descriptor.market_id.as_str())
+    }
+    /// The market entered last, as a snapshot gives it.
+    pub fn current_market(&self) -> Option<&str> {
+        self.current.as_deref()
+    }
+    /// A snapshot's markets, and whether each is verified, without constructing a view.
+    pub fn markets(
+        &self,
+        now: u64,
+    ) -> Result<impl Iterator<Item = (&Arc<MarketDescriptor>, bool)>, SourceFailure> {
+        if now < self.last_at {
+            return Err(failure("invalid_request"));
+        }
+        Ok(self.markets.iter().map(|m| (&m.descriptor, m.verified)))
+    }
+    /// A snapshot's bindings, and whether each is initialized, without constructing a view.
+    pub fn bindings(
+        &self,
+        now: u64,
+    ) -> Result<
+        impl Iterator<Item = (&Arc<BindingDescriptor>, &Arc<SourceRequirement>, bool)>,
+        SourceFailure,
+    > {
+        if now < self.last_at {
+            return Err(failure("invalid_request"));
+        }
+        let requirement = |b: &Bound| &self.shared[b.requirement];
+        Ok((self.bindings.iter()).map(move |b| (&b.descriptor, requirement(b), b.initialized)))
     }
 
     pub fn snapshot(&self, now: u64) -> Result<SourceSnapshot, SourceFailure> {
@@ -1504,8 +1541,8 @@ impl SourceState {
                             + r.input_id.len()
                             + r.instrument.len()
                             + r.field.len()
-                            + b.provider_identity.as_ref().map_or(0, String::len)
-                            + b.provider_time.as_ref().map_or(0, String::len))
+                            + b.provider_identity.as_ref().map_or(0, |s| s.len())
+                            + b.provider_time.as_ref().map_or(0, |s| s.len()))
                 })
                 .sum::<usize>();
         if estimate > VIEW_BYTES {
@@ -1555,7 +1592,7 @@ impl SourceState {
                 .iter()
                 .map(|b| BindingView {
                     binding: b.descriptor.clone(),
-                    requirement: self.requirements[b.requirement].clone(),
+                    requirement: self.shared[b.requirement].clone(),
                     capabilities: b.caps,
                     value: b.value,
                     provider_identity: b.provider_identity.clone(),
@@ -1593,6 +1630,215 @@ fn market_id_of(scope: &BindingScope) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The text a run's saved receipts are compared with after a restart, byte for byte.
+    #[test]
+    fn an_input_receipt_keeps_its_exact_text() {
+        use crate::paper::{Book, Input, InputContext, Payload, SettlementManifestEntry};
+        let token = |stream| StreamToken {
+            stream,
+            owner: 1,
+            generation: 1,
+        };
+        let decimal = |text: &str| Decimal::parse(text).unwrap();
+        let receipt = |payload| {
+            Input {
+                context: InputContext {
+                    run_id: 7,
+                    generation: 3,
+                    last_value_transaction: 0,
+                    tokens: STREAMS.map(token),
+                    epoch_ms: 0,
+                },
+                ordinal: 12,
+                virtual_ms: 5000,
+                payload,
+            }
+            .canonical()
+            .map_err(|failure| failure.code)
+        };
+        let event = |event| Envelope {
+            clock: Clock {
+                at_ms: 5000,
+                receipt_ms: 4990,
+                received_through_ms: 5001,
+                completed_frontier_ms: 4000,
+            },
+            provider_identity: Some("a\"b\\\u{1}é[".into()),
+            provider_time_utc: None,
+            event,
+        };
+        let source = |inner| receipt(Payload::Source(event(inner)));
+        let head = r#"["paper_input_v1","7","3","12","5000","#;
+        let wrap = |inner: &str| {
+            Ok(format!(
+                r#"{head}["source","5000","4990","5001","4000","a\"b\\\u0001é[",null,{inner}]]"#
+            ))
+        };
+        assert_eq!(
+            source(SourceEvent::Connection {
+                provider: Provider::Kalshi,
+                token: token(Stream::Book),
+                state: Connection::Open,
+            }),
+            wrap(r#"["connection","Kalshi","Open"]"#)
+        );
+        assert_eq!(
+            source(SourceEvent::Subscription {
+                stream: Stream::Brti,
+                token: token(Stream::Brti),
+                state: Subscription::Acknowledged,
+            }),
+            wrap(r#"["subscription","Brti","Acknowledged"]"#)
+        );
+        assert_eq!(
+            source(SourceEvent::Metadata {
+                token: token(Stream::Metadata),
+                market_id: "M[".into(),
+                verified: true,
+            }),
+            wrap(r#"["metadata","M[",true]"#)
+        );
+        assert_eq!(
+            source(SourceEvent::Boundary {
+                market_id: "M".into()
+            }),
+            wrap(r#"["boundary","M"]"#)
+        );
+        assert_eq!(source(SourceEvent::Advance), wrap(r#"["advance"]"#));
+        assert_eq!(
+            source(SourceEvent::RegisterMarket {
+                token: token(Stream::Metadata),
+                descriptor: MarketDescriptor {
+                    series_id: "S".into(),
+                    market_id: "M".into(),
+                    contract_id: "C".into(),
+                    open_ms: -5,
+                    close_ms: 900_000,
+                },
+                bindings: vec![],
+                capabilities: vec![],
+            }),
+            wrap(r#"["register","S","M","C","-5","900000"]"#)
+        );
+        let update = |binding_id, input: &str, scope, value| BindingUpdate {
+            binding: BindingDescriptor {
+                binding_id,
+                input_id: input.into(),
+                scope,
+            },
+            unit: RuleUnit::ContractCents,
+            value,
+            valid_until_ms: (binding_id == 1).then_some(9000),
+        };
+        let contract = || BindingScope::Contract {
+            market_id: "M".into(),
+            contract_id: "C".into(),
+            side: Side::No,
+        };
+        let observed = Some(ValueUpdate::Observation {
+            number: 44,
+            value: decimal("37.05"),
+        });
+        assert_eq!(
+            source(SourceEvent::Update {
+                stream: Stream::Book,
+                token: token(Stream::Book),
+                updates: vec![
+                    update(1, "ask", contract(), observed),
+                    update(
+                        2,
+                        "ref",
+                        BindingScope::Market {
+                            market_id: "M".into()
+                        },
+                        Some(ValueUpdate::Initialize(decimal("-0.5")))
+                    ),
+                    update(3, "spot", BindingScope::Underlying, None),
+                ],
+                coverage: vec![CoverageFact {
+                    binding_id: 3,
+                    start_ms: 1,
+                    end_ms: 5000,
+                }],
+            }),
+            wrap(
+                r#"["update","Book",[[1,"ask",["contract","M","C","no"],"ContractCents",["observation","44","37.05"],"9000"],[2,"ref",["market","M"],"ContractCents",["initialize","-0.5"],null],[3,"spot",["underlying"],"ContractCents",null,null]],[[3,"1","5000"]]]"#
+            )
+        );
+        assert_eq!(
+            source(SourceEvent::Update {
+                stream: Stream::Coinbase,
+                token: token(Stream::Coinbase),
+                updates: vec![],
+                coverage: vec![],
+            }),
+            wrap(r#"["update","Coinbase",[],[]]"#)
+        );
+        let book = |source_generation| Book {
+            source_market_id: "M".into(),
+            source_contract_id: "C".into(),
+            side: Side::No,
+            binding_id: 1,
+            source_generation,
+            value_transaction: 0,
+            observation_number: 44,
+            ask: decimal("37.05"),
+            available_millionths: 120_000_000,
+            accepted_ms: 5000,
+            valid_until_ms: 9000,
+        };
+        let quoted = r#"["book","M","C","no",1,"3","0","44","37.05","120000000","5000","9000"]"#;
+        assert_eq!(
+            receipt(Payload::Book(book(3))),
+            Ok(format!("{head}{quoted}]"))
+        );
+        assert_eq!(receipt(Payload::Book(book(2))), Err("stale_result"));
+        let both = |books: Vec<Book>| {
+            receipt(Payload::SourceBook {
+                envelope: event(SourceEvent::Update {
+                    stream: Stream::Book,
+                    token: token(Stream::Book),
+                    updates: vec![update(1, "ask", contract(), observed)],
+                    coverage: vec![],
+                }),
+                books,
+            })
+        };
+        let inner = r#"["source","5000","4990","5001","4000","a\"b\\\u0001é[",null,["update","Book",[[1,"ask",["contract","M","C","no"],"ContractCents",["observation","44","37.05"],"9000"]],[]]]"#;
+        assert_eq!(
+            both(vec![book(0)]),
+            Ok(format!(r#"{head}["source_book",{inner},[{quoted}]]]"#))
+        );
+        assert_eq!(both(vec![]), Err("resource_limit"));
+        assert_eq!(both(vec![book(0), book(0)]), Err("unavailable_evidence"));
+        assert_eq!(
+            receipt(Payload::Advance),
+            Ok(format!(r#"{head}["advance"]]"#))
+        );
+        assert_eq!(
+            receipt(Payload::Settlement(SettlementManifestEntry {
+                source_market_id: "M".into(),
+                source_contract_id: "C".into(),
+                close_ms: 4000,
+                outcome_id: "O".into(),
+                winning_side: Side::Yes,
+                available_ms: 4500,
+            })),
+            Ok(format!(
+                r#"{head}["settlement",{{"available_ms":4500,"close_ms":4000,"outcome_id":"O","source_contract_id":"C","source_market_id":"M","winning_side":"yes"}}]]"#
+            ))
+        );
+        for (text, millionths) in [
+            ("0", 0),
+            ("0.000001", 1),
+            ("-0.1", -100_000),
+            ("12.345", 12_345_000),
+            ("999999999999.999999", 999_999_999_999_999_999),
+        ] {
+            assert_eq!(decimal(text).millionths(), millionths);
+            assert_eq!(decimal(text).to_string(), text);
+        }
+    }
     #[test]
     fn checked_source_counters_fail_closed_and_fixed_records_have_bounded_sizes() {
         let strategy=ValidatedStrategy::parse(r#"{"format":2,"name":"Counters","inputs":[{"id":"p","source":"coinbase","instrument":"btc_usd","field":"last_trade","unit":"usd_per_btc"}],"purchase_options":[{"id":"buy","side":{"type":"fixed","side":"yes"},"when":{"type":"compare","left":{"reference":"p"},"comparison":"greater_than","right":{"value":"1","unit":"usd_per_btc"}}}]}"#).unwrap();

@@ -3433,6 +3433,24 @@ pub(crate) mod tests {
             );
             self.kalshi(&bytes, at);
         }
+        /// A book message of market `n` after one that never arrived: a real gap.
+        fn book_gap(&mut self, n: i64, at: u64) {
+            self.seq[0] += 2;
+            let bytes = format!(
+                r#"{{"type":"orderbook_delta","sid":1,"seq":{},"msg":{{"market_ticker":"{}","side":"no","price_dollars":"0.60","delta_fp":"1"}}}}"#,
+                self.seq[0],
+                ticker(n)
+            );
+            self.kalshi(&bytes, at);
+        }
+        /// Kalshi's lifecycle notice number `seq` about market `n`, on subscription 4.
+        fn notice(&mut self, n: i64, seq: u64, at: u64) {
+            let bytes = format!(
+                r#"{{"type":"market_lifecycle_v2","sid":4,"seq":{seq},"msg":{{"market_ticker":"{}"}}}}"#,
+                ticker(n)
+            );
+            self.kalshi(&bytes, at);
+        }
         /// BRTI subscribed and listed on the shared Kalshi socket.
         fn brti(&mut self, at: u64) {
             self.kalshi(
@@ -3605,6 +3623,33 @@ pub(crate) mod tests {
             if let Err(error) = self.observed.step(&mut self.driver, frame, &self.stop) {
                 panic!("read at {at}: {error:?}");
             }
+        }
+        /// A read at `at` in which the source worker, on its own thread, meets a book gap in market
+        /// `n` after the read checked its view and before it is finished.
+        fn read_with_a_gap_inside(&mut self, n: i64, at: u64) {
+            self.sources.worker.advance(at, |_| Ok(())).unwrap();
+            let published = self.sources.worker.snapshot(at).unwrap();
+            let (begin, begun) = std::sync::mpsc::channel();
+            let (finish, finished) = std::sync::mpsc::channel();
+            published.during_next_read(move || {
+                begin.send(()).unwrap();
+                finished.recv_timeout(Duration::from_secs(10)).unwrap();
+            });
+            let sources = &mut self.sources;
+            let mut frame = std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    begun.recv().unwrap();
+                    sources.book_gap(n, at);
+                    finish.send(()).unwrap();
+                });
+                published.paper_frame(Some(&[])).unwrap()
+            });
+            assert!(!frame.deferred);
+            frame.read_utc = frame.now_utc;
+            behind(&mut frame);
+            self.observed
+                .step(&mut self.driver, frame, &self.stop)
+                .unwrap();
         }
         /// Reads every `step` ms after `from` through `to`, after `feed` at each read's time.
         fn hold(&mut self, from: u64, to: u64, step: u64, mut feed: impl FnMut(&mut Sources, u64)) {
@@ -3839,6 +3884,103 @@ pub(crate) mod tests {
         h.read(open(0) + 1200);
         assert_eq!(h.disconnects(), 1);
         assert_eq!(h.bought(0), ("10".into(), "1".into()));
+    }
+    /// A missed book message just before an opening is no lifecycle notice: the read that crosses
+    /// the opening reports it, once, and nothing is bought at the price from before it (issue #180).
+    #[test]
+    fn a_gap_just_before_an_opening_is_lost_in_the_crossing_read() {
+        for notice in [false, true] {
+            let mut h = Live::new(Some(&yes_at_most_50()));
+            h.sources.list(&[0], None, 0);
+            h.sources.kalshi(
+                r#"{"type":"subscribed","msg":{"sid":4,"channel":"market_lifecycle_v2"}}"#,
+                0,
+            );
+            h.sources.book(0, (40, "100"), (70, "100"), 0);
+            h.read(open(0) - 1000);
+            h.sources.book_gap(0, open(0) - 50);
+            if notice {
+                h.sources.notice(0, 1, open(0) - 40);
+            }
+            h.read(open(0) + 200);
+            assert_eq!(h.bought(0), ("0".into(), "0".into()), "notice: {notice}");
+            assert_eq!(h.disconnects(), 1);
+            h.read(open(0) + 400);
+            assert_eq!(h.bought(0), ("0".into(), "0".into()));
+            assert_eq!(h.disconnects(), 1, "the one gap was reported again");
+        }
+    }
+    /// A gap on Kalshi trades, which this strategy does not read, does not turn the notice at an
+    /// opening into a loss of the book.
+    #[test]
+    fn an_unread_trades_gap_with_the_notice_at_an_opening_does_not_miss_it() {
+        let mut h = Live::new(Some(&yes_at_most_50()));
+        h.sources.list(&[0], None, 0);
+        for (sid, channel) in [(3, "trade"), (4, "market_lifecycle_v2")] {
+            h.sources.kalshi(
+                &format!(r#"{{"type":"subscribed","msg":{{"sid":{sid},"channel":"{channel}"}}}}"#),
+                0,
+            );
+        }
+        let trade = |seq: u64| {
+            format!(
+                r#"{{"type":"trade","sid":3,"seq":{seq},"msg":{{"market_ticker":"{}","trade_id":"t{seq}","yes_price_dollars":"0.40","no_price_dollars":"0.60"}}}}"#,
+                ticker(0)
+            )
+        };
+        h.sources.kalshi(&trade(1), 0);
+        h.sources.book(0, (40, "100"), (70, "100"), 0);
+        h.read(open(0) - 1000);
+        h.sources.kalshi(&trade(3), open(0) + 50);
+        h.sources.notice(0, 1, open(0) + 100);
+        h.read(open(0) + 200);
+        assert_eq!(h.disconnects(), 0);
+        assert_eq!(h.bought(0), ("10".into(), "1".into()));
+        h.read(open(0) + 400);
+        assert_eq!(h.disconnects(), 1);
+    }
+    /// A gap that lands inside a read belongs to the next one, whose view shows it: the old price
+    /// is dropped there and buys nothing at the opening that follows (issue #180).
+    #[test]
+    fn a_gap_inside_a_read_never_leaves_its_old_ask_to_buy_at() {
+        let mut h = Live::new(Some(&yes_at_most_50()));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (40, "100"), (70, "100"), 0);
+        h.read(open(0) - 1000);
+        h.read_with_a_gap_inside(0, open(0) - 600);
+        h.read(open(0) - 300);
+        assert_eq!(h.disconnects(), 1);
+        h.read(open(0) + 200);
+        assert_eq!(h.bought(0), ("0".into(), "0".into()));
+        assert_eq!(h.disconnects(), 1);
+    }
+    /// The same for a sale: the stop-loss does not sell at the bid from before the gap, and sells
+    /// once a new snapshot shows the bid again.
+    #[test]
+    fn a_gap_inside_a_read_never_leaves_its_old_bid_to_sell_at() {
+        let text = with_a_stop_loss().replace(
+            r#""id":"stop_loss","#,
+            r#""id":"stop_loss","during":{"start_seconds":60,"end_seconds":900},"#,
+        );
+        let mut h = Live::new(Some(&text));
+        h.sources.list(&[0], None, 0);
+        h.sources.book(0, (40, "100"), (61, "100"), 0);
+        h.read(open(0) - 1000);
+        h.read(open(0) + 200);
+        assert_eq!(h.bought(0), ("10".into(), "1".into()));
+        let sold = |h: &Live| h.receipt(0).unwrap().exit.is_some();
+        h.sources
+            .book(0, (40, "100"), (70, "100"), open(0) + 58_000);
+        h.read(open(0) + 58_100);
+        h.read_with_a_gap_inside(0, open(0) + 59_000);
+        h.read(open(0) + 59_500);
+        h.read(open(0) + 60_200);
+        assert!(!sold(&h), "sold at the bid from before the gap");
+        assert_eq!(h.disconnects(), 1);
+        h.sources
+            .book(0, (40, "100"), (70, "100"), open(0) + 61_000);
+        h.read(open(0) + 61_200);
+        assert!(sold(&h));
     }
     /// Kraken's largest burst seen between two reads was 180 records (issue #177): it is kept
     /// whole, while more than the queue holds is still a loss.

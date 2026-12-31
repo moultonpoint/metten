@@ -146,6 +146,9 @@ pub struct Paper {
     /// Every loss and connection line logged for this series.
     #[cfg(test)]
     logged: Vec<String>,
+    /// Runs once inside the next read, after it checked its view and before it takes anything.
+    #[cfg(test)]
+    during_read: Option<Box<dyn FnOnce() + Send>>,
 }
 /// What the Kalshi provider task last met. Only a task that will connect again says other than
 /// `Answered`: a wait without a limit must be one that can end.
@@ -1856,6 +1859,10 @@ impl SourceView {
         paper.reader = Arc::downgrade(&reader);
         Ok(reader)
     }
+    #[cfg(test)]
+    pub fn during_next_read(&self, event: impl FnOnce() + Send + 'static) {
+        self.paper.lock().unwrap().during_read = Some(Box::new(event));
+    }
     /// The published facts an observed paper run translates. Times are UTC ms on the source owner's
     /// clock. With `wanted`, the driver's read: it asks the metadata task to read those markets'
     /// final results after close (markets still wanted keep their place in the read rotation, new
@@ -1931,6 +1938,10 @@ impl SourceView {
                 return deferred(&mut paper);
             }
         };
+        #[cfg(test)]
+        if let Some(event) = paper.during_read.take() {
+            event();
+        }
         // Never pass a frame accepted by transport but still awaiting its decoding slot.
         let mut now = snapshot.at_ms;
         for pending in paper.pending.values() {
@@ -4735,6 +4746,36 @@ mod tests {
             [coinbase]
         );
         drop(first);
+    }
+    /// A deferred read takes nothing, so it leaves the counters of the last read that did: a change
+    /// held across a restart that a deferred read met is still dropped (issue #180).
+    #[test]
+    fn a_deferred_read_does_not_take_over_the_stream_counters() {
+        use metten_engine::sources::Stream;
+        let mut worker = paper_worker();
+        worker.epoch = Instant::now() - Duration::from_secs(1);
+        worker.epoch_utc_ms -= 1000;
+        let (receipt, accepted) = PaperReceipt::begin(&worker.paper).unwrap();
+        let at = accepted.duration_since(worker.epoch).as_millis() as u64;
+        let view = worker.snapshot(at + 100).unwrap();
+        let _reading = view.paper_frame(Some(&[])).unwrap();
+        let book = Stream::Book as usize;
+        let coinbase = Stream::Coinbase as usize;
+        {
+            let mut paper = worker.paper.lock().unwrap();
+            paper.changes.push((at, book, vec![]));
+            paper.changes.push((at, coinbase, vec![]));
+        }
+        revoke_gates(&worker.gates, &[Stream::Book]).unwrap();
+        assert!(view.paper_frame(Some(&[])).unwrap().deferred);
+        let restarted = worker.snapshot(at + 100).unwrap();
+        assert!(!restarted.paper_frame(Some(&[])).unwrap().deferred);
+        drop(receipt);
+        let resumed = restarted.paper_frame(Some(&[])).unwrap();
+        assert_eq!(
+            resumed.changes.iter().map(|c| c.1).collect::<Vec<_>>(),
+            [coinbase]
+        );
     }
     /// The reader's own read registers its thread; the running source owner's next publication
     /// after a change is queued wakes it before the heartbeat.

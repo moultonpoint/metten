@@ -5,9 +5,13 @@ It reads the files of `metten replay --markets-file` (docs/strategies/replay.md)
 which holds every number of the round. It prints no result before the tuning score or a planned look.
 
   freeze     before the first replay: note the program, the strategy files and the settings
-  check      judge nothing, but fix a day's lists before its replay, and check its recording against them
+  check      fix a day's lists before its replay, and check its recording against them. The lists never change
+             after the first check. The recording must pass before the day can be sealed or scored; copy it again
+             and repeat the check if it does not
   seal       store a day's replay unseen. Prints only "done" or an error, and removes the replay's files
-  failed     note a replay that gave no file at all
+  failed     count a failure that `seal` cannot see: a replay that gave no file, or, with --recording, a
+             recording that does not pass its check however often it is copied. It looks at the recording again
+             and counts only a fault it finds
   compare    does another program give the same trades? Prints only "same" or "different"
   tuning     score the tuning days and name the ideas that go on
   look       score the holdout at a planned number of good days
@@ -247,7 +251,7 @@ class Round:
         text = self.file.read()
         self.needs_newline = bool(text) and not text.endswith("\n")
         self.frozen = self.tuning = None
-        self.programs, self.days, self.sealed, self.looks = {}, {}, {}, {}
+        self.programs, self.days, self.recordings, self.sealed, self.looks = {}, {}, {}, {}, {}
         self.failures, self.failures_since_resume, self.looked_elsewhere = [], [], []
         for number, line in enumerate(text.split("\n"), 1):
             if re.match(rf"\S*\s+{MARK}\s", line):
@@ -278,6 +282,8 @@ class Round:
             self.frozen = said
         elif kind == "day":
             once(self.days, said["day"])
+        elif kind == "recording":
+            self.recordings[said["day"]] = said["faults"]
         elif kind == "sealed":
             once(self.sealed, said["day"])
         elif kind == "failed":
@@ -376,6 +382,12 @@ class Round:
             raise Refused(f"{day} is left out, and stays out")
         return day
 
+    def recording_passed(self, day):
+        """Refuse a day whose recording did not pass its latest check before the seal."""
+        faults = self.recordings.get(day, ["no check was finished"])
+        if faults:
+            raise Refused(f"{day}: its recording has not passed its check: {'; '.join(faults)}")
+
     def day_lists(self, day):
         path = self.folder / f"{day.replace(':', '')}.day"
         if digest(path) != self.days[day]["sha256"]:
@@ -400,14 +412,13 @@ class Round:
             raise Refused("no idea is left in this round")
         return finalists - settled, finalists
 
-    def fail(self, day, reason, ideas, replays):
+    def fail(self, day, reason, ideas, replays, again="Delete this replay unread and replay the day once more"):
         """Count a failed replay of a day, and say what comes next."""
         if replays and any(replays == failure["replays"] for failure in self.failures):
             raise Refused(f"{day}: this same replay was already counted as failed")
         self.note("failed", {"day": day, "reason": reason, "ideas": sorted(ideas), "replays": replays})
         out = day in self.left_out()
-        text = f"{day}: {reason}. " + ("It failed twice: the day is left out for every idea" if out else
-                                       "Delete this replay unread and replay the day once more")
+        text = f"{day}: {reason}. " + ("It failed twice: the day is left out for every idea" if out else again)
         stopped = self.why_stopped()
         if stopped:
             raise Refused(f"{text}. STOP, {stopped}: ask the person in charge", STOP)
@@ -599,32 +610,41 @@ def check(round_, args):
     for name in sorted(series):
         mine = [market for ticker, market in markets.items() if ticker.split("-")[0] == name]
         print(f"{day}: {name} {len(mine)} markets listed, {sum(market['lost'] for market in mine)} lost")
-    faults = check_recording(args.recording, files, begin)
+    faults, told = check_recording(args.recording, files, begin)
+    print("\n".join(told))
+    # A sealed day keeps the check it was sealed with.
+    if day not in round_.sealed and round_.recordings.get(day) != faults:
+        round_.note("recording", {"day": day, "faults": faults})
     if faults:
-        raise Refused(f"{day}: the recording is not as it should be: {'; '.join(faults)}. Nothing is counted: "
-                      "copy it again and repeat this check. If it stays so, its replay decides whether the day is left out")
+        raise Refused(f"{day}: the recording is not as it should be: {'; '.join(faults)}. Nothing is counted, "
+                      "and the day cannot be sealed: copy it again and repeat this check. If every copy has the fault, "
+                      "use failed --recording")
     print("done")
 
 
 def check_recording(folder, files, begin):
-    """Print the holes of a day's recording, and return what is wrong with its files."""
+    """What is wrong with the files of a day's recording, and its holes and hours in words."""
     scan = runpy.run_path(str(Path(__file__).with_name("strategy-loop-eval.py")))["scan_tape"]
     try:
         there = {path.name for path in folder.iterdir() if path.name.lower().endswith((".jsonl", ".jsonl.gz"))}
     except OSError as error:
         raise Refused(f"cannot read the recording {folder}: {error.strerror}") from None
     faults = [f"{name} is not in the day's list" for name in sorted(there - {name for *_, name in files})]
-    end, before, recorded = begin, "the day's start", 0
+    end, before, recorded, told = begin, "the day's start", 0, []
     for sha, size, name in sorted(files, key=lambda file: file[2]):
         path = folder / name
         if name not in there or not path.is_file():
             faults.append(f"{name} is missing")
             continue
-        if path.stat().st_size != int(size):
-            faults.append(f"{name} has another size than in the day's list")
-        elif digest(path) != sha:
-            faults.append(f"{name} has another checksum than in the day's list")
-        first, last, _, damage = scan(path)
+        try:
+            if path.stat().st_size != int(size):
+                faults.append(f"{name} has another size than in the day's list")
+            elif digest(path) != sha:
+                faults.append(f"{name} has another checksum than in the day's list")
+            first, last, _, damage = scan(path)
+        except (OSError, Refused):
+            faults.append(f"{name} cannot be read")
+            continue
         if damage or first is None:
             faults.append(f"{name} {damage or 'has no readable frames'}")
         if first is None:
@@ -632,13 +652,12 @@ def check_recording(folder, files, begin):
         if before != "the day's start" and first + MINUTE_MS < end:
             faults.append(f"{name} starts before the end of {before}")
         if first - end > MINUTE_MS:
-            print(f"Hole of {(first - end) / MINUTE_MS:.1f} minutes between {before} and {name}")
+            told.append(f"Hole of {(first - end) / MINUTE_MS:.1f} minutes between {before} and {name}")
         recorded += max(0, min(last, begin + DAY_MS) - max(first, begin))
         end, before = max(end, last), name
     if begin + DAY_MS - end > MINUTE_MS:
-        print(f"Hole of {(begin + DAY_MS - end) / MINUTE_MS:.1f} minutes between {before} and the day's end")
-    print(f"{recorded / 3_600_000:.1f} recorded hours of 24")
-    return faults
+        told.append(f"Hole of {(begin + DAY_MS - end) / MINUTE_MS:.1f} minutes between {before} and the day's end")
+    return faults, [*told, f"{recorded / 3_600_000:.1f} recorded hours of 24"]
 
 
 def sealed_path(round_, day):
@@ -648,6 +667,7 @@ def sealed_path(round_, day):
 def seal(round_, args):
     round_.ready()
     day = round_.day_to_replay(args.day)
+    round_.recording_passed(day)
     program = round_.program(args.metten)
     must, may = round_.wanted(day)
     lists, files = round_.day_lists(day), round_.frozen["ideas"]
@@ -675,6 +695,16 @@ def failed(round_, args):
     round_.ready()
     day = round_.day_to_replay(args.day)
     round_.wanted(day)
+    if args.recording:
+        if round_.recordings.get(day) == []:
+            raise Refused(f"{day}: its recording has passed its check")
+        lists = round_.day_lists(day)
+        files = [(lists["checksums"][name], size, name) for name, size in lists["recorded"].items()]
+        faults, _ = check_recording(args.recording, files, parse_time(day))
+        if not faults:
+            raise Refused(f"{day}: nothing is wrong with this recording. Use check")
+        round_.fail(day, "the recording does not pass its check: " + "; ".join(faults), [], [],
+                    "Copy the recording again, check it and replay the day once more")
     known = {sha: idea for idea, files in round_.frozen["ideas"].items() for sha in files.values()}
     ideas = {known.get(digest(path)) for path in args.strategy}
     if None in ideas:
@@ -687,6 +717,7 @@ def open_sealed(round_, day):
     """A sealed day, if nothing about it was changed."""
     if day not in round_.sealed:
         raise Refused(f"{day} is not replayed and sealed yet")
+    round_.recording_passed(day)
     path = sealed_path(round_, day)
     if not path.is_file():
         raise Refused(f"the sealed file of {day} is missing")
@@ -880,7 +911,9 @@ def main():
     sub.add_argument("--recording", type=Path, help="the folder given to `metten replay`")
     sub.add_argument("--bad", metavar="REASON", help="note a day that was judged bad")
     command(seal, "program", "day").add_argument("replay", type=Path, nargs="+", help="the day's --markets-file files")
-    command(failed, "day").add_argument("--strategy", type=Path, nargs="+", default=[], help="whose replay failed")
+    sub = command(failed, "day").add_mutually_exclusive_group()
+    sub.add_argument("--strategy", type=Path, nargs="+", default=[], help="whose replay failed")
+    sub.add_argument("--recording", type=Path, help="the folder whose recording never passes its check")
     command(compare, "program", "commit").add_argument(
         "--day", nargs="+", action="append", default=[], metavar=("DAY", "REPLAY"))
     command(tuning)

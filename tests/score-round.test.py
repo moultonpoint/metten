@@ -9,6 +9,7 @@ import gzip
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import shutil
@@ -701,6 +702,120 @@ class RoundScoring(unittest.TestCase):
         self.check_finds("frames-2.jsonl.gz is not in the day's list")
         (folder / "frames-2.jsonl.gz").unlink()
         self.works(*self.checking(0))
+
+    def spoil(self, number):
+        """Change one bit of a recorded file after its list was written, and return how to mend it."""
+        path = self.tapes(number) / "frames-1.jsonl.gz"
+        whole = path.read_bytes()
+        path.write_bytes(whole[:-1] + bytes([whole[-1] ^ 1]))
+        return lambda: path.write_bytes(whole)
+
+    def not_sealed(self, number, why):
+        replay = self.replay(number)
+        self.refused(f"recording has not passed its check: .*{why}", *self.sealing(number, replay))
+        self.assertTrue(replay.exists())
+        self.assertEqual(self.notes("sealed") + self.notes("failed"), [])
+
+    def test_a_day_is_sealed_only_after_its_recording_passed(self):
+        self.freeze()
+        mend = self.spoil(0)
+        self.check_finds("frames-1.jsonl.gz has another checksum")
+        self.not_sealed(0, "frames-1.jsonl.gz has another checksum")
+        mend()
+        self.refused("was checked with other lists", *self.checking(0, lost=[ticker(A, opening(0, 1))]))
+        self.works(*self.checking(0))
+        self.works(*self.sealing(0))
+        self.whole_day(1)
+        self.works("tuning")
+
+    def test_a_missing_or_extra_file_at_the_check_keeps_the_day_closed(self):
+        self.freeze()
+        folder = self.tapes(0)
+        second, third = folder / "frames-1.jsonl.gz", folder / "frames-2.jsonl.gz"
+        whole = second.read_bytes()
+        second.unlink()
+        self.check_finds("frames-1.jsonl.gz is missing")
+        second.write_bytes(whole)
+        self.not_sealed(0, "frames-1.jsonl.gz is missing")
+        third.write_bytes(whole)
+        self.check_finds("frames-2.jsonl.gz is not in the day's list")
+        third.unlink()
+        self.not_sealed(0, "frames-2.jsonl.gz is not in the day's list")
+        self.works(*self.checking(0))
+        self.works(*self.sealing(0))
+
+    def test_the_latest_check_before_the_seal_decides(self):
+        self.freeze()
+        self.works(*self.checking(0))
+        mend = self.spoil(0)
+        self.check_finds("another checksum")
+        self.not_sealed(0, "another checksum")
+        mend()
+        self.works(*self.checking(0))
+        self.works(*self.sealing(0))
+        self.whole_day(1)
+        # What happens to the copy after the seal changes nothing.
+        self.spoil(0)
+        self.check_finds("another checksum")
+        self.works("tuning")
+
+    def test_a_check_that_broke_off_is_no_pass(self):
+        self.freeze()
+        words = self.checking(0)
+        with mock.patch.dict(SCORER["check"].__globals__, check_recording=mock.Mock(side_effect=RuntimeError)):
+            self.assertEqual(self.run_command(*words)[0], 1)
+        self.not_sealed(0, "no check was finished")
+
+    def test_a_lasting_fault_of_the_recording_costs_the_day(self):
+        self.freeze()
+        self.spoil(0)
+        self.check_finds("another checksum")
+        words = ["failed", day(0), "--recording", self.root / "tapes-0"]
+        self.refused("frames-1.jsonl.gz has another checksum.*once more", *words, code=3)
+        self.refused("recording has not passed its check", *self.sealing(0))
+        self.refused("left out for every idea", *words, code=4)
+        self.assertEqual([said["ideas"] for said in self.notes("failed")], [[], []])
+        for number in (1, 2):
+            self.whole_day(number)
+        out = self.works("tuning")
+        self.assertIn("Days: 2, 2030-01-02T00:00:00Z to", out)
+        self.assertIn("another checksum", out)
+
+    def test_a_fault_that_a_new_copy_mends_does_not_cost_the_day(self):
+        self.freeze()
+        mend = self.spoil(0)
+        self.check_finds("another checksum")
+        words = ["failed", day(0), "--recording", self.root / "tapes-0"]
+        self.refused("once more", *words, code=3)
+        mend()
+        self.refused("nothing is wrong with this recording", *words)
+        self.works(*self.checking(0))
+        self.refused("has passed its check", *words)
+        self.works(*self.sealing(0))
+        self.assertEqual(len(self.notes("failed")), 1)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads every file")
+    def test_an_unreadable_recorded_file_is_a_fault_too(self):
+        self.freeze()
+        folder = self.tapes(0)
+        words = self.checking(0)
+        (folder / "frames-1.jsonl.gz").chmod(0)
+        code, _, errors = self.run_command(*words)
+        self.assertEqual(code, 1)
+        self.assertIn("frames-1.jsonl.gz cannot be read", errors)
+        code, _, errors = self.run_command("failed", day(0), "--recording", folder)
+        self.assertEqual(code, 3)
+        self.assertIn("frames-1.jsonl.gz cannot be read", errors)
+
+    def test_sealed_days_without_a_passed_check_are_not_scored(self):
+        self.ready_to_look()
+        before = self.ledger.read_text()
+        for number, words in ((1, ["tuning"]), (1, ["look", 4]), (3, ["look", 4])):
+            self.ledger.write_text("".join(line for line in before.splitlines(True)
+                                           if not ("\trecording\t" in line and day(number) in line)))
+            self.refused(f"{day(number)}: its recording has not passed its check", *words)
+        self.ledger.write_text(before)
+        self.works("look", 4)
 
     def test_recorded_files_that_overlap_or_cannot_be_read_are_named(self):
         self.freeze()

@@ -60,7 +60,8 @@ Thirty trades is a floor against obvious noise, not statistical proof. The more 
 `scripts/score-round.py` is for a round planned by dates, with its own pass marks and several looks at the holdout. It scores each trade after the fee and one cent, and counts trades of the same opening time as one result. Its settings file holds the round's numbers and stays private, like its rounds file and its sealed folder. `python3 scripts/score-round.py --help` explains the files and exit codes; the order is:
 
 1. `freeze`, once, before the first replay: the program, the strategy files and the settings.
-2. For each day, `check` with its lists, or `check --bad REASON`. Then `metten replay --markets-file`, then `seal`. If `seal` ends with 3, delete the replay unread and replay the day once more.
+2. For each day, `check` with its lists, or `check --bad REASON`. The day's lists are fixed from its first `check`, but the day can be sealed or scored only once its recording has passed. If it does not pass, copy the recording again, repeat `check`, and delete unread any replay made from the failed copy: `seal` cannot tell which copy a replay read. Then `metten replay --markets-file`, then `seal`. If `seal` ends with 3, delete the replay unread and replay the day once more.
+   If every copy of the recording has the same fault, use `failed DAY --recording FOLDER`. It checks the recording again and counts the fault like a failed replay: copy, check and replay once more the first time, and leave the day out the second time.
 3. `tuning`, when the tuning days are sealed. It names the ideas that go on. Seal later days with only those.
 4. `look N`, when N good days are sealed and a look is planned there.
 

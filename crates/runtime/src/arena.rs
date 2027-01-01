@@ -775,7 +775,11 @@ impl ArenaControl {
             .unwrap_or_else(|| ledger::disconnected_sources_snapshot(None))
     }
 
+    /// Keeps how strategy `idx` ended with an error, and logs it once: nothing else does.
     pub fn set_error(&self, idx: usize, err: String) {
+        if let Some(entry) = self.entries.get(idx) {
+            eprintln!("arena strategy {}: {err}", entry.slug);
+        }
         if let Ok(mut errors) = self.errors.lock()
             && let Some(slot) = errors.get_mut(idx)
         {
@@ -971,9 +975,14 @@ fn run_arena_inner(
                     &paper_state,
                     Instant::now() + providers::SHUTDOWN,
                 );
-                let _ = engine.stop_and_save();
-                if let Err(err) = outcome {
-                    control_ref.set_error(idx, err);
+                let saved = (engine.stop_and_save())
+                    .map_err(|e| format!("its stop could not be saved and read back: {e}"));
+                let error = match (outcome, saved) {
+                    (Err(end), Err(stop)) => Some(format!("{end}; {stop}")),
+                    (outcome, saved) => outcome.and(saved.map(|()| Value::Null)).err(),
+                };
+                if let Some(error) = error {
+                    control_ref.set_error(idx, error);
                 }
             })
             .map_err(|e| format!("cannot spawn runner for {}: {e}", entry.slug))?;

@@ -922,25 +922,24 @@ fn a_short_lock_fails_no_save_that_reads_first() {
     let (_dir, path) = workspace();
     let engine = Engine::open(&path).unwrap();
     let faults = Faults::on(&path);
-    let mut driver = Driver::from_start(&engine, start(&engine, strategy(EXITS)));
-    let run = driver.context.run_id;
-    // The evidence of a decision: every ask so far was too high, and this one is not.
-    enter(&mut driver, 0);
-    let evidence = || {
-        count(
-            &path,
-            "SELECT coalesce(max(evidence_id),0) FROM paper_evidence",
-        )
+    let refused = std::cell::RefCell::new(Vec::new());
+    // One refused under the lock is named and tried again without it, to reach the next one.
+    let save = |name, save: &dyn Fn() -> Result<Reply, Failure>| {
+        faults.locked(save).unwrap_or_else(|error| {
+            refused.borrow_mut().push((name, error.code));
+            save().unwrap()
+        })
     };
-    let before = evidence();
-    faults.locked(|| quote(&mut driver, 11_000, 0, "ask", "40", 6 * ONE, 1));
-    assert!(evidence() > before);
-    assert_ne!(driver.summary.cash, "10000000000");
-
+    let first = start(&engine, strategy(EXITS));
+    let go = first.go_utc_ms;
+    let mut driver = Driver::from_start(&engine, first);
+    let run = driver.context.run_id;
+    buy(&mut driver, 0, 6);
     engine
         .paper_input(unusable(&driver, 30_000, 1))
         .unwrap_err();
-    let reply = faults.locked(|| engine.paper_reopen(run, 60_000)).unwrap();
+
+    let reply = save("reopening", &|| engine.paper_reopen(run, 60_000));
     assert_eq!(reply.summary.control_state, "active");
     driver.context = reply.context.unwrap();
     driver.ordinal = reply.summary.completed_ordinal.parse().unwrap();
@@ -949,18 +948,43 @@ fn a_short_lock_fails_no_save_that_reads_first() {
     let closed = engine.paper_input(close).unwrap().summary;
     assert_eq!(closed.control_state, "stopped");
 
-    // The settlement check of a stopped run: 6 contracts pay $1 each.
-    let results = vec![result(0, Side::Yes)];
-    let settled = faults
-        .locked(|| engine.paper_check_settlement_with(run, results))
-        .unwrap();
+    // 6 contracts pay $1 each.
+    let settled = save("the settlement check", &|| {
+        engine.paper_check_settlement_with(run, vec![result(0, Side::Yes)])
+    });
     let paid = |cash: &str| cash.parse::<i64>().unwrap();
     assert_eq!(paid(&settled.summary.cash) - paid(&closed.cash), 6 * DOLLAR);
 
     let mut second = start(&engine, strategy(EXITS));
     second.start_uuid.replace_range(35.., "2");
-    let second = faults.locked(|| engine.paper_start(second)).unwrap();
-    assert_eq!(second.summary.run_id, "2");
+    second.go_utc_ms = go + 2 * WINDOW as i64;
+    let reply = save("the start", &|| engine.paper_start(second.clone()));
+    assert_eq!(reply.summary.run_id, "2");
+    let mut driver = Driver {
+        engine: &engine,
+        context: reply.context.unwrap(),
+        ordinal: 0,
+        summary: reply.summary,
+    };
+
+    // The evidence of a decision: every ask so far was too high, and this one is not. A refusal
+    // here ends the run, so it comes last.
+    enter(&mut driver, 0);
+    let ask = quote_input(&driver, 11_000, 0, "ask", "40", 6 * ONE, Some(1));
+    let ask = next(&driver, 11_000, ask);
+    let evidence = || {
+        count(
+            &path,
+            "SELECT coalesce(max(evidence_id),0) FROM paper_evidence",
+        )
+    };
+    let before = evidence();
+    match faults.locked(|| engine.paper_input(ask)) {
+        Ok(reply) => assert_eq!(reply.summary.cash, "9749920000"),
+        Err(error) => refused.borrow_mut().push(("the evidence", error.code)),
+    }
+    assert_eq!(refused.into_inner(), []);
+    assert!(evidence() > before);
 }
 
 /// Issue #192: however many saves fail in a row, a run that ended on them is never reported as
@@ -968,83 +992,88 @@ fn a_short_lock_fails_no_save_that_reads_first() {
 /// its holding exactly once.
 #[test]
 fn a_run_whose_stop_cannot_be_saved_is_not_reported_as_running() {
+    unsaved_stop(false);
+}
+#[test]
+fn a_reopened_run_whose_stop_cannot_be_saved_is_not_reported_as_running() {
+    unsaved_stop(true);
+}
+fn unsaved_stop(reopens: bool) {
     Faults::ready();
-    for reopens in [false, true] {
-        for saves in [1, 2, 3, usize::MAX] {
-            let case = format!("reopened: {reopens}, failed saves: {saves}");
-            let (_dir, path) = workspace();
-            let engine = Engine::open(&path).unwrap();
-            let faults = Faults::on(&path);
-            let mut driver = Driver::from_start(&engine, start(&engine, strategy(EXITS)));
-            let run = driver.context.run_id;
-            buy(&mut driver, 0, 6);
-            if reopens {
-                engine
-                    .paper_input(unusable(&driver, 30_000, 1))
-                    .unwrap_err();
-                driver = reopened(&engine, run, 60_000, "60", "38");
-            }
-            let bought = driver.summary.cash.clone();
+    for saves in [1, 2, 3, usize::MAX] {
+        let case = format!("reopened: {reopens}, failed saves: {saves}");
+        let (_dir, path) = workspace();
+        let engine = Engine::open(&path).unwrap();
+        let faults = Faults::on(&path);
+        let mut driver = Driver::from_start(&engine, start(&engine, strategy(EXITS)));
+        let run = driver.context.run_id;
+        buy(&mut driver, 0, 6);
+        if reopens {
+            engine
+                .paper_input(unusable(&driver, 30_000, 1))
+                .unwrap_err();
+            driver = reopened(&engine, run, 60_000, "60", "38");
+        }
+        let bought = driver.summary.cash.clone();
 
-            faults.fail(saves);
-            let input = next(&driver, 90_000, Payload::Advance);
-            assert_eq!(engine.paper_input(input).unwrap_err().code, "storage");
-            let shown = |case: &str| {
-                for shown in [
-                    engine.paper_latest().unwrap().unwrap(),
-                    engine.paper_summary(run).unwrap(),
-                ] {
-                    assert_eq!(shown.control_state, "unresolved", "{case}");
-                    assert_eq!(shown.error_code.as_deref(), Some("storage"), "{case}");
-                    assert!(shown.pending_holdings, "{case}");
-                }
-            };
-            shown(&case);
-            let saved = || {
-                let sql = "SELECT count(*) FROM paper_runs WHERE control_state='unresolved'";
-                count(&path, sql) == 1
-            };
-            assert_eq!(saved(), saves == 1, "{case}");
-            let check = || engine.paper_check_settlement(run).unwrap_err().code;
-            if saves == usize::MAX {
-                assert_eq!(check(), "storage", "{case}");
-                assert!(engine.stop_and_save().is_err(), "{case}");
-                shown(&case);
-                assert!(!saved(), "{case}");
-            } else {
-                // The third save fails here; then the disk works and the stop is saved.
-                if saves == 3 {
-                    assert_eq!(check(), "storage", "{case}");
-                }
-                assert_eq!(check(), "unresolved", "{case}");
-                shown(&case);
-                assert!(saved(), "{case}");
-            }
-
-            // The process ends however it was left. Each later start finds one holding to settle.
-            drop(engine);
-            faults.fail(0);
-            let settled = |engine: &Engine| {
-                let results = vec![result(0, Side::Yes)];
-                let reply = engine.paper_check_settlement_with(run, results).unwrap();
-                assert_eq!(reply.summary.control_state, "stopped", "{case}");
-                assert!(!reply.summary.pending_holdings, "{case}");
-                reply.summary.cash.parse::<i64>().unwrap()
-            };
-            for _ in 0..2 {
-                let engine = Engine::open(&path).unwrap();
-                let before = bought.parse::<i64>().unwrap();
-                assert_eq!(settled(&engine), before + 6 * DOLLAR, "{case}");
-                assert_eq!(settled(&engine), before + 6 * DOLLAR, "{case}");
-            }
-            for (sql, rows) in [
-                ("SELECT count(*) FROM paper_settlements", 1),
-                ("SELECT count(*) FROM paper_attempts", 1),
-                ("SELECT count(*) FROM paper_venue_orders", 1),
-                ("SELECT count(*) FROM paper_exits", 0),
+        faults.fail(saves);
+        let input = next(&driver, 90_000, Payload::Advance);
+        assert_eq!(engine.paper_input(input).unwrap_err().code, "storage");
+        let shown = |case: &str| {
+            for shown in [
+                engine.paper_latest().unwrap().unwrap(),
+                engine.paper_summary(run).unwrap(),
             ] {
-                assert_eq!(count(&path, sql), rows, "{case}: {sql}");
+                assert_eq!(shown.control_state, "unresolved", "{case}");
+                assert_eq!(shown.error_code.as_deref(), Some("storage"), "{case}");
+                assert!(shown.pending_holdings, "{case}");
             }
+        };
+        shown(&case);
+        let saved = || {
+            let sql = "SELECT count(*) FROM paper_runs WHERE control_state='unresolved'";
+            count(&path, sql) == 1
+        };
+        assert_eq!(saved(), saves == 1, "{case}");
+        let check = || engine.paper_check_settlement(run).unwrap_err().code;
+        if saves == usize::MAX {
+            assert_eq!(check(), "storage", "{case}");
+            assert!(engine.stop_and_save().is_err(), "{case}");
+            shown(&case);
+            assert!(!saved(), "{case}");
+        } else {
+            // The third save fails here; then the disk works and the stop is saved.
+            if saves == 3 {
+                assert_eq!(check(), "storage", "{case}");
+            }
+            assert_eq!(check(), "unresolved", "{case}");
+            shown(&case);
+            assert!(saved(), "{case}");
+        }
+
+        // The process ends however it was left. Each later start finds one holding to settle.
+        drop(engine);
+        faults.fail(0);
+        let settled = |engine: &Engine| {
+            let results = vec![result(0, Side::Yes)];
+            let reply = engine.paper_check_settlement_with(run, results).unwrap();
+            assert_eq!(reply.summary.control_state, "stopped", "{case}");
+            assert!(!reply.summary.pending_holdings, "{case}");
+            reply.summary.cash.parse::<i64>().unwrap()
+        };
+        for _ in 0..2 {
+            let engine = Engine::open(&path).unwrap();
+            let before = bought.parse::<i64>().unwrap();
+            assert_eq!(settled(&engine), before + 6 * DOLLAR, "{case}");
+            assert_eq!(settled(&engine), before + 6 * DOLLAR, "{case}");
+        }
+        for (sql, rows) in [
+            ("SELECT count(*) FROM paper_settlements", 1),
+            ("SELECT count(*) FROM paper_attempts", 1),
+            ("SELECT count(*) FROM paper_venue_orders", 1),
+            ("SELECT count(*) FROM paper_exits", 0),
+        ] {
+            assert_eq!(count(&path, sql), rows, "{case}: {sql}");
         }
     }
 }

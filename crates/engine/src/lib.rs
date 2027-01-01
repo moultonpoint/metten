@@ -207,7 +207,8 @@ pub struct StrategyRecord {
 
 /// Reads a workspace's runs one at a time, for a caller that needs only some of what
 /// `Engine::inspect_readonly_workspace` reads. Strictly read-only and without the workspace lock,
-/// so a live run is neither blocked nor changed.
+/// so a live run is never changed. It can be made to wait: SQLite lets a reader that catches the
+/// log's index half written hold the write lock for a moment. Every save waits for that lock.
 pub struct RunReader(Recorder);
 
 impl RunReader {
@@ -467,7 +468,8 @@ impl Engine {
     }
 
     /// Reads every strategy version, run and market from one snapshot, strictly read-only and
-    /// without the workspace lock, so a live run is neither blocked nor changed.
+    /// without the workspace lock, so a live run is never changed and waits at most as for
+    /// `RunReader`.
     pub fn inspect_readonly_workspace(path: impl AsRef<Path>) -> Result<WorkspaceHistory, String> {
         let (recorder, summary) = Self::readonly_snapshot(path.as_ref())?;
         let strategy_error = |e: StrategyFailure| format!("failed to read strategies: {}", e.code);
@@ -735,7 +737,7 @@ impl Engine {
                 );
             }
             let mut recorder = writer.lock().expect("recorder poisoned");
-            let result = if let Some(paper_stopped) = paper_stopped {
+            let mut result = if let Some(paper_stopped) = paper_stopped {
                 paper_stopped
                     .map_err(|_| "Paper stopped state is not confirmed saved.".to_string())
                     .and_then(|()| {
@@ -748,6 +750,18 @@ impl Engine {
             } else {
                 recorder.append(status, tick, reason)
             };
+            // A stop is only confirmed once it can be read back: the run's last state is what
+            // everyone is shown from here on.
+            let mut stopped_paper = None;
+            if stopping {
+                match recorder.paper_latest() {
+                    Ok(latest) => stopped_paper = Some(latest),
+                    Err(_) if result.is_ok() => {
+                        result = Err("The stopped paper state cannot be read.".into());
+                    }
+                    Err(_) => (),
+                }
+            }
             let reply_result = result.as_ref().map(|_| ()).map_err(|error| {
                 let error = recording_error(error);
                 if stopping {
@@ -758,8 +772,10 @@ impl Engine {
             });
             let mut s = state.lock().expect("engine state poisoned");
             s.snapshot.pending -= 1;
-            if stopping {
-                s.paper_summary = recorder.paper_latest().ok().flatten();
+            if let Some(latest) = stopped_paper {
+                s.paper_summary = latest;
+            } else if let Some(kept) = s.paper_summary.as_mut() {
+                recorder.paper_show_unsaved_stop(kept);
             }
             match result {
                 Ok(history) => {
@@ -1171,6 +1187,25 @@ impl Engine {
             .paper_evidence(run, market, before)
     }
 
+    /// Saves the stop of a run that ended while the workspace could not be written; nothing when
+    /// every stop is saved. Until it is, the run's summaries say that it has ended.
+    pub fn paper_save_stop(&self) -> Result<(), paper::Failure> {
+        self.recorder
+            .lock()
+            .map_err(|_| paper::Failure::new("storage"))?
+            .paper_save_stop()
+    }
+
+    /// The latest run as saved, or as last shown when it cannot be read but is known to have ended.
+    fn latest_paper(&self, recorder: &Recorder) -> Option<paper::RunSummary> {
+        recorder.paper_latest().ok().flatten().or_else(|| {
+            let mut shown = self.shared.lock().unwrap().paper_summary.clone()?;
+            recorder
+                .paper_show_unsaved_stop(&mut shown)
+                .then_some(shown)
+        })
+    }
+
     fn paper_job(
         &self,
         mut job: paper::Job,
@@ -1290,12 +1325,7 @@ impl Engine {
                 }
                 Some(reply.summary.clone())
             } else {
-                self.recorder
-                    .lock()
-                    .expect("recorder poisoned")
-                    .paper_latest()
-                    .ok()
-                    .flatten()
+                self.latest_paper(&self.recorder.lock().expect("recorder poisoned"))
                     // An open-context reply already contains committed current-run state.
                     // A historical reply cannot replace the current admission context.
                     .or_else(|| {
@@ -1317,7 +1347,7 @@ impl Engine {
                     if let Err(error) = rt.owner.revoke_input(&mut recorder) {
                         result = Err(error);
                     }
-                    confirmed = recorder.paper_latest().ok().flatten();
+                    confirmed = self.latest_paper(&recorder);
                     if let Ok(reply) = &mut result
                         && let Some(summary) = &confirmed
                         && reply.summary.run_id == summary.run_id

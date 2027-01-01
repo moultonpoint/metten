@@ -104,6 +104,12 @@ impl NativePaper {
         }
         true
     }
+    /// What ended the playback of `run`, if an error did.
+    fn playback_error(&self, run: &str) -> Option<&'static str> {
+        (self.playback.as_ref())
+            .filter(|p| p.run_id.to_string() == run)
+            .and_then(|p| *p.error.lock().unwrap())
+    }
     /// A restart or an engine error can leave a stopped run holding contracts in a market that is
     /// still open. When its strategy has exits, that run plays again until the market closes or
     /// they are sold, and never buys. `None` when there is nothing to watch, or not yet.
@@ -448,7 +454,15 @@ pub fn dispatch(
             {
                 return Err(Failure::new("run_active"));
             }
+            // A stop that could not be saved is saved now, or its error ends this check at once.
+            engine.paper_save_stop()?;
             let run = engine.paper_summary(run_id)?;
+            // Its thread has ended, so a run that has not watches nothing: never wait for it.
+            if !matches!(run.control_state.as_str(), "stopped" | "unresolved")
+                && let Some(code) = state.playback_error(&run.run_id)
+            {
+                return Err(Failure::new(code));
+            }
             if let Some(reply) = state.reopen(&engine, &run)? {
                 return Ok(reply_value(reply));
             }
@@ -529,14 +543,7 @@ pub fn dispatch(
             if let Some(playback) = state.playback.as_mut() {
                 playback.join_if_finished();
             }
-            let error = state
-                .playback
-                .as_ref()
-                .filter(|p| {
-                    run.as_ref()
-                        .is_some_and(|r| r.run_id == p.run_id.to_string())
-                })
-                .and_then(|p| *p.error.lock().unwrap());
+            let error = (run.as_ref()).and_then(|run| state.playback_error(&run.run_id));
             let origin = origin(run.as_ref().map(|r| r.scenario_revision.as_str()));
             json!({"kind":"snapshot","run":run,"qualification":qualification,"effective_paused":paused,"stop_after_market":stop_after,"effective_generation":generation.to_string(),"playback_error":error,"origin":origin})
         }
@@ -7551,54 +7558,59 @@ pub(crate) mod tests {
     /// not reported as running. The next start settles the holding once.
     #[test]
     fn a_run_whose_saves_fail_ends_at_once_and_settles_once_after_a_restart() {
+        failed_saves(false);
+    }
+    #[test]
+    fn a_reopened_run_whose_saves_fail_ends_at_once_and_settles_once_after_a_restart() {
+        failed_saves(true);
+    }
+    fn failed_saves(reopened: bool) {
         faults::Faults::ready();
-        for reopened in [false, true] {
-            for saves in [1, 2, usize::MAX] {
-                let case = format!("reopened: {reopened}, failed saves: {saves}");
-                let workspace = Workspace::new();
-                let rolling = rolling(strategy::Side::Yes);
-                let (engine, observe) = losing(&workspace.0, reopened.into(), true, rolling);
-                let path = workspace.0.join("session.sqlite");
-                let armed = Arc::new(Mutex::new(None));
-                let arm = (faults::Faults::on(&path), armed.clone());
-                let observe = once_held(engine.as_ref().unwrap(), reopened, observe, move || {
-                    *arm.1.lock().unwrap() = Some(Instant::now());
-                    arm.0.fail(saves);
-                });
-                let text = with_a_stop_loss().replace("\"-3\"", "\"-30\"");
-                let (outcome, _, _) = headless(
-                    &engine,
-                    &workspace.0,
-                    [&text, RUN_SETTINGS],
-                    observe,
-                    |_| Ok(()),
-                    None,
-                    0,
-                    |_| false,
-                );
-                let took = armed.lock().unwrap().unwrap().elapsed();
-                let error = outcome.unwrap_err();
-                // A saved stop is found `unresolved` by the next check, an unsaved one is not.
-                let named = error.contains("storage") || (reopened && error.contains("unresolved"));
-                assert!(named, "{case}: {error}");
-                assert!(took < GO_SETTLE_LIMIT / 3, "{case}: {took:?}");
-                let engine = engine.unwrap();
-                for run in [
-                    engine.paper_latest().unwrap().unwrap(),
-                    engine.paper_summary(1).unwrap(),
-                ] {
-                    assert_eq!(run.control_state, "unresolved", "{case}");
-                    assert_eq!(run.error_code.as_deref(), Some("storage"), "{case}");
-                }
-                assert_eq!(
-                    engine.stop_and_save().is_err(),
-                    saves == usize::MAX,
-                    "{case}"
-                );
-                drop(engine);
-                faults::Faults::on(&path).fail(0);
-                settles_once(&workspace.0);
+        for saves in [1, 2, usize::MAX] {
+            let case = format!("reopened: {reopened}, failed saves: {saves}");
+            let workspace = Workspace::new();
+            let rolling = rolling(strategy::Side::Yes);
+            let (engine, observe) = losing(&workspace.0, reopened.into(), true, rolling);
+            let path = workspace.0.join("session.sqlite");
+            let armed = Arc::new(Mutex::new(None));
+            let arm = (faults::Faults::on(&path), armed.clone());
+            let observe = once_held(engine.as_ref().unwrap(), reopened, observe, move || {
+                *arm.1.lock().unwrap() = Some(Instant::now());
+                arm.0.fail(saves);
+            });
+            let text = with_a_stop_loss().replace("\"-3\"", "\"-30\"");
+            let (outcome, _, _) = headless(
+                &engine,
+                &workspace.0,
+                [&text, RUN_SETTINGS],
+                observe,
+                |_| Ok(()),
+                None,
+                0,
+                |_| false,
+            );
+            let took = armed.lock().unwrap().unwrap().elapsed();
+            let error = outcome.unwrap_err();
+            // A saved stop is found `unresolved` by the next check, an unsaved one is not.
+            let named = error.contains("storage") || (reopened && error.contains("unresolved"));
+            assert!(named, "{case}: {error}");
+            assert!(took < GO_SETTLE_LIMIT / 3, "{case}: {took:?}");
+            let engine = engine.unwrap();
+            for run in [
+                engine.paper_latest().unwrap().unwrap(),
+                engine.paper_summary(1).unwrap(),
+            ] {
+                assert_eq!(run.control_state, "unresolved", "{case}");
+                assert_eq!(run.error_code.as_deref(), Some("storage"), "{case}");
             }
+            assert_eq!(
+                engine.stop_and_save().is_err(),
+                saves == usize::MAX,
+                "{case}"
+            );
+            drop(engine);
+            faults::Faults::on(&path).fail(0);
+            settles_once(&workspace.0);
         }
     }
     /// A reopened run whose thread died without closing it is not one that is still watching its

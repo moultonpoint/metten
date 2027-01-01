@@ -6255,12 +6255,30 @@ pub(crate) mod tests {
     fn headless(
         engine: &Result<Arc<Engine>, String>,
         workspace: &std::path::Path,
+        files: [&str; 2],
+        observe: Observe,
+        connect: impl FnMut(strategy::Source) -> Result<(), String>,
+        refused: Option<&str>,
+        busy: usize,
+        stop_when: fn(&Value) -> bool,
+    ) -> (Result<Value, String>, Vec<strategy::Source>, Vec<String>) {
+        let reply = |_: &Request, reply| reply;
+        headless_with(
+            engine, workspace, files, observe, connect, refused, busy, stop_when, reply,
+        )
+    }
+    /// `headless`, where `change` sees each request and gives the reply the command gets.
+    #[allow(clippy::too_many_arguments)]
+    fn headless_with(
+        engine: &Result<Arc<Engine>, String>,
+        workspace: &std::path::Path,
         [strategy, settings]: [&str; 2],
         observe: Observe,
         mut connect: impl FnMut(strategy::Source) -> Result<(), String>,
         refused: Option<&str>,
         mut busy: usize,
         stop_when: fn(&Value) -> bool,
+        mut change: impl FnMut(&Request, Result<Value, Failure>) -> Result<Value, Failure>,
     ) -> (Result<Value, String>, Vec<strategy::Source>, Vec<String>) {
         let files = [
             workspace.join("strategy.json"),
@@ -6300,7 +6318,8 @@ pub(crate) mod tests {
                         return Err(Failure::new("busy"));
                     }
                 }
-                let reply = dispatch(engine.clone(), &mut state, request);
+                let reply = dispatch(engine.clone(), &mut state, request.clone());
+                let reply = change(&request, reply);
                 if matches!(name.as_str(), "Snapshot" | "CheckSettlement")
                     && reply.as_ref().is_ok_and(stop_when)
                 {
@@ -7472,7 +7491,11 @@ pub(crate) mod tests {
         let workspace = Workspace::new();
         let (engine, observe) = losing(&workspace.0, 1, true, rolling(strategy::Side::Yes));
         let text = with_a_stop_loss().replace("\"-3\"", "\"-30\"");
-        let (outcome, _, _) = headless(
+        // The run reads a minute of its market per heartbeat. However long that takes here, it does
+        // not count against the settle's limit: a run still going is answered as a closure, whose
+        // time never counts. Only a run that never ends reaches this test's own far limit.
+        let began = Instant::now();
+        let (outcome, _, _) = headless_with(
             &engine,
             &workspace.0,
             [&text, RUN_SETTINGS],
@@ -7481,6 +7504,19 @@ pub(crate) mod tests {
             None,
             0,
             |s| s["run"]["run_id"] == "2",
+            |request, reply| match reply {
+                Err(e)
+                    if matches!(request, Request::CheckSettlement { .. })
+                        && e.code == "run_active" =>
+                {
+                    assert!(
+                        began.elapsed() < Duration::from_secs(300),
+                        "the reopened run did not end"
+                    );
+                    Err(Failure::new(CLOSED))
+                }
+                reply => reply,
+            },
         );
         let report = outcome.unwrap();
         let (_, market) = markets(&report)

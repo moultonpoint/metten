@@ -768,6 +768,17 @@ impl ArenaControl {
         }
     }
 
+    /// An error if a restart may undo the stop asked for, because its file is not there.
+    pub fn stop_saved(&self) -> Result<(), String> {
+        match self.workspace.join(paper::STOP_FILE).try_exists() {
+            Ok(true) => Ok(()),
+            _ => Err(format!(
+                "Metten is stopping, but a restart may undo it: {} could not be saved",
+                paper::STOP_FILE
+            )),
+        }
+    }
+
     pub fn source_snapshot(&self) -> Value {
         self.source_snapshot
             .as_ref()
@@ -976,7 +987,10 @@ fn run_arena_inner(
                     Instant::now() + providers::SHUTDOWN,
                 );
                 let saved = (engine.stop_and_save())
-                    .map_err(|e| format!("its stop could not be saved and read back: {e}"));
+                    .map_err(|e| format!("its stop could not be saved and read back: {e}"))
+                    // The program is ending: there is no Quit to try again.
+                    .map_err(|e| e.replace("Quit canceled. ", ""))
+                    .map_err(|e| e.replace(" After fixing the problem, try Quit again.", ""));
                 let error = match (outcome, saved) {
                     (Err(end), Err(stop)) => Some(format!("{end}; {stop}")),
                     (outcome, saved) => outcome.and(saved.map(|()| Value::Null)).err(),
@@ -998,6 +1012,11 @@ fn run_arena_inner(
     let _ = watcher.join();
     for hub in hubs.values() {
         hub.stop();
+    }
+    if stop_signal.load(Ordering::SeqCst)
+        && let Err(e) = paper::keep_stop(workspace, paper::KEEP_STOP_LIMIT)
+    {
+        eprintln!("{e}");
     }
 
     let scorecard = control.scorecard();
@@ -2163,6 +2182,8 @@ mod tests {
             .unwrap()
         };
         let unsaved = end(false);
+        // Nobody asked for that end, so the next start trades.
+        assert!(!workspace.join(paper::STOP_FILE).exists());
         paper::faults::Faults::on(&db).fail(0);
         let unread = end(true);
         let error = |card: &ArenaScorecard| card.strategies[0].error.clone().unwrap_or_default();
@@ -2175,7 +2196,122 @@ mod tests {
         assert_eq!(btc.control_state, "unresolved", "{shown}");
         assert_eq!(btc.unsettled_markets, 1, "{shown}");
         assert!(unsaved.failed() && unread.failed(), "{shown}");
+        assert!(!shown.contains("Quit"), "{shown}");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Issue #226: in the moment of the dashboard's Stop neither the records nor the stop file can
+    /// be written. The arena ends with an error, and the start Docker makes after it opens no run:
+    /// not when none was open, nor when one waited or held a contract.
+    #[test]
+    fn a_stop_survives_a_moment_in_which_nothing_can_be_saved() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Open {
+            Nothing,
+            Waiting,
+            Holding,
+        }
+        let mut traded = Vec::new();
+        for open in [Open::Nothing, Open::Waiting, Open::Holding] {
+            let root = temp_workspace("stop-unsaved");
+            let strategies = root.join("strategies");
+            std::fs::create_dir_all(&strategies).unwrap();
+            // Asked 35 cents, the one that waits never buys.
+            let cap = if open == Open::Waiting { 30 } else { 40 };
+            std::fs::write(strategies.join("btc.json"), strategy_with_cap("BTC", cap)).unwrap();
+            let settings = root.join("settings.json");
+            std::fs::write(
+                &settings,
+                include_str!("../../../examples/paper-settings.example.json"),
+            )
+            .unwrap();
+            let workspace = root.join("workspace");
+            let db = workspace.join("arena/btc/session.sqlite");
+            let file = workspace.join(paper::STOP_FILE);
+            let start = |upstream: Observe, signal, ready: Box<dyn FnOnce(_) + Send>| {
+                run_arena_with_feed(
+                    &workspace,
+                    discover_strategies(&strategies, &settings).unwrap(),
+                    &settings,
+                    &|_| upstream.clone(),
+                    signal,
+                    None,
+                    Arc::new(|_| None),
+                    None,
+                    Some(ready),
+                )
+                .unwrap()
+            };
+
+            let control = Arc::new(Mutex::new(None::<Arc<ArenaControl>>));
+            let (held, locked) = (control.clone(), Arc::new(Mutex::new(None)));
+            let (lock, faulty, blocked) = (locked.clone(), db.clone(), file.clone());
+            let prices = paper::tests::rolling(Side::Yes);
+            let upstream: Observe = Arc::new(move |wanted| {
+                let mut held = held.lock().unwrap();
+                if let Some(control) = held.as_ref() {
+                    let run = control.engines[0].paper_latest().unwrap();
+                    if run.map_or(open == Open::Nothing, |run| {
+                        run.pending_holdings == (open == Open::Holding)
+                    }) {
+                        // The stop file cannot be created through a link that leads nowhere.
+                        std::os::unix::fs::symlink("missing/file", &blocked).unwrap();
+                        let db = rusqlite::Connection::open(&faulty).unwrap();
+                        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+                        *lock.lock().unwrap() = Some(db);
+                        control.stop_all();
+                        assert!(control.stop_saved().unwrap_err().contains("may undo"));
+                        *held = None;
+                        let blocked = blocked.clone();
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_secs(1));
+                            std::fs::remove_file(blocked).unwrap();
+                        });
+                    }
+                }
+                if open == Open::Nothing {
+                    return None;
+                }
+                prices(wanted)
+            });
+            let ready = control.clone();
+            let card = start(
+                upstream,
+                Default::default(),
+                Box::new(move |control| *ready.lock().unwrap() = Some(control)),
+            );
+            assert!(locked.lock().unwrap().take().is_some(), "{open:?}");
+            assert!(card.failed(), "{open:?}: {card:?}");
+            let before = card.strategies[0].run_id.clone();
+            assert_eq!(before.is_some(), open != Open::Nothing, "{card:?}");
+
+            // Docker starts it again, now with prices. Any new run is stopped at once.
+            let signal = Arc::new(AtomicBool::new(false));
+            let (stop, last) = (signal.clone(), before.clone());
+            let card = start(
+                paper::tests::rolling(Side::Yes),
+                signal,
+                Box::new(move |control: Arc<ArenaControl>| {
+                    let engine = Arc::downgrade(&control.engines[0]);
+                    thread::spawn(move || {
+                        while let Some(engine) = engine.upgrade() {
+                            let run = engine.paper_latest().ok().flatten().map(|r| r.run_id);
+                            if run != last {
+                                stop.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                            drop(engine);
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                    });
+                }),
+            );
+            if card.strategies[0].run_id != before || !file.exists() {
+                traded.push((open, card.strategies[0].run_id.clone()));
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
+        assert_eq!(traded, [], "a stop was undone");
     }
 
     /// Issue #182: the strategies can end between two looks of the stop watcher. A stop asked for in

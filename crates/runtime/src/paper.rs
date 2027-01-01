@@ -2335,11 +2335,31 @@ pub(crate) fn remove_stop(workspace: &std::path::Path) -> Result<(), String> {
 /// Leaves the stop file, as touching it does, so a stop asked for in another way outlives this
 /// process too.
 pub(crate) fn save_stop(workspace: &std::path::Path) {
-    if let Err(e) = crate::backup::write_synced(&workspace.join(STOP_FILE), b"")
-        .and_then(|()| crate::backup::sync_dir(workspace))
-    {
+    if let Err(e) = write_stop(workspace) {
         eprintln!("stopping, but a restart may undo it: {e}");
     }
+}
+fn write_stop(workspace: &std::path::Path) -> Result<(), String> {
+    crate::backup::write_synced(&workspace.join(STOP_FILE), b"")
+        .and_then(|()| crate::backup::sync_dir(workspace))
+}
+/// How long a program that was asked to stop keeps trying to save that before it ends. Docker
+/// gives the whole stop 21 minutes (`stop_grace_period`).
+pub(crate) const KEEP_STOP_LIMIT: Duration = Duration::from_secs(5);
+/// The last act on a stop that was asked for, before the program may end with an error and Docker
+/// start it again: saves the stop file once more, trying for `limit` (issue #226).
+pub(crate) fn keep_stop(workspace: &std::path::Path, limit: Duration) -> Result<(), String> {
+    let until = Instant::now() + limit;
+    while let Err(e) = write_stop(workspace) {
+        if Instant::now() >= until {
+            return Err(format!(
+                "STOP NOT SAVED, tried for {} seconds: a restart may undo this stop and trade again, and Docker restarts Metten after an error. If it comes back, stop it again: {e}",
+                limit.as_secs()
+            ));
+        }
+        std::thread::sleep(RUN_POLL);
+    }
+    Ok(())
 }
 /// The command's last act before it ends without an error: from here on the next start trades.
 pub fn finished(workspace: &std::path::Path) -> Result<(), String> {
@@ -2429,7 +2449,7 @@ pub fn paper_run_with_stop(
         // It came before the old stop file went.
         save_stop(workspace);
     }
-    run_or_finish(
+    let result = run_or_finish(
         workspace,
         engine,
         files,
@@ -2438,7 +2458,13 @@ pub fn paper_run_with_stop(
         connect,
         refused,
         paper,
-    )
+    );
+    if stop_signal.load(Ordering::SeqCst)
+        && let Err(e) = keep_stop(workspace, KEEP_STOP_LIMIT)
+    {
+        eprintln!("{e}");
+    }
+    result
 }
 
 /// `paper_run_with_stop` after `begin`. `finishing` a stop, it settles the last run's holding and
@@ -6945,6 +6971,42 @@ pub(crate) mod tests {
         result.unwrap();
         assert!(!requests.iter().any(|r| r == "Start"));
         assert!(workspace.0.join(STOP_FILE).exists());
+    }
+    /// Issue #226: a stop whose file cannot be written for a moment is saved before the command
+    /// ends with an error. If it never can be, the wait is short and the log says what follows.
+    #[test]
+    fn a_stop_file_that_cannot_be_written_is_tried_again_for_a_moment() {
+        let workspace = Workspace::new();
+        let file = workspace.0.join(STOP_FILE);
+        // Nothing can be created through a link that leads nowhere.
+        let block = || std::os::unix::fs::symlink("missing/file", &file).unwrap();
+        block();
+        let error = keep_stop(&workspace.0, Duration::from_millis(300)).unwrap_err();
+        assert!(error.contains("a restart may undo this stop"), "{error}");
+
+        std::fs::remove_file(&file).unwrap();
+        let signal = AtomicBool::new(false);
+        let (result, _) = process(
+            &workspace.0,
+            &signal,
+            moving(u64::MAX),
+            &|| None,
+            |_, reply| {
+                if !holds(&reply) {
+                    return reply;
+                }
+                block();
+                signal.store(true, Ordering::SeqCst);
+                let blocked = file.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(600));
+                    std::fs::remove_file(blocked).unwrap();
+                });
+                Err(Failure::new("storage"))
+            },
+        );
+        assert_eq!(result.unwrap_err(), "paper run 1: storage");
+        assert_eq!(begin(&workspace.0), Ok(true));
     }
     /// A holding the last run's wait left pending blocks every new start, so the next command
     /// asks for it first: settled, the new run starts; still pending, nothing starts.

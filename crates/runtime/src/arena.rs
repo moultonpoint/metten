@@ -2110,71 +2110,72 @@ mod tests {
             return;
         }
         paper::faults::Faults::ready();
-        for broken in [false, true] {
-            let root = temp_workspace("records-fail");
-            let strategies = root.join("strategies");
-            std::fs::create_dir_all(&strategies).unwrap();
-            std::fs::write(strategies.join("btc.json"), strategy_with_cap("BTC", 40)).unwrap();
-            let settings = root.join("settings.json");
-            std::fs::write(
-                &settings,
-                include_str!("../../../examples/paper-settings.example.json"),
-            )
-            .unwrap();
-            let workspace = root.join("workspace");
-            let db = workspace.join("arena/btc/session.sqlite");
+        let root = temp_workspace("records-fail");
+        let strategies = root.join("strategies");
+        std::fs::create_dir_all(&strategies).unwrap();
+        std::fs::write(strategies.join("btc.json"), strategy_with_cap("BTC", 40)).unwrap();
+        let settings = root.join("settings.json");
+        std::fs::write(
+            &settings,
+            include_str!("../../../examples/paper-settings.example.json"),
+        )
+        .unwrap();
+        let workspace = root.join("workspace");
+        let db = workspace.join("arena/btc/session.sqlite");
+        // First every save of a run's state fails from when it holds a contract. Then, in the next
+        // process, a table is gone and a stop is asked for before another run has started.
+        let end = |broken: bool| {
             let engine = Arc::new(Mutex::new(None::<Arc<Engine>>));
             let (seen, signal) = (engine.clone(), Arc::new(AtomicBool::new(false)));
-            let stop = signal.clone();
+            let (stop, faulty, failing) = (signal.clone(), db.clone(), AtomicBool::new(false));
             let prices = paper::tests::rolling(Side::Yes);
-            // Once it holds a contract, every later save of its state fails. With a table gone
-            // instead, it is stopped as usual before it trades.
             let upstream: Observe = Arc::new(move |wanted| {
                 let engine = seen.lock().unwrap().clone()?;
-                if broken {
-                    stop.store(true, Ordering::SeqCst);
-                    return None;
-                }
-                let run = engine.paper_latest().unwrap();
-                if run.is_some_and(|run| run.pending_holdings) && !stop.swap(true, Ordering::SeqCst)
+                if !broken
+                    && let Ok(Some(run)) = engine.paper_latest()
+                    && run.pending_holdings
+                    && !failing.swap(true, Ordering::SeqCst)
                 {
-                    paper::faults::Faults::on(&db).fail(usize::MAX);
+                    paper::faults::Faults::on(&faulty).fail(usize::MAX);
                 }
                 prices(wanted)
             });
-            let db = workspace.join("arena/btc/session.sqlite");
-            let card = run_arena_with_feed(
+            let gone = db.clone();
+            run_arena_with_feed(
                 &workspace,
                 discover_strategies(&strategies, &settings).unwrap(),
                 &settings,
                 &|_| upstream.clone(),
-                // The fault ends the first one, not a stop.
-                if broken { signal } else { Default::default() },
+                signal,
                 None,
                 Arc::new(|_| None),
                 None,
                 Some(Box::new(move |control| {
                     if broken {
-                        let db = rusqlite::Connection::open(&db).unwrap();
+                        let db = rusqlite::Connection::open(&gone).unwrap();
                         db.execute_batch("ALTER TABLE paper_settlements RENAME TO gone")
                             .unwrap();
+                        stop.store(true, Ordering::SeqCst);
                     }
                     *engine.lock().unwrap() = Some(control.engines[0].clone());
                 })),
             )
-            .unwrap();
-            let btc = &card.strategies[0];
-            let error = btc.error.as_deref().unwrap_or_default();
-            if broken {
-                assert!(error.contains("stop"), "{btc:?}");
-            } else {
-                assert!(error.contains("storage"), "{btc:?}");
-                assert_eq!(btc.control_state, "unresolved");
-                assert_eq!(btc.unsettled_markets, 1);
-            }
-            assert!(card.failed(), "{card:?}");
-            std::fs::remove_dir_all(root).unwrap();
-        }
+            .unwrap()
+        };
+        let unsaved = end(false);
+        paper::faults::Faults::on(&db).fail(0);
+        let unread = end(true);
+        let error = |card: &ArenaScorecard| card.strategies[0].error.clone().unwrap_or_default();
+        let shown = format!("{unsaved:?}\n{unread:?}");
+        let (btc, errors) = (&unsaved.strategies[0], [&unsaved, &unread].map(error));
+        assert!(
+            errors[0].contains("storage") && errors[1].contains("cannot be read"),
+            "{errors:?}\n{shown}"
+        );
+        assert_eq!(btc.control_state, "unresolved", "{shown}");
+        assert_eq!(btc.unsettled_markets, 1, "{shown}");
+        assert!(unsaved.failed() && unread.failed(), "{shown}");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Issue #182: the strategies can end between two looks of the stop watcher. A stop asked for in

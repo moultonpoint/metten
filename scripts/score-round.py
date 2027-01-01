@@ -5,7 +5,8 @@ It reads the files of `metten replay --markets-file` (docs/strategies/replay.md)
 which holds every number of the round. It prints no result before the tuning score or a planned look.
 
   freeze     before the first replay: note the program, the strategy files and the settings
-  check      fix a day's lists before its replay, and check its recording against them. The lists never change
+  check      fix a day's lists before its replay, and check its recording against them. A day counts as good only
+             with the final, good result of a day check for that day and that recording. The lists never change
              after the first check. The recording must pass before the day can be sealed or scored; copy it again
              and repeat the check if it does not. A recording of another day is refused before anything is noted,
              and so is one that misses a listed quarter hour which is not on the lost list
@@ -39,12 +40,27 @@ SETTINGS (JSON; paths are taken from the settings file's folder; these numbers a
    "stop": {"failed_days_of_one_idea": 3, "days_left_out": 5}}
 `good_days` of a look counts the tuning days too. The last look has no "drop". Of each series' listed quarter
 hours of a day, `covered_percent` must be covered: no hole touches them. A hole is more than a minute without a
-recorded file; a quarter hour in which the series had no market is no part of it. A silence inside a file is not seen.
+recorded file; a quarter hour in which the series had no market is no part of it. A silence inside a file is not seen
+here: there the day check's result alone counts.
 
 LISTS for `check`, plain text, one item a line, # for a comment:
   --markets         TICKER OPENING_TIME yes|no|unknown   every market listed that day, and its saved final result
-  --lost            TICKER [reason]                      the markets that count for no idea
   --recording-list  SHA256 BYTES NAME                    the recorded files of that day
+
+RESULT of the day check for `check`, --result, JSON with exactly these names. That check is a program of your own, which
+reads every line of the recording. Every number here is invented:
+  {"format": "day_result_1", "day": "2030-01-01T00:00:00Z",
+   "verdict": "good",                      anything else is refused, for the day and for each series
+   "final": true,                          false while anything can still change: provisional, and refused
+   "series": {"KXBTC15M": {"verdict": "good", "listed": 96, "covered": 95, "lost": [
+                {"market": "KXBTC15M-30JAN010015-15", "opens": "2030-01-01T05:00:00Z"}]},
+              "KXETH15M": {"verdict": "good", "listed": 96, "covered": 96, "lost": []}},
+   "recorded": [{"name": "frames-1.jsonl.gz", "bytes": 1234, "sha256": "..."}],
+   "neighbours": [],                       files of other days that it also read, in the same form; for information
+   "reading": "...", "day_check_sha256": "..."}   its setting and its checksum; for information
+The lost markets count for no idea. They are read from here and nowhere else. `covered` and the lost ones must add up
+to `listed`, which must be the number of markets in --markets. `recorded` must be the files of --recording-list.
+A file that crosses the day's edge belongs to both days; any other file of a neighbouring day to neither list.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -119,6 +135,39 @@ def listed(path, form, what):
                 raise Refused(f"{path}, line {number}, is not {what}")
             rows.append(found.groups())
     return rows
+
+
+def read_result(path, day, files):
+    """The checksum of a day check's result and its series, if it says that this day and recording are good."""
+    try:
+        data = path.read_bytes()
+        said = json.loads(data)
+        if not isinstance(said, dict):
+            raise ValueError
+    except (OSError, ValueError, RecursionError):
+        raise Refused(f"{path} is no result of a day check") from None
+    try:
+        recorded = {(file["name"], file["bytes"], file["sha256"]) for file in said["recorded"]}
+        sound = (said.keys() == {"format", "day", "verdict", "final", "series", "recorded", "neighbours", "reading",
+                                 "day_check_sha256"} and said["format"] == "day_result_1"
+                 and len({name for name, *_ in recorded}) == len(said["recorded"])
+                 and all(coin.keys() == {"verdict", "listed", "covered", "lost"}
+                         and all(market.keys() == {"market", "opens"} for market in coin["lost"])
+                         and len({market["market"] for market in coin["lost"]}) == len(coin["lost"])
+                         for coin in said["series"].values()))
+    except (KeyError, TypeError, AttributeError):
+        sound = False
+    if not sound:
+        raise Refused(f"{path} is not in the form that --help shows")
+    if said["day"] != day:
+        raise Refused(f"{path} is of another day than {day}")
+    if said["verdict"] != "good" or any(coin["verdict"] != "good" for coin in said["series"].values()):
+        raise Refused(f"{path} does not say that the day is good")
+    if said["final"] is not True:
+        raise Refused(f"{path} is provisional: finish the day check first")
+    if recorded != {(name, int(size), sha) for sha, size, name in files}:
+        raise Refused(f"{path} is of another recording than the recording list")
+    return hashlib.sha256(data).hexdigest(), said["series"]
 
 
 def write_whole(path, data):
@@ -593,7 +642,7 @@ def check(round_, args):
     if any(begin < other + DAY_MS and other < begin + DAY_MS for other in round_.looked_elsewhere):
         raise Refused(f"{day} was already looked at in another round")
     known = round_.days.get(day)
-    lists = (args.markets, args.lost, args.recording_list, args.recording)
+    lists = (args.markets, args.result, args.recording_list, args.recording)
     if args.bad:
         if any(lists):
             raise Refused("a bad day needs no lists")
@@ -604,7 +653,7 @@ def check(round_, args):
         print(f"{day}: bad day, left out whole")
         return
     if not all(lists):
-        raise Refused("a good day needs --markets, --lost, --recording-list and --recording")
+        raise Refused("a good day needs --markets, --result, --recording-list and --recording")
     series = {name for files in round_.settings["ideas"].values() for name in files}
     markets, opens = {}, set()
     for ticker, opened, winner in listed(args.markets, r"(\S+)\s+(\S+)\s+(yes|no|unknown)", "TICKER OPENING_TIME yes|no|unknown"):
@@ -616,18 +665,28 @@ def check(round_, args):
         markets[ticker] = {"open": at, "winner": winner, "lost": False}
     for name in sorted(series - {name for name, _ in opens}):
         raise Refused(f"{args.markets} lists no market of {name}")
-    for ticker, _ in listed(args.lost, r"(\S+)(\s.*)?", "TICKER [reason]"):
-        if ticker not in markets:
-            raise Refused(f"{args.lost}: {ticker} is not in the list of markets")
-        markets[ticker]["lost"] = True
     files = listed(args.recording_list, r"([0-9a-f]{64})\s+(\d+)\s+(\S+)", "SHA256 BYTES NAME")
     recorded = {name: int(size) for _, size, name in files}
     if not files or len(recorded) != len(files):
         raise Refused(f"{args.recording_list} is empty or names a file twice")
+    result_sha, judged = read_result(args.result, day, files)
+    for name in sorted(series):
+        if name not in judged:
+            raise Refused(f"{args.result} does not say that the day is good for {name}")
+        coin, count = judged[name], sum(other == name for other, _ in opens)
+        if type(coin["covered"]) is not int or coin["covered"] + len(coin["lost"]) != coin["listed"]:
+            raise Refused(f"{args.result}: the covered and lost quarter hours of {name} do not add up to the listed ones")
+        if coin["listed"] != count:
+            raise Refused(f"{args.result} lists {coin['listed']} markets of {name}, and {args.markets} {count}")
+        for lost in coin["lost"]:
+            ticker, market = lost["market"], markets.get(lost["market"])
+            if not market or ticker.split("-")[0] != name or market["open"] != parse_time(lost["opens"]):
+                raise Refused(f"{args.result}: {ticker} is not in the list of markets, or opened at another time")
+            market["lost"] = True
     data = json.dumps({"day": day, "markets": markets, "recorded": recorded,
                        "checksums": {name: sha for sha, _, name in files}}, sort_keys=True).encode()
     said = {"day": day, "end": stamp(begin + DAY_MS), "sha256": hashlib.sha256(data).hexdigest(),
-            "lost_sha256": digest(args.lost), "recording_sha256": digest(args.recording_list)}
+            "result_sha256": result_sha, "recording_sha256": digest(args.recording_list)}
     if known and known != said:
         raise Refused(f"{day} was checked with other lists or noted as bad, and that is never changed")
     faults, strange, holes, hours = check_recording(args.recording, files, begin, markets, round_.settings["covered_percent"])
@@ -996,7 +1055,7 @@ def main():
 
     command(freeze, "program", "commit")
     sub = command(check, "day")
-    for name in ("--markets", "--lost", "--recording-list"):
+    for name in ("--markets", "--result", "--recording-list"):
         sub.add_argument(name, type=Path)
     sub.add_argument("--recording", type=Path, help="the folder given to `metten replay`")
     sub.add_argument("--bad", metavar="REASON", help="note a day that was judged bad")

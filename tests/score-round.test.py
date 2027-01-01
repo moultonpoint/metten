@@ -174,9 +174,30 @@ class RoundScoring(unittest.TestCase):
                    for quarter in range(quarters) for series in (A, B)
                    if (name := ticker(series, opened := opening(number, quarter))) not in skip]
         (self.root / f"markets-{number}.txt").write_text("# an invented list\n" + "".join(markets))
-        (self.root / f"lost-{number}.txt").write_text("".join(f"{name} silent for 61 s\n" for name in lost))
-        return ["check", day(number), "--markets", self.root / f"markets-{number}.txt", "--lost",
-                self.root / f"lost-{number}.txt", "--recording-list", self.root / f"tapes-{number}.txt", "--recording", folder]
+        self.judge(number, [line.split()[0] for line in markets], lost)
+        return ["check", day(number), "--markets", self.root / f"markets-{number}.txt", "--result",
+                self.root / f"result-{number}.json", "--recording-list", self.root / f"tapes-{number}.txt", "--recording", folder]
+
+    def judge(self, number, markets, lost=()):
+        """The day check's result: final and good, for the listed recording, with these markets lost."""
+        opens = lambda name: SCORER["stamp"](int(name.split("-T")[1]) * QUARTER)
+        series = {}
+        for name in (A, B):
+            listed = [market for market in markets if market.startswith(name)]
+            gone = [{"market": market, "opens": opens(market)} for market in lost if market.startswith(name)]
+            series[name] = {"verdict": "good", "listed": len(listed), "covered": len(listed) - len(gone), "lost": gone}
+        recorded = [{"name": name, "bytes": int(size), "sha256": sha} for sha, size, name in
+                    map(str.split, (self.root / f"tapes-{number}.txt").read_text().splitlines())]
+        (self.root / f"result-{number}.json").write_text(json.dumps({
+            "format": "day_result_1", "day": day(number), "verdict": "good", "final": True, "series": series, "recorded": recorded,
+            "neighbours": [{"name": "frames-next.jsonl.gz", "bytes": 5, "sha256": "d" * 64}], "reading": "invented",
+            "day_check_sha256": "e" * 64}))
+
+    def change_result(self, number, change):
+        path = self.root / f"result-{number}.json"
+        said = json.loads(path.read_text())
+        change(said)
+        path.write_text(json.dumps(said))
 
     def buy(self, number, quarter, series=A, won=True, cost=41_000_000, **change):
         """One purchase. The market ends "yes", so a loser bought "no"; `won` None is a market without a result."""
@@ -680,7 +701,7 @@ class RoundScoring(unittest.TestCase):
 
     def test_wrong_lists_are_refused(self):
         self.freeze()
-        for change, why in ((dict(lost=[ticker(A, opening(1, 1))]), "is not in the list of markets"),
+        for change, why in ((dict(lost=[ticker(A, opening(1, 1))]), "is not in the list of markets, or opened at another time"),
                             (dict(skip=[ticker(B, opening(0, quarter)) for quarter in range(4)]), "lists no market of KXETH15M"),
                             (dict(quarters=97), "no market of this round and day")):
             code, _, errors = self.run_command(*self.checking(0, **change))
@@ -983,7 +1004,7 @@ class RoundScoring(unittest.TestCase):
         self.works(*self.checking(0))
         path = self.root / "tapes-0/frames-0.jsonl"
         path.write_text(path.read_text().replace(str(START), str(START + DAY)).replace(str(START + DAY), str(START + 2 * DAY)))
-        words = ["check", day(0), "--markets", self.root / "markets-0.txt", "--lost", self.root / "lost-0.txt",
+        words = ["check", day(0), "--markets", self.root / "markets-0.txt", "--result", self.root / "result-0.json",
                  "--recording-list", self.root / "tapes-0.txt", "--recording", self.root / "tapes-0"]
         self.assertEqual(self.run_command(*words)[0], 1)
         self.not_sealed(0, "lies outside the day")
@@ -1169,10 +1190,147 @@ class RoundScoring(unittest.TestCase):
         right, listed = self.checking(0, quarters=96), self.root / "tapes-0.txt"
         whole = listed.read_text()
         listed.write_text(whole.splitlines(True)[0])
+        self.change_result(0, lambda said: said["recorded"].pop())
         self.refused("KXBTC15M: not covered and not on the lost list: 2030-01-01T12:00:00Z", *right)
         self.assertEqual(self.notes("day"), [])
         listed.write_text(whole)
-        self.works(*right)
+        self.works(*self.checking(0, quarters=96))
+
+    # The day check's result
+
+    def not_judged(self, why, change, **lists):
+        """Refused because of the result, with nothing noted or stored."""
+        words = self.checking(0, **lists)
+        self.change_result(0, change)
+        code, out, errors = self.run_command(*words)
+        self.assertEqual((code, out), (1, ""), errors)
+        self.assertRegex(errors, why)
+        self.assertEqual(self.notes("day") + self.notes("recording") + self.notes("failed"), [])
+        self.assertEqual(list((self.root / "sealed").iterdir()), [])
+        self.refused("was not checked before its replay", *self.sealing(0))
+
+    def test_a_day_without_a_result_is_refused(self):
+        self.freeze()
+        words = self.checking(0)
+        at = words.index("--result")
+        self.refused("a good day needs --markets, --result", *words[:at], *words[at + 2:])
+        path = self.root / "result-0.json"
+        for text in (None, "{", "[]", "[1]", '"good"', "null", "\xff"):
+            path.unlink() if text is None else path.write_text(text, encoding="latin-1")
+            self.refused("no result of a day check", *words)
+        self.assertEqual(self.notes("day"), [])
+        self.works(*self.checking(0))
+
+    def test_only_a_final_good_result_counts(self):
+        self.freeze()
+        for verdict in ("bad", "cannot tell", "not finished", "GOOD", True):
+            self.not_judged("does not say that the day is good", lambda said: said.update(verdict=verdict))
+            self.not_judged("does not say that the day is good", lambda said: said["series"][B].update(verdict=verdict))
+        for final in (False, "true", 1, None):
+            self.not_judged("is provisional", lambda said: said.update(final=final))
+        self.works(*self.checking(0))
+
+    def test_a_result_of_another_day_is_refused(self):
+        self.freeze()
+        for other in (day(1), day(-1), "2030-01-01"):
+            self.not_judged("is of another day", lambda said: said.update(day=other))
+
+    def test_a_result_of_another_recording_is_refused(self):
+        self.freeze()
+        for change in (lambda said: said["recorded"][1].update(sha256="a" * 64), lambda said: said["recorded"][1].update(bytes=7),
+                       lambda said: said["recorded"][1].update(name="frames-9.jsonl.gz"), lambda said: said["recorded"].pop(),
+                       lambda said: said["recorded"].append(said["neighbours"][0]), lambda said: said.update(recorded=[]),
+                       lambda said: said["neighbours"].append(said["recorded"].pop())):
+            self.not_judged("is of another recording", change)
+        for change in (lambda said: said["recorded"].append(said["recorded"][0]), lambda said: said["recorded"][0].update(bytes=[])):
+            self.not_judged("is not in the form", change)
+
+    def test_the_lost_markets_are_exactly_those_of_the_result(self):
+        self.freeze()
+        lost = self.names(1, 3)
+        self.works(*self.checking(0, lost=lost))
+        markets = json.loads(next((self.root / "sealed").glob("*.day")).read_text())["markets"]
+        self.assertEqual(sorted(name for name, market in markets.items() if market["lost"]), sorted(lost))
+        # One fewer, one more: another result, which the day no longer takes.
+        for other in (lost[:-1], [*lost, *self.names(2, coins=[A])]):
+            self.refused("was checked with other lists", *self.checking(0, lost=other))
+        with self.assertRaises(SystemExit) as end:
+            self.run_command(*self.checking(0, lost=lost), "--lost", self.root / "markets-0.txt")
+        self.assertEqual(end.exception.code, 2)
+
+    def test_a_lost_list_that_does_not_add_up_is_refused(self):
+        """An empty list counts only if every listed quarter hour was covered."""
+        self.freeze()
+        lost = self.names(1, 3)
+        for change in (lambda said: said["series"][A].update(lost=[]), lambda said: said["series"][A]["lost"].pop(),
+                       lambda said: said["series"][A]["lost"].append({"market": self.names(2)[0], "opens": SCORER["stamp"](opening(0, 2))}),
+                       lambda said: said["series"][A].update(covered=4), lambda said: said["series"][A].update(covered=True)):
+            self.not_judged("do not add up", change, lost=lost)
+        for change in (lambda said: said["series"][A].pop("lost"), lambda said: said["series"][A].update(lost=None),
+                       lambda said: said["series"][A]["lost"].append(said["series"][A]["lost"][0]),
+                       lambda said: said["series"][A]["lost"][0].pop("opens"), lambda said: said["series"].update({A: None}),
+                       lambda said: said.pop("neighbours"), lambda said: said.update(strange=1), lambda said: said.update(format="day_result_2")):
+            self.not_judged("is not in the form", change, lost=lost)
+        self.not_judged("does not say that the day is good", lambda said: said["series"].pop(B))
+        # Twice under two series, or under the wrong one.
+        self.not_judged("is not in the list of markets", lambda said: said["series"][B]["lost"][0].update(market=self.names(1)[0]), lost=lost)
+        self.not_judged("is not in the list of markets", lambda said: said["series"][A]["lost"][0].update(market=None), lost=lost)
+        self.not_judged("opened at another time", lambda said: said["series"][A]["lost"][0].update(opens=SCORER["stamp"](opening(0, 2))), lost=lost)
+        self.works(*self.checking(0, lost=lost))
+
+    def test_the_markets_are_as_many_as_the_result_lists(self):
+        self.freeze()
+        self.not_judged("lists 3 markets of KXBTC15M", lambda said: said["series"][A].update(listed=3, covered=3))
+        self.not_judged("lists 5 markets of KXBTC15M", lambda said: said["series"][A].update(listed=5, covered=5))
+
+    def test_a_coin_the_round_does_not_trade_needs_no_markets(self):
+        for idea in self.ideas.values():
+            del idea[B]
+        self.save_settings()
+        self.freeze()
+        words = self.checking(0, skip=self.names(*range(4), coins=[B]))
+        self.change_result(0, lambda said: said["series"].update({B: {"verdict": "good", "listed": 4, "covered": 3, "lost": [
+            {"market": self.names(1, coins=[B])[0], "opens": SCORER["stamp"](opening(0, 1))}]}}))
+        self.works(*words)
+
+    def test_the_results_checksum_is_noted_and_never_changes(self):
+        self.freeze()
+        words = self.checking(0)
+        self.works(*words)
+        path = self.root / "result-0.json"
+        self.assertEqual(self.notes("day")[0]["result_sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+        whole = path.read_text()
+        path.write_text(whole + "\n")
+        self.refused("was checked with other lists.*never changed", *words)
+        path.write_text(whole)
+        self.works(*words)
+        self.assertEqual(len(self.notes("day")), 1)
+        self.works(*self.sealing(0))
+
+    def test_a_silence_inside_a_file_is_left_out_by_the_result(self):
+        """`check` does not see it itself. The result names more lost quarter hours than the holes do."""
+        self.freeze()
+        self.tape(0, (0, 24))
+        self.works(*self.checking(0, quarters=96, lost=self.names(40, 41)))
+        self.works(*self.sealing(0))
+
+    def test_a_result_that_misses_a_hole_is_still_refused(self):
+        self.freeze()
+        self.tape(0, (0, 12), (12.5, 24))
+        self.refused("KXBTC15M: not covered and not on the lost list: 2030-01-01T12:15:00Z", *self.checking(
+            0, quarters=96, lost=[*self.names(48), *self.names(49, coins=[B])]))
+        self.assertEqual(self.notes("day"), [])
+
+    def test_a_lasting_fault_is_counted_with_the_lost_list_of_the_result(self):
+        self.freeze()
+        self.tape(0, (0, 6), (12.1, 24))
+        self.assertEqual(self.run_command(*self.checking(0, quarters=96, lost=self.names(*range(24, 49))))[0], 1)
+        for path in self.root.glob("result-*"):
+            path.unlink()
+        code, _, errors = self.run_command("failed", day(0), "--recording", self.root / "tapes-0")
+        self.assertEqual(code, 3)
+        self.assertIn("71 of 96", errors)
+        self.assertNotIn("lost list", errors)
 
     # The settings and the real program
 

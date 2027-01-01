@@ -2081,6 +2081,93 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// Issue #192: a strategy whose stop cannot be saved ends with that error, in its score and once
+    /// in the log, and is not shown as running. So does one whose records cannot be read when it
+    /// stops: no clean end, and a failed arena.
+    #[test]
+    fn a_strategy_whose_records_fail_ends_with_an_error() {
+        const CHILD: &str = "METTEN_ARENA_FAULT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("arena::tests::a_strategy_whose_records_fail_ends_with_an_error")
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(child.status.success(), "{child:?}");
+            let log = String::from_utf8(child.stderr).unwrap();
+            let ended = log.lines().filter(|l| l.starts_with("arena strategy btc:"));
+            assert_eq!(ended.count(), 2, "{log}");
+            return;
+        }
+        paper::faults::Faults::ready();
+        for broken in [false, true] {
+            let root = temp_workspace("records-fail");
+            let strategies = root.join("strategies");
+            std::fs::create_dir_all(&strategies).unwrap();
+            std::fs::write(strategies.join("btc.json"), strategy_with_cap("BTC", 40)).unwrap();
+            let settings = root.join("settings.json");
+            std::fs::write(
+                &settings,
+                include_str!("../../../examples/paper-settings.example.json"),
+            )
+            .unwrap();
+            let workspace = root.join("workspace");
+            let db = workspace.join("arena/btc/session.sqlite");
+            let engine = Arc::new(Mutex::new(None::<Arc<Engine>>));
+            let (seen, signal) = (engine.clone(), Arc::new(AtomicBool::new(false)));
+            let stop = signal.clone();
+            let prices = paper::tests::rolling(Side::Yes);
+            // Once it holds a contract, every later save of its state fails. With a table gone
+            // instead, it is stopped as usual before it trades.
+            let upstream: Observe = Arc::new(move |wanted| {
+                let engine = seen.lock().unwrap().clone()?;
+                if broken {
+                    stop.store(true, Ordering::SeqCst);
+                    return None;
+                }
+                let run = engine.paper_latest().unwrap();
+                if run.is_some_and(|run| run.pending_holdings) && !stop.swap(true, Ordering::SeqCst)
+                {
+                    paper::faults::Faults::on(&db).fail(usize::MAX);
+                }
+                prices(wanted)
+            });
+            let db = workspace.join("arena/btc/session.sqlite");
+            let card = run_arena_with_feed(
+                &workspace,
+                discover_strategies(&strategies, &settings).unwrap(),
+                &settings,
+                &|_| upstream.clone(),
+                // The fault ends the first one, not a stop.
+                if broken { signal } else { Default::default() },
+                None,
+                Arc::new(|_| None),
+                None,
+                Some(Box::new(move |control| {
+                    if broken {
+                        let db = rusqlite::Connection::open(&db).unwrap();
+                        db.execute_batch("ALTER TABLE paper_settlements RENAME TO gone")
+                            .unwrap();
+                    }
+                    *engine.lock().unwrap() = Some(control.engines[0].clone());
+                })),
+            )
+            .unwrap();
+            let btc = &card.strategies[0];
+            let error = btc.error.as_deref().unwrap_or_default();
+            if broken {
+                assert!(error.contains("stop"), "{btc:?}");
+            } else {
+                assert!(error.contains("storage"), "{btc:?}");
+                assert_eq!(btc.control_state, "unresolved");
+                assert_eq!(btc.unsettled_markets, 1);
+            }
+            assert!(card.failed(), "{card:?}");
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     /// Issue #182: the strategies can end between two looks of the stop watcher. A stop asked for in
     /// that moment is still saved, and nothing else is.
     #[test]

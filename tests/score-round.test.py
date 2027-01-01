@@ -116,7 +116,7 @@ class RoundScoring(unittest.TestCase):
             "round": "demo", "rounds_file": "rounds.tsv", "folder": "sealed", "replay_settings": "paper.json",
             "ideas": self.ideas, "first_day": day(0), "tuning": {"good_days": 2, "windows_per_trade": 2, "finalists": 2},
             "looks": [{"good_days": 4, "pass": 50, "drop": -0.25}, {"good_days": 5, "pass": 1.5}],
-            "pass_windows": 4, "hand_check_over_cents": 90, "stop": {"failed_days_of_one_idea": 3, "days_left_out": 2}}
+            "pass_windows": 4, "hand_check_over_cents": 90, "covered_percent": 75, "stop": {"failed_days_of_one_idea": 3, "days_left_out": 2}}
         self.save_settings()
         self.replays = 0
 
@@ -518,6 +518,16 @@ class RoundScoring(unittest.TestCase):
         self.assertEqual(len(self.notes("failed")), 1)
         again = self.replay(0, ideas=["one"], change=broken)
         self.refused("left out for every idea", *self.sealing(0, again, good, rest), code=4)
+
+    def test_a_failed_part_counts_once_while_other_parts_are_missing(self):
+        self.freeze()
+        self.works(*self.checking(0))
+        bad = self.replay(0, ideas=["one"], change=lambda report: report["strategies"][0].update(error="777.77"))
+        self.refused("once more", *self.sealing(0, bad), code=3)
+        self.refused("already counted", *self.sealing(0, bad, self.replay(0, ideas=["two"])))
+        self.refused("already counted", *self.sealing(0, bad, self.replay(0, ideas=["three"])))
+        self.assertEqual(len(self.notes("failed")), 1)
+        self.works(*self.sealing(0, *(self.replay(0, ideas=[idea]) for idea in self.ideas)))
 
     def test_a_new_failed_part_beside_a_counted_one_is_a_second_failure(self):
         self.freeze()
@@ -1032,6 +1042,138 @@ class RoundScoring(unittest.TestCase):
         self.whole_day(1)
         self.assertIn("Recorded hours of 24: 2030-01-01T00:00:00Z 20.0, 2030-01-02T00:00:00Z 24.0\n", self.works("tuning"))
 
+    # Whether the recording covers the day
+
+    def names(self, *quarters, coins=(A, B)):
+        return [ticker(series, opening(0, quarter)) for quarter in quarters for series in coins]
+
+    def not_covered(self, hours, named, **lists):
+        """Refused before anything is noted, with exactly these quarter hours named: {coin: quarters}."""
+        self.tape(0, *hours)
+        errors = self.refused("not covered and not on the lost list", *self.checking(0, quarters=96, **lists))
+        for series in (A, B):
+            times = [SCORER["stamp"](opening(0, quarter)) for quarter in named.get(series, ())]
+            self.assertEqual(f"{series}: not covered and not on the lost list: {', '.join(times)}" in errors, bool(times), errors)
+            self.assertEqual(series in errors, bool(times), errors)
+        self.assertEqual(sum(map(len, named.values())), errors.count("2030-01-01T") - 1)
+        self.assertEqual(self.notes("day") + self.notes("recording") + self.notes("failed"), [])
+        self.assertEqual(list((self.root / "sealed").iterdir()), [])
+
+    def too_little(self, hours, why, **lists):
+        """Refused as a fault of the recording: the lists are fixed and the day stays closed."""
+        self.tape(0, *hours)
+        code, out, errors = self.run_command(*self.checking(0, **{"quarters": 96} | lists))
+        self.assertEqual(code, 1, errors)
+        self.assertRegex(errors, why)
+        self.assertNotIn("done", out)
+        for secret in ("777", "won", "yes", "net", "ratio"):
+            self.assertNotIn(secret, errors.replace(str(self.root), ""))
+        self.assertEqual((len(self.notes("day")), len(self.notes("recording"))), (1, 1))
+        self.not_sealed(0, why)
+        return errors
+
+    def covered(self, hours, **lists):
+        self.tape(0, *hours)
+        self.works(*self.checking(0, quarters=96, **lists))
+        self.works(*self.sealing(0))
+
+    def test_one_recorded_second_does_not_make_a_day(self):
+        self.freeze()
+        second = [(-3, 1 / 3600)]
+        self.not_covered(second, {A: range(96), B: range(96)})
+        self.too_little(second, "KXBTC15M: 0 of 96 listed quarter hours are covered", lost=self.names(*range(96)))
+
+    def test_a_hole_at_the_days_start_is_named(self):
+        self.freeze()
+        self.not_covered([(1, 24)], {A: range(4), B: range(4)})
+        self.covered([(1, 24)], lost=self.names(*range(4)))
+
+    def test_a_hole_in_the_middle_of_the_day_is_named(self):
+        self.freeze()
+        # From 05:06 to 06:03: every quarter hour it touches counts, not only the whole ones.
+        hole = [(0, 5.1), (6.05, 24)]
+        self.not_covered(hole, {A: range(20, 25), B: range(20, 25)})
+        self.not_covered(hole, {B: [22]}, lost=[*self.names(20, 21, 23, 24), *self.names(22, coins=[A])])
+        self.covered(hole, lost=self.names(*range(20, 25)))
+
+    def test_a_hole_at_the_days_end_is_named(self):
+        self.freeze()
+        self.not_covered([(0, 23)], {A: range(92, 96), B: range(92, 96)})
+        self.covered([(0, 23)], lost=self.names(*range(92, 96)))
+
+    def test_exactly_the_allowed_number_may_be_missing_and_one_more_is_refused(self):
+        # 75 percent of 96 are 72, so 24 quarter hours may be missing: six hours.
+        for hours, missing in (([(0, 6), (12.1, 24)], range(24, 49)), ([(0, 6), (12, 24)], range(24, 48))):
+            self.setUp()
+            self.freeze()
+            if len(missing) == 24:
+                self.covered(hours, lost=self.names(*missing))
+            else:
+                errors = self.too_little(hours, "KXBTC15M: 71 of 96 listed quarter hours are covered", lost=self.names(*missing))
+                self.assertIn("KXETH15M: 71 of 96", errors)
+
+    def test_a_closure_does_not_count_against_the_day(self):
+        self.freeze()
+        closed = self.names(*range(20, 28))
+        # Three minutes before the closure cost the quarter hour they lie in, and nothing of the closure.
+        self.not_covered([(0, 4.95), (7, 24)], {A: [19], B: [19]}, skip=closed)
+        # Eighteen seconds on each side of it are no hole, as between any two files. The files cross the day's edges.
+        self.covered([(-3, 4.995), (7.005, 27)], skip=closed)
+
+    def test_the_share_is_of_the_listed_quarter_hours(self):
+        # 88 are listed and 66 must be covered. Of all 96, the 65 here and the 8 of the closure would be enough.
+        closed = self.names(*range(20, 28))
+        self.freeze()
+        self.too_little([(0, 5), (12.6, 24)], "KXBTC15M: 65 of 88", skip=closed, lost=self.names(*range(28, 51)))
+        self.setUp()
+        self.freeze()
+        self.covered([(0, 5), (12.5, 24)], skip=closed, lost=self.names(*range(28, 50)))
+
+    def test_one_coin_below_its_share_is_enough(self):
+        self.freeze()
+        errors = self.too_little([(0, 1.25), (2, 24)], "KXETH15M: 5 of 8 listed quarter hours are covered",
+                                 skip=self.names(*range(8, 96), coins=[B]), lost=self.names(5, 6, 7))
+        self.assertNotIn("KXBTC15M", errors)
+
+    def test_a_day_that_is_never_covered_is_left_out_like_any_lasting_fault(self):
+        self.freeze()
+        hours, lost = [(0, 6), (12.1, 24)], self.names(*range(24, 49))
+        self.too_little(hours, "71 of 96", lost=lost)
+        words = ["failed", day(0), "--recording", self.root / "tapes-0"]
+        self.assertEqual(self.run_command(*words)[0], 3)
+        self.assertEqual(self.run_command(*words)[0], 1)
+        self.assertEqual(self.run_command(*self.checking(0, quarters=96, lost=lost))[0], 1)
+        code, _, errors = self.run_command(*words)
+        self.assertEqual(code, 4)
+        self.assertRegex(errors, "71 of 96.*left out for every idea")
+
+    def test_a_damaged_or_missing_copy_is_still_only_a_fault_of_the_copy(self):
+        self.freeze()
+        self.not_covered([(0, 12), (13, 24)], {A: range(48, 52), B: range(48, 52)})
+        words = self.checking(0, quarters=96, lost=self.names(*range(48, 52)))
+        path = self.root / "tapes-0/frames-1.jsonl"
+        whole = path.read_bytes()
+        for change in (path.unlink, lambda: path.write_bytes(whole.splitlines(True)[0])):
+            change()
+            code, _, errors = self.run_command(*words)
+            self.assertEqual(code, 1)
+            self.assertNotIn("covered", errors)
+            self.assertEqual(len(self.notes("day")), 1)
+            path.write_bytes(whole)
+        self.works(*words)
+        self.works(*self.sealing(0))
+
+    def test_a_list_that_lacks_a_recorded_file_is_not_fixed(self):
+        self.freeze()
+        self.tape(0, (0, 12), (12, 24))
+        right, listed = self.checking(0, quarters=96), self.root / "tapes-0.txt"
+        whole = listed.read_text()
+        listed.write_text(whole.splitlines(True)[0])
+        self.refused("KXBTC15M: not covered and not on the lost list: 2030-01-01T12:00:00Z", *right)
+        self.assertEqual(self.notes("day"), [])
+        listed.write_text(whole)
+        self.works(*right)
+
     # The settings and the real program
 
     def test_wrong_settings_are_refused(self):
@@ -1043,6 +1185,9 @@ class RoundScoring(unittest.TestCase):
                 ("each look needs", lambda plan: plan["tuning"].update(good_days=4)),
                 ("good_days must be above 0", lambda plan: plan["tuning"].update(good_days=0)),
                 ("one word", lambda plan: plan.update(round="two words")),
+                ("needs exactly", lambda plan: plan.pop("covered_percent")),
+                ("covered_percent must be above 0", lambda plan: plan.update(covered_percent=0)),
+                ("covered_percent cannot be above 100", lambda plan: plan.update(covered_percent=100.5)),
                 ("pass_windows has a wrong value", lambda plan: plan.update(pass_windows=True)),
                 ("leaves out tight-settings.json", lambda plan: plan["ideas"]["one"].update({A: "tight-settings.json"})),
                 ("idea one needs one strategy file", lambda plan: plan["ideas"].update(one={})),

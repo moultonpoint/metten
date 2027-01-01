@@ -97,12 +97,40 @@ class StrategyLoop(unittest.TestCase):
         whole, cut = self.tapes / "frames-000001.jsonl.gz", self.root / "cut.jsonl.gz"
         whole.write_bytes(packed)
         cut.write_bytes(packed[:-8])  # the trailer a crash never writes
-        for path in (whole, cut):
-            self.assertEqual(HARNESS["scan_tape"](path), (3 * QUARTER, 3 * QUARTER + 47, False))
+        for path, damage in ((whole, None), (cut, "is cut off at its end")):
+            self.assertEqual(HARNESS["scan_tape"](path), (3 * QUARTER, 3 * QUARTER + 47, False, damage))
         self.assertEqual(HARNESS["split_tapes"](self.tapes)[:2], (plain, [whole]))
         lines[2]["markets"][0]["open_utc"] += 1
         whole.write_bytes(gzip.compress("\n".join(map(json.dumps, lines)).encode()))
         self.assertTrue(HARNESS["scan_tape"](whole)[2])
+
+    def test_lines_without_a_market_list_still_count_for_the_time(self):
+        path = self.tapes / "frames-000001.jsonl"
+        for lines in ([{"now_utc": 5}, {"now_utc": 9, "markets": [{"open_utc": 0}]}, {"now_utc": 12}],
+                      [{"v": 1, "now_utc": 5}, {"v": 3, "n": 4, "markets": [{"open_utc": 0}]}, {"v": 3, "n": 3}]):
+            path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+            self.assertEqual(HARNESS["scan_tape"](path), (5, 12, False, None))
+
+    def test_damage_holes_and_recorded_hours_are_named(self):
+        for index in (0, 1, 9):
+            self.tape(index, last=(index + 1) * QUARTER)
+        flags = HARNESS["split_tapes"](self.tapes)[3]
+        self.assertEqual(flags, ["Longest hole between tapes: 105.0 minutes, before frames-000090.jsonl",
+                                 "Holdout: 1 tape(s) starting 1970-01-01 02:15 UTC, 0.2 recorded hours"])
+        for index in (0, 9):
+            with open(self.tapes / f"frames-{99 - index:06}.jsonl", "a") as tape:
+                tape.write('{"now_utc": 1')
+        with open(self.tapes / "frames-000098.jsonl", "a") as tape:
+            tape.write('not a line\n{"now_utc": 1800000}\n')
+        tuning, holdout, _, flags = HARNESS["split_tapes"](self.tapes)
+        self.assertEqual((len(tuning), len(holdout)), (2, 1))
+        self.assertEqual(flags[:3], ["DAMAGED: frames-000099.jsonl is cut off at its end",
+                                     "DAMAGED: frames-000098.jsonl has 1 unreadable line(s)",
+                                     "frames-000090.jsonl is cut off at its end: normal for the newest tape"])
+        whole = gzip.compress((self.tapes / "frames-000098.jsonl").read_bytes() * 50)
+        broken = self.root / "broken.jsonl.gz"
+        broken.write_bytes(whole[:-8] + b"wrong" + whole[-3:])
+        self.assertIn("damaged", HARNESS["scan_tape"](broken)[3])
 
     def test_verdicts_ranking_and_invalid_json(self):
         for index in range(10):
@@ -210,6 +238,9 @@ class StrategyLoop(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already opened"):
             HARNESS["evaluate"](self.binary, self.candidates, self.settings, self.tapes, open_holdout=True)
 
+
+# Loaded here so that every place that runs this file, GitHub's checks too, also runs the tests of the round's score.
+globals().update(runpy.run_path(str(ROOT / "tests/score-round.test.py"), run_name="score_round_tests")["TESTS"])
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Grade candidate strategies on recorded tapes: tune on the earlier ones, gate on the newest."""
 import argparse
-import contextlib
 from datetime import datetime, timezone
 from decimal import Decimal
 import gzip
@@ -21,6 +20,7 @@ MAX_FINALISTS = 3
 # Interleaved feeds can be recorded slightly out of order across a tape boundary.
 OVERLAP_MS = 60_000
 OPENED = "holdout-opened.txt"
+CUT = "is cut off at its end"
 DISCLAIMER = (
     "Replay of recorded paper data. KEEP means eligible for the paper arena only; "
     "it is not evidence of live fills or profitability."
@@ -28,30 +28,46 @@ DISCLAIMER = (
 
 
 def scan_tape(path):
-    """Return (earliest frame time, latest frame time, looks synthetic); times are None without frames."""
-    first = last = clock = None
+    """Return (earliest frame time, latest frame time, looks synthetic, damage).
+
+    Times are None without frames. Damage says what is wrong with the file, or is None.
+    """
+    first = last = clock = damage = None
     synthetic = False
+    bad, last_is_bad = 0, False
     # A tape cut off by a crash is read up to where it ends, as `metten replay` does.
-    with contextlib.suppress(EOFError, gzip.BadGzipFile, zlib.error), (
-            gzip.open if path.suffix == ".gz" else open)(path, "rt", encoding="utf-8", errors="replace") as lines:
-        for line in lines:
-            try:
-                frame = json.loads(line)
-                # A version 3 line gives its time after the line before it, and its markets only when they change.
-                delta = frame.get("v") == 3
-                now = clock + frame["n"] if delta else frame["now_utc"]
-                opens = [market["open_utc"] for market in (frame.get("markets", []) if delta else frame["markets"])]
-                if not isinstance(now, int):
-                    continue
-                clock = now
-                # Real 15-minute markets open exactly on the quarter hour.
-                # shortcut: misses fixtures with aligned opens, upgrade if recordings gain an origin field.
-                synthetic |= any(open_utc % MARKET_MS for open_utc in opens)
-                first = now if first is None else min(first, now)
-                last = now if last is None else max(last, now)
-            except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
-                continue
-    return first, last, synthetic
+    try:
+        with (gzip.open if path.suffix == ".gz" else open)(path, "rt", encoding="utf-8", errors="replace") as lines:
+            for line in lines:
+                last_is_bad = True
+                try:
+                    frame = json.loads(line)
+                    # A version 3 line gives its time after the line before it, and its markets only when they
+                    # change. An older line leaves out an empty market list.
+                    now = clock + frame["n"] if frame.get("v") == 3 else frame["now_utc"]
+                    opens = [market["open_utc"] for market in frame.get("markets") or []]
+                    if not isinstance(now, int):
+                        raise TypeError("not a time")
+                    clock = now
+                    # Real 15-minute markets open exactly on the quarter hour.
+                    # shortcut: misses fixtures with aligned opens, upgrade if recordings gain an origin field.
+                    synthetic |= any(open_utc % MARKET_MS for open_utc in opens)
+                    first = now if first is None else min(first, now)
+                    last = now if last is None else max(last, now)
+                    last_is_bad = False
+                except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                    bad += 1
+    except EOFError:
+        damage = CUT
+    except (gzip.BadGzipFile, zlib.error):
+        damage = "is damaged, and nothing after the damage can be read"
+    # The half line at the end of a cut file is part of the cut.
+    cut = last_is_bad and damage in (None, CUT)
+    if bad > cut:
+        damage = damage if damage not in (None, CUT) else f"has {bad} unreadable line(s)"
+    elif cut:
+        damage = CUT
+    return first, last, synthetic, damage
 
 
 def split_tapes(recording):
@@ -62,20 +78,29 @@ def split_tapes(recording):
     else:
         paths = [recording]
     scans = [(path, *scan_tape(path)) for path in paths]
-    tapes = sorted((first, path.name, last, path) for path, first, last, _ in scans if first is not None)
+    tapes = sorted((first, path.name, last, path) for path, first, last, *_ in scans if first is not None)
     if not tapes:
         raise ValueError(f"no readable recorded frames in {recording}")
     flags = [f"{path.name} has no readable frames and was left out" for path, first, *_ in scans if first is None]
-    synthetic = [path.name for path, *_, fake in scans if fake]
+    synthetic = [path.name for path, _, _, fake, _ in scans if fake]
+    newest = tapes[-1][1]
+    for path, first, *_, damage in sorted(scans, key=lambda scan: scan[1] or 0):
+        if damage and first is not None:
+            flags.append(f"{path.name} {damage}: normal for the newest tape" if damage == CUT and path.name == newest
+                         else f"DAMAGED: {path.name} {damage}")
     for (*_, end, _), (first, name, *_) in zip(tapes, tapes[1:]):
         if first + OVERLAP_MS < end:
             raise ValueError(f"{name} overlaps an earlier tape in time; remove duplicate or parallel recordings")
+    if len(tapes) > 1:
+        hole, name = max((first - end, name) for (*_, end, _), (first, name, *_) in zip(tapes, tapes[1:]))
+        flags.append(f"Longest hole between tapes: {max(hole, 0) / 60_000:.1f} minutes, before {name}")
     ordered = [path for *_, path in tapes]
     count = 0 if len(ordered) < 2 else max(1, round(len(ordered) * HOLDOUT_FRACTION))
     cut = len(ordered) - count
     if count:
         start = datetime.fromtimestamp(tapes[cut][0] / 1000, timezone.utc)
-        flags.append(f"Holdout: {count} tape(s) starting {start:%Y-%m-%d %H:%M} UTC")
+        hours = sum(last - first for first, _, last, _ in tapes[cut:]) / 3_600_000
+        flags.append(f"Holdout: {count} tape(s) starting {start:%Y-%m-%d %H:%M} UTC, {hours:.1f} recorded hours")
     return ordered[:cut], ordered[cut:], synthetic, flags
 
 

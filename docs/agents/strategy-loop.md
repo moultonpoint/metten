@@ -49,9 +49,23 @@ The harness orders tapes by recorded time and holds out the newest 30%. `KEEP` r
 - at least 30 settled holdout trades;
 - a real holdout, on tapes that do not look synthetic. Detection relies on market open times off the quarter hour, so it cannot catch every synthetic tape.
 
+The scoreboard also names every damaged or cut-off tape, the longest hole between two tapes and the holdout's recorded hours. A cut at the end of the newest tape is normal. Read these lines before you trust a verdict: what follows the damage was not used.
+
 Ranking puts `KEEP` first, then sorts by tuning net. Do not re-rank by holdout net: choosing the best holdout result turns the holdout into a second tuning set.
 
 Thirty trades is a floor against obvious noise, not statistical proof. The more finalists are graded, the likelier one passes by luck, so report how many candidates were tried.
+
+### Score a round by days
+
+`scripts/score-round.py` is for a round planned by dates, with its own pass marks and several looks at the holdout. It scores each trade after the fee and one cent, and counts trades of the same opening time as one result. Its settings file holds the round's numbers and stays private, like its rounds file and its sealed folder. `python3 scripts/score-round.py --help` explains the files and exit codes; the order is:
+
+1. `freeze`, once, before the first replay: the program, the strategy files and the settings.
+2. For each day, `check` with its lists and the day check's result, or `check --bad REASON`. The day check is a program of your own that reads every recorded line and judges the day before any replay; `--help` shows the form of its result file. `check` takes only a final result that says good, for this day and for exactly the files of the recording list. It names every listed quarter hour of each series, and the list of markets must hold exactly those, so a missed one cannot be dropped from it. Its lost markets are the ones left out: no separate list is given. Without such a result the day is refused and nothing is noted. The day's lists, with the result's checksum, are fixed from its first `check`, unless that shows another day's recording, or a listed quarter hour that the recording misses and the result does not name as lost. Those are refused before anything is noted, so give the right lists, result and folder. If each missed quarter hour is lost in the result, but a series keeps fewer of its listed ones than `covered_percent` in the settings, that is a fault of the recording. A missing or damaged file is one too, and what it leaves uncovered is judged only when the copy is whole. `check` sees holes between files and at the day's edges, not a silence inside a file, gaps of up to a minute however many they are, or a series that was not recorded; those are the day check's part. So the result may name more lost markets than the holes touch. The day can be sealed or scored only once its recording has passed. If it does not pass, copy the recording again, repeat `check`, and delete unread any replay made from the failed copy: `seal` cannot tell which copy a replay read. Then `metten replay --markets-file`, then `seal`. If `seal` ends with 3, delete the replay unread and replay the day once more.
+   If every copy of the recording has the same fault, use `failed DAY --recording FOLDER`. It checks the recording again and counts the fault like a failed replay: copy, check and replay once more the first time, and leave the day out the second time. After any `failed`, run `check` again before the next replay; without it a second failure is refused as the same one.
+3. `tuning`, when the tuning days are sealed. It names the ideas that go on. Here and at a look, read each day's recorded hours and any line that says a run ended early: a run that hit a limit and stopped is scored with what it traded. A run that only pauses until the next day is not noticed, so use replay settings whose limits cannot be reached. Seal later days with only those.
+4. `look N`, when N good days are sealed and a look is planned there.
+
+Run `seal` from the folder in which the replay ran, or give the replay full paths: it finds the strategy files by the names in the replay, and knows them by their checksum. A seal keeps results from being shown by accident and shows a later change. It is not a lock: do not open a sealed file, a replay's file or its `.partial` before the look.
 
 ## 4. Promote to the paper arena only
 

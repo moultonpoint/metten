@@ -391,6 +391,19 @@ fn a_file_gets_the_rows_and_the_screen_does_not() {
 }
 
 #[test]
+fn what_a_replay_notes_on_the_way_stays_off_the_screen() {
+    // The second market is listed only after it opened, so it is not entered.
+    let recorded = tape(&[WON, WON]);
+    let late: Vec<_> = (recorded.lines().enumerate())
+        .filter_map(|(n, line)| (![4, 5].contains(&n)).then_some(line))
+        .collect();
+    let case = Case::new("quiet", &late.join("\n"));
+    assert!(text(&case.replay(&[]).stderr).contains("not entered"));
+    let done = case.replay(&["--markets-file", "out/rows.json"]);
+    assert_eq!((text(&done.stdout), text(&done.stderr)), ("done\n", ""));
+}
+
+#[test]
 fn an_existing_file_is_kept() {
     let case = Case::new("existing", &tape(&[WON]));
     fs::write(case.dir.join("out/rows.json"), "mine").unwrap();

@@ -1,6 +1,6 @@
 //! A replay reads its recording as it goes, so a longer tape must not need more memory.
 
-use metten_runtime::replay::replay_path;
+use metten_runtime::replay::{replay_markets, replay_path};
 use serde_json::Value;
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -55,25 +55,29 @@ fn tape(path: &Path, extra: i64) {
 fn a_longer_recording_does_not_need_more_memory() {
     let dir = tempfile::tempdir().unwrap();
     let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
-    let peak = |extra| {
+    let peak = |extra, rows| {
         let recording = dir.path().join("tape.jsonl");
         tape(&recording, extra);
         let before = LIVE.load(Relaxed);
         PEAK.store(before, Relaxed);
-        let report = replay_path(
-            &examples.join("reversal-2tick.json"),
-            &examples.join("paper-settings.example.json"),
-            &recording,
-        )
+        let strategy = examples.join("reversal-2tick.json");
+        let settings = examples.join("paper-settings.example.json");
+        let report = if rows {
+            replay_markets(&strategy, &settings, &recording).map(|all| all.report)
+        } else {
+            replay_path(&strategy, &settings, &recording)
+        }
         .unwrap();
         assert_eq!(report.recording.frames_loaded, 85 + extra as usize);
         assert_eq!(report.strategies[0].error, None);
         assert_eq!(report.strategies[0].frames_replayed, 85 + extra as usize);
         PEAK.load(Relaxed) - before
     };
-    let (short, long) = (peak(500), peak(5_000));
-    assert!(
-        long < short + 1_000_000,
-        "{short} bytes for a short tape, {long} for one ten times as long"
-    );
+    for rows in [false, true] {
+        let (short, long) = (peak(500, rows), peak(5_000, rows));
+        assert!(
+            long < short + 1_000_000,
+            "{short} bytes for a short tape, {long} for one ten times as long"
+        );
+    }
 }

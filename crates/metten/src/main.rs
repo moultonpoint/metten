@@ -7,7 +7,9 @@ use metten_runtime::{
 };
 use std::{
     ffi::{CString, OsString},
+    io::Write,
     net::SocketAddr,
+    os::fd::{AsFd, AsRawFd},
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
@@ -78,7 +80,7 @@ Usage:\n\
   metten --paper-run [--record] <strategy.json> <settings.json>\n\
   metten arena [--record] [--dashboard <addr>] <strategies-dir> <settings.json>\n\
   metten dashboard [--bind <addr>] [--strategies <dir>] [--allow-save]\n\
-  metten replay <strategy.json|strategies-dir> <settings.json> <recording.jsonl.gz|dir>\n\
+  metten replay [--markets|--markets-file <new-file>] <strategy.json|strategies-dir> <settings.json> <recording.jsonl.gz|dir>\n\
   metten validate <strategy.json>\n\
   metten storage\n\
   metten export [--strategy <slug>]\n\
@@ -478,6 +480,117 @@ fn replay_command(
     }
 }
 
+/// `metten replay` with a row for each market: on the screen, or only in the new file `to`.
+fn replay_markets_command(
+    strategy_or_dir: &OsString,
+    settings: &OsString,
+    recording: &OsString,
+    to: Option<&OsString>,
+) -> Result<(), String> {
+    let to = to.map(|to| NewFile::create(Path::new(to))).transpose()?;
+    let replay = || {
+        replay::replay_markets(
+            Path::new(strategy_or_dir),
+            Path::new(settings),
+            Path::new(recording),
+        )
+    };
+    let report = if to.is_some() {
+        without_stderr(replay)?
+    } else {
+        replay()?
+    };
+    let to_file = to.is_some();
+    match to {
+        Some(file) => file.finish(&report)?,
+        None => println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        ),
+    }
+    let errors: Vec<_> = (report.report.strategies.iter())
+        .filter_map(|s| Some(format!("{}: {}", s.strategy_file, s.error.as_ref()?)))
+        .collect();
+    if !errors.is_empty() {
+        return Err(format!("strategy failed: {}", errors.join("; ")));
+    }
+    if to_file {
+        println!("done");
+    }
+    Ok(())
+}
+
+/// Runs `work` with this process's stderr discarded: a replay notes there which markets it did not
+/// enter and when a feed was lost.
+fn without_stderr<T>(
+    work: impl FnOnce() -> Result<T, String> + std::panic::UnwindSafe,
+) -> Result<T, String> {
+    let cannot = |e: std::io::Error| format!("cannot silence the replay: {e}");
+    let null = (std::fs::OpenOptions::new().write(true).open("/dev/null")).map_err(cannot)?;
+    let stderr = std::io::stderr().as_fd().try_clone_to_owned();
+    let stderr = stderr.map_err(cannot)?;
+    // SAFETY: each descriptor is open for the whole call.
+    if unsafe { libc::dup2(null.as_raw_fd(), libc::STDERR_FILENO) } < 0 {
+        return Err(cannot(std::io::Error::last_os_error()));
+    }
+    // A panic's message is discarded too, so name it here.
+    let done = std::panic::catch_unwind(work);
+    // SAFETY: as above.
+    unsafe { libc::dup2(stderr.as_raw_fd(), libc::STDERR_FILENO) };
+    done.unwrap_or_else(|_| {
+        Err("the replay crashed; run it without --markets-file to see why".into())
+    })
+}
+
+/// A file that gets its name only once it is complete, and never in place of another.
+struct NewFile {
+    path: PathBuf,
+    partial: PathBuf,
+    file: std::fs::File,
+}
+impl NewFile {
+    /// Before the work, so that a bad name does not cost it.
+    fn create(path: &Path) -> Result<Self, String> {
+        if path.symlink_metadata().is_ok() {
+            return Err(format!("{} already exists", path.display()));
+        }
+        let name = (path.file_name()).ok_or_else(|| format!("{} names no file", path.display()))?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| "system clock unavailable".to_string())?;
+        let mut partial = name.to_owned();
+        partial.push(format!(
+            ".{}-{}.partial",
+            std::process::id(),
+            now.as_nanos()
+        ));
+        let partial = path.with_file_name(partial);
+        let file = std::fs::File::create_new(&partial)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        Ok(Self {
+            path: path.to_owned(),
+            partial,
+            file,
+        })
+    }
+    fn finish(self, report: &replay::MarketsReport) -> Result<(), String> {
+        let mut out = std::io::BufWriter::new(&self.file);
+        serde_json::to_writer_pretty(&mut out, report)
+            .map_err(std::io::Error::from)
+            .and_then(|()| out.write_all(b"\n"))
+            .and_then(|()| out.flush())
+            .and_then(|()| self.file.sync_all())
+            // Unlike a rename, a link fails if the name was taken meanwhile.
+            .and_then(|()| std::fs::hard_link(&self.partial, &self.path))
+            .map_err(|e| format!("cannot write {}: {e}", self.path.display()))
+    }
+}
+impl Drop for NewFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.partial);
+    }
+}
+
 /// The number of backups to keep: `--keep`, else METTEN_BACKUP_KEEP, else the default. A bad value
 /// is an error, because a guess here deletes backups.
 fn backup_keep(args: &[OsString]) -> Result<usize, String> {
@@ -583,13 +696,19 @@ fn main() {
         },
         Some("dashboard") => dashboard_command(&args[1..]),
         Some("replay") => match args.as_slice() {
+            [_, flag, strategy_or_dir, settings, recording] if flag == "--markets" => {
+                replay_markets_command(strategy_or_dir, settings, recording, None)
+            }
+            [_, flag, to, strategy_or_dir, settings, recording] if flag == "--markets-file" => {
+                replay_markets_command(strategy_or_dir, settings, recording, Some(to))
+            }
             [_, strategy_or_dir, settings, recording] => replay_command(
                 PathBuf::from(strategy_or_dir),
                 PathBuf::from(settings),
                 PathBuf::from(recording),
             ),
             _ => Err(
-                "usage: metten replay <strategy.json|strategies-dir> <settings.json> <recording.jsonl.gz|dir>"
+                "usage: metten replay [--markets|--markets-file <new-file>] <strategy.json|strategies-dir> <settings.json> <recording.jsonl.gz|dir>"
                     .into(),
             ),
         },

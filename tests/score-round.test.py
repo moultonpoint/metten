@@ -199,7 +199,8 @@ class RoundScoring(unittest.TestCase):
                 bought = (trades or {}).get(idea, self.usual(number))
                 mine = [row | {"strategy_file": str(self.root / file)} for row in bought if row["ticker"].startswith(series)]
                 rows += mine
-                strategies.append({"strategy_file": str(self.root / file), "error": None, "markets_seen": len(mine),
+                strategies.append({"strategy_file": str(self.root / file), "error": None, "control_state": "waiting",
+                                   "markets_seen": len(mine),
                                    "filled_contracts": sum(row["contracts_bought"] for row in mine), "settled_net_usd": "777.77"})
         report = {"metten_version": "0.1.0", "all_strategies_replayed": True, "total_elapsed_ms": self.replays,
                   "recording_files": [{"name": path.name, "bytes": path.stat().st_size}
@@ -303,6 +304,66 @@ class RoundScoring(unittest.TestCase):
         self.refused("two.json is extra", *self.sealing(2, self.replay(2, ideas=["one", "two"])), code=3)
         self.works(*self.sealing(2, self.replay(2, ideas=["one"])))
 
+    def test_the_highest_ratio_goes_on_not_the_highest_net(self):
+        self.plan["tuning"]["finalists"] = 1
+        self.save_settings()
+        self.freeze()
+        for number in (0, 1):
+            steady = [self.buy(number, quarter, cost=cost * 1_000_000) for quarter, cost in enumerate((60, 61, 60, 61))]
+            self.whole_day(number, {"one": self.worse(number)[:3], "two": steady, "three": []})
+        out = self.works("tuning")
+        self.assertIn("## one: pass, but not among the best: out", out)
+        nets = [float(part.split("- net, cents: ")[1].split("\n")[0]) for part in out.split("\n## ")[1:3]]
+        self.assertGreater(nets[0], nets[1])
+        self.assertEqual(list(self.notes("tuning")[0]["finalists"]), ["two"])
+
+    def test_quarter_hours_of_a_coin_the_idea_does_not_trade_do_not_count(self):
+        del self.ideas["one"][B]
+        self.save_settings()
+        self.freeze()
+        for number in (0, 1):
+            self.whole_day(number, skip=[ticker(A, opening(number, 3))], trades={
+                idea: self.usual(number)[:2] for idea in self.ideas})
+        parts = self.works("tuning").split("\n## ")[1:]
+        self.assertIn("- 1 trade per windows: 1.50\n", parts[0])
+        self.assertIn("- 1 trade per windows: 2.00\n", parts[1])
+
+    def test_the_average_price_is_per_contract(self):
+        self.freeze()
+        three = lambda number: self.buy(number, 0, cost=3 * 90_000_000, contracts_bought=3,
+                                        realized_net_usd_1e8=3 * 100_000_000 - 3 * 90_000_000 - 1_000_000)
+        for number in (0, 1):
+            self.whole_day(number, {"one": [three(number), self.buy(number, 1, cost=50_000_000)]})
+        self.assertIn("- average price, cents: 80.00\n", self.works("tuning"))
+
+    def test_a_bad_day_is_never_one_of_the_good_days(self):
+        self.freeze()
+        self.whole_day(0)
+        self.works("check", day(1), "--bad", "too many lost")
+        self.refused("only 1 of 2 good days", "tuning")
+        self.whole_day(2)
+        out = self.works("tuning")
+        self.assertEqual(self.notes("tuning")[0]["days"], [day(0), day(2)])
+        self.assertIn("Bad days: 1\n", out)
+
+    def test_a_run_that_ended_early_is_named_with_the_score_only(self):
+        self.freeze()
+        early = lambda report: report["strategies"][2].update(control_state="stopped")
+        for number in (0, 1):
+            self.assertEqual(self.works(*self.checking(number)).split("\n")[-2], "done")
+            self.assertEqual(self.works(*self.sealing(number, self.replay(number, change=early if number else None))), "done\n")
+        self.assertNotRegex(self.ledger.read_text(), "early|stopped")
+        out = self.works("tuning")
+        line = "- RAN ONLY PART OF THE DAY, stopped early: "
+        self.assertIn(f"{line}KXBTC15M on 2030-01-02T00:00:00Z\n", out.split("\n## ")[2])
+        self.assertEqual(out.count(line), 1)
+        for number in (2, 3):
+            self.works(*self.checking(number))
+            self.works(*self.sealing(number, self.replay(number, ideas=["one", "two"], change=early if number == 3 else None)))
+        out = self.works("look", 4)
+        self.assertIn(f"{line}KXBTC15M on 2030-01-04T00:00:00Z\n", out.split("\n## ")[2])
+        self.assertEqual(out.count(line), 1)
+
     def test_a_day_may_be_replayed_in_parts(self):
         self.freeze()
         self.works(*self.checking(0))
@@ -402,6 +463,10 @@ class RoundScoring(unittest.TestCase):
         self.costs_the_day("frames-2.jsonl.gz is not in the day's list", lambda report: report["recording_files"].append(
             {"name": "frames-2.jsonl.gz", "bytes": 5}))
 
+    def test_a_recorded_file_read_twice_costs_the_day(self):
+        self.costs_the_day("frames-0.jsonl.gz was read twice", lambda report: report["recording_files"].append(
+            report["recording_files"][0]))
+
     def test_a_shorter_recorded_file_costs_the_day(self):
         self.costs_the_day("frames-0.jsonl.gz has another size", lambda report: report["recording_files"][0].update(bytes=5))
 
@@ -428,7 +493,65 @@ class RoundScoring(unittest.TestCase):
         broken = self.root / self.ideas["two"][A]
         self.refused("no file for two.json", "failed", day(0), "--strategy", broken, code=3)
         self.assertEqual(self.notes("failed")[0]["ideas"], ["two"])
+        self.works(*self.checking(0))
         self.refused("left out for every idea", "failed", day(0), code=4)
+
+    def test_one_failure_counts_once(self):
+        self.freeze()
+        self.works(*self.checking(0))
+        self.refused("once more", "failed", day(0), code=3)
+        for words in (["failed", day(0)], ["failed", day(0), "--strategy", self.root / self.ideas["two"][A]],
+                      self.sealing(0, self.replay(0, ideas=["one"]))):
+            self.refused("already counted.*check", *words)
+        self.assertEqual(len(self.notes("failed")), 1)
+        self.works(*self.checking(0))
+        self.refused("left out for every idea", *self.sealing(0, self.replay(0, ideas=["one"])), code=4)
+
+    def test_a_failed_part_counts_once_in_any_set_of_parts(self):
+        self.freeze()
+        self.works(*self.checking(0))
+        broken = lambda report: report["strategies"][0].update(error="777.77")
+        bad, good, rest = self.replay(0, ideas=["one"], change=broken), self.replay(0, ideas=["two"]), self.replay(0, ideas=["three"])
+        self.refused("one.json ended with a replay error", *self.sealing(0, bad, good, rest), code=3)
+        for parts in ([bad], [bad, good, self.replay(0, ideas=["three"])], [rest, good, bad]):
+            self.refused("already counted", *self.sealing(0, *parts))
+        self.assertEqual(len(self.notes("failed")), 1)
+        again = self.replay(0, ideas=["one"], change=broken)
+        self.refused("left out for every idea", *self.sealing(0, again, good, rest), code=4)
+
+    def test_a_new_failed_part_beside_a_counted_one_is_a_second_failure(self):
+        self.freeze()
+        self.works(*self.checking(0))
+        broken = lambda report: report["strategies"][0].update(error="777.77")
+        first, rest = self.replay(0, ideas=["one"], change=broken), self.replay(0, ideas=["two", "three"])
+        self.refused("once more", *self.sealing(0, first, rest), code=3)
+        worse = self.replay(0, ideas=["two", "three"], change=broken)
+        self.refused("left out for every idea", *self.sealing(0, first, worse), code=4)
+
+    def test_a_strategy_missing_from_two_replays_is_two_failures(self):
+        self.freeze()
+        self.works(*self.checking(0))
+        parts = [self.replay(0, ideas=["one"]), self.replay(0, ideas=["two"])]
+        self.refused("three KXBTC15M is missing", *self.sealing(0, *parts), code=3)
+        self.refused("same replay was already counted", *self.sealing(0, *parts))
+        self.refused("left out for every idea", *self.sealing(0, self.replay(0, ideas=["one", "two"])), code=4)
+
+    def test_good_parts_may_be_used_again_after_a_failure(self):
+        self.freeze()
+        self.works(*self.checking(0))
+        bad = self.replay(0, ideas=["one"], change=lambda report: report["strategies"][0].update(error="777.77"))
+        rest = self.replay(0, ideas=["two", "three"])
+        self.refused("once more", *self.sealing(0, bad, rest), code=3)
+        self.works(*self.sealing(0, self.replay(0, ideas=["one"]), rest))
+
+    def test_two_failures_of_an_idea_on_one_day_are_one_failed_day(self):
+        self.plan["stop"]["failed_days_of_one_idea"] = 2
+        self.save_settings()
+        self.freeze()
+        self.works(*self.checking(0))
+        broken = lambda report: report["strategies"][0].update(error="777.77")
+        self.refused("once more", *self.sealing(0, self.replay(0, change=broken)), code=3)
+        self.refused("left out for every idea", *self.sealing(0, self.replay(0, change=broken)), code=4)
 
     def test_one_idea_failing_too_often_stops_the_job(self):
         self.plan["stop"]["failed_days_of_one_idea"] = 2
@@ -449,6 +572,7 @@ class RoundScoring(unittest.TestCase):
         for number in (0, 1):
             self.works(*self.checking(number))
             self.refused("once more", "failed", day(number), code=3)
+            self.works(*self.checking(number))
             self.refused("STOP, 2 days are left out" if number else "is left out", "failed", day(number), code=5 if number else 4)
         self.refused("stopped", *self.checking(2), code=5)
 
@@ -483,6 +607,8 @@ class RoundScoring(unittest.TestCase):
                 (lambda report: report["markets"][0].update(cost_usd_1e8=-1), "cannot be right"),
                 (lambda report: report["markets"][0].update(winning_side="no"), "cannot be right"),
                 (lambda report: report["markets"][0].update(side=None), "cannot be right"),
+                (lambda report: report["markets"][0].update(ticker=ticker(B, opening(0, 0))), "cannot be right"),
+                (lambda report: report["strategies"][0].pop("control_state"), "is not a whole file"),
                 (lambda report: report["markets"].append(report["markets"][0]), "cannot be right"),
                 (lambda report: report["markets"][0].update(open_utc_ms=opening(0, 7)), "not in the day's list of markets")):
             self.refused(why, *self.sealing(0, self.replay(0, change=change)))
@@ -551,6 +677,7 @@ class RoundScoring(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn(why, errors)
         for name, text, why in (("markets", "KXBTC15M-T1 tomorrow\n", "line 1, is not TICKER"),
+                                ("markets", "".join(f"KXBTC15M-{name} {day(0)} yes\n" for name in "XY"), "KXBTC15M-Y is there twice"),
                                 ("tapes", "", "is empty or names a file twice")):
             words = self.checking(0)
             (self.root / f"{name}-0.txt").write_text(text)
@@ -683,7 +810,7 @@ class RoundScoring(unittest.TestCase):
         self.freeze()
         out = self.works(*self.checking(0, lost=[ticker(A, opening(0, 1))]))
         self.assertIn("KXBTC15M 4 markets listed, 1 lost\n", out)
-        self.assertIn("24.0 recorded hours of 24\ndone\n", out)
+        self.assertTrue(out.endswith("lost\ndone\n"), out)
         self.assertNotIn("Hole", out)
 
     def test_missing_extra_shorter_and_damaged_recorded_files_are_named(self):
@@ -761,8 +888,13 @@ class RoundScoring(unittest.TestCase):
 
     def test_a_check_that_broke_off_is_no_pass(self):
         self.freeze()
-        words = self.checking(0)
-        with mock.patch.dict(SCORER["check"].__globals__, check_recording=mock.Mock(side_effect=RuntimeError)):
+        words, note = self.checking(0), SCORER["Round"].note
+
+        def breaks(round_, kind, said):
+            if kind == "recording":
+                raise RuntimeError
+            note(round_, kind, said)
+        with mock.patch.object(SCORER["Round"], "note", breaks):
             self.assertEqual(self.run_command(*words)[0], 1)
         self.not_sealed(0, "no check was finished")
 
@@ -772,6 +904,8 @@ class RoundScoring(unittest.TestCase):
         self.check_finds("another checksum")
         words = ["failed", day(0), "--recording", self.root / "tapes-0"]
         self.refused("frames-1.jsonl.gz has another checksum.*once more", *words, code=3)
+        self.refused("already counted.*check", *words)
+        self.check_finds("another checksum")
         self.refused("recording has not passed its check", *self.sealing(0))
         self.refused("left out for every idea", *words, code=4)
         self.assertEqual([said["ideas"] for said in self.notes("failed")], [[], []])
@@ -807,6 +941,62 @@ class RoundScoring(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertIn("frames-1.jsonl.gz cannot be read", errors)
 
+    def tape(self, number, *hours):
+        """A day's recording with one file for each pair of hours, counted from the day's start."""
+        folder = self.root / f"tapes-{number}"
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir()
+        for part, pair in enumerate(hours):
+            lines = [{"v": 1, "now_utc": START + number * DAY + round(hour * 3_600_000)} for hour in pair]
+            (folder / f"frames-{part}.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines))
+        self.list_tapes(number)
+
+    def test_another_days_recording_is_refused_before_the_lists_are_fixed(self):
+        self.freeze()
+        outside = "frames-{}.jsonl lies outside the day"
+        for hours, why in (([(24, 48)], outside.format(0)), ([(-24, -0.001)], outside.format(0)),
+                           ([(0, 24), (24, 25)], outside.format(1)), ([(-2, -1), (0, 24)], outside.format(0)),
+                           ([(5, 5)], "no recorded time inside the day")):
+            self.tape(0, *hours)
+            out = self.check_finds(why)
+            self.assertNotIn("done", out)
+            self.assertNotIn("hours", out)
+        self.assertEqual(self.notes("day") + self.notes("recording"), [])
+        self.assertEqual(list((self.root / "sealed").iterdir()), [])
+        self.tape(0, (0, 24))
+        self.works(*self.checking(0))
+        self.works(*self.sealing(0))
+
+    def test_a_wrong_copy_after_the_lists_are_fixed_keeps_the_day_closed(self):
+        self.freeze()
+        self.tape(0, (0, 24))
+        self.works(*self.checking(0))
+        path = self.root / "tapes-0/frames-0.jsonl"
+        path.write_text(path.read_text().replace(str(START), str(START + DAY)).replace(str(START + DAY), str(START + 2 * DAY)))
+        words = ["check", day(0), "--markets", self.root / "markets-0.txt", "--lost", self.root / "lost-0.txt",
+                 "--recording-list", self.root / "tapes-0.txt", "--recording", self.root / "tapes-0"]
+        self.assertEqual(self.run_command(*words)[0], 1)
+        self.not_sealed(0, "lies outside the day")
+
+    def test_a_single_unreadable_file_is_no_mix_up(self):
+        self.freeze()
+        self.tape(0, (0, 24))
+        (self.root / "tapes-0/frames-0.jsonl").write_text("damaged\n")
+        self.list_tapes(0)
+        self.check_finds("has 1 unreadable|is cut off")
+        self.refused("once more", "failed", day(0), "--recording", self.root / "tapes-0", code=3)
+
+    def test_a_file_that_crosses_the_days_edge_is_no_fault(self):
+        self.freeze()
+        self.tape(0, (-3, 9), (9, 27))
+        self.assertNotIn("Hole", self.works(*self.checking(0)))
+        # Before the day, and a file that starts after it ends: only the first is a fault.
+        self.tape(1, (-5, -4), (-3, 24))
+        code, _, errors = self.run_command(*self.checking(1))
+        self.assertEqual(code, 1)
+        self.assertIn("frames-0.jsonl lies outside the day", errors)
+        self.assertNotIn("starts before", errors)
+
     def test_sealed_days_without_a_passed_check_are_not_scored(self):
         self.ready_to_look()
         before = self.ledger.read_text()
@@ -837,7 +1027,10 @@ class RoundScoring(unittest.TestCase):
         self.list_tapes(0)
         out = self.works(*self.checking(0))
         self.assertIn("Hole of 180.0 minutes between frames-0.jsonl.gz and frames-1.jsonl.gz\n"
-                      "Hole of 60.0 minutes between frames-1.jsonl.gz and the day's end\n20.0 recorded hours of 24\n", out)
+                      "Hole of 60.0 minutes between frames-1.jsonl.gz and the day's end\ndone\n", out)
+        self.works(*self.sealing(0))
+        self.whole_day(1)
+        self.assertIn("Recorded hours of 24: 2030-01-01T00:00:00Z 20.0, 2030-01-02T00:00:00Z 24.0\n", self.works("tuning"))
 
     # The settings and the real program
 
@@ -863,6 +1056,11 @@ class RoundScoring(unittest.TestCase):
             change(self.plan)
             self.save_settings()
             self.refused(why, "freeze", "--metten", self.metten, "--commit", COMMIT)
+        for text in (whole.replace('"two": {', '"one": {'), whole.replace(f'"{B}":', f'"{A}":'),
+                     whole.replace('"round":', '"round": "other", "round":')):
+            self.assertNotEqual(text, whole)
+            self.settings.write_text(text)
+            self.refused("is there twice", "freeze", "--metten", self.metten, "--commit", COMMIT)
         self.settings.write_text("{")
         self.refused("not readable JSON", "tuning")
 
@@ -903,7 +1101,8 @@ class RoundScoring(unittest.TestCase):
         which = SCORER["strategy_of"]([report], files)
         self.assertEqual(which, {file: ("sample", A)})
         recorded = {sample.name: sample.stat().st_size}
-        self.assertEqual(SCORER["faults_of"]([report], recorded, which, {"sample"}, {"sample"}, files), ([], set()))
+        self.assertEqual([said["control_state"] for said in report["strategies"]], ["waiting"])
+        self.assertEqual(SCORER["faults_of"]([report], recorded, which, {"sample"}, {"sample"}, files), ([], set(), set()))
         rows = json.loads(target.read_text())["markets"]
         markets = {row["ticker"]: {"open": row["open_utc_ms"], "winner": "unknown"} for row in rows}
         days = {SCORER["stamp"](row["open_utc_ms"] // DAY * DAY) for row in rows}

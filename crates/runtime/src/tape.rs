@@ -9,17 +9,20 @@ use crate::{
     paper::{Frame, FrameValue},
     replay::{RecordedFrame, WireMarket, WireMetadata, WireResult, is_false, parse_decimal_opt},
 };
-use flate2::read::MultiGzDecoder;
+use flate2::{Crc, read::MultiGzDecoder};
 use metten_engine::{
     sources::Stream,
     strategy::{Decimal, MarketSeries},
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
-    fs::File,
-    io::{BufRead, BufReader, ErrorKind, Read},
+    fs::{self, File},
+    io::{BufRead, BufReader, ErrorKind, Read, Take},
     path::PathBuf,
+    rc::Rc,
+    sync::{Arc, OnceLock},
 };
 
 const DELTA_PREFIX: &[u8] = b"{\"v\":3,";
@@ -783,10 +786,77 @@ impl Encoder {
     }
 }
 
+/// A recorded file as far as it went when the recording was opened. The recorder may still be adding
+/// to it, but every pass of a replay must read the same.
+#[derive(Debug)]
+pub(crate) struct Segment {
+    path: PathBuf,
+    bytes: u64,
+    /// The checksum of those bytes, from the first pass to read them.
+    checksum: OnceLock<u32>,
+}
+impl Segment {
+    pub(crate) fn note(path: PathBuf) -> Result<Self, String> {
+        let bytes = fs::metadata(&path)
+            .map_err(|e| format!("cannot open recording {}: {e}", path.display()))?
+            .len();
+        Ok(Self {
+            path,
+            bytes,
+            checksum: OnceLock::new(),
+        })
+    }
+}
+
+/// Reads a segment's noted bytes and no more.
+struct Noted {
+    file: Take<Box<dyn Read>>,
+    crc: Crc,
+    /// A read the disk refused. Kept here, because a decompressor reports it like damaged content.
+    failed: Option<String>,
+}
+impl Read for Noted {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.file.read(buffer).inspect_err(|e| {
+            if e.kind() != ErrorKind::Interrupted {
+                self.failed.get_or_insert(e.to_string());
+            }
+        })?;
+        self.crc.update(&buffer[..read]);
+        Ok(read)
+    }
+}
+/// Shared, so that the check can read on where a decompressor stopped.
+struct SharedNoted(Rc<RefCell<Noted>>);
+impl Read for SharedNoted {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().read(buffer)
+    }
+}
+impl Noted {
+    /// Whether this pass saw what every other did. Damage or a strategy's stop can end a pass early,
+    /// so read the rest.
+    fn check(&mut self, segment: &Segment) -> Result<(), String> {
+        let name = segment.path.display();
+        if self.failed.is_none() {
+            // A failure is noted by `read`.
+            let _ = std::io::copy(self, &mut std::io::sink());
+        }
+        if let Some(e) = &self.failed {
+            return Err(format!("cannot read recording {name}: {e}"));
+        }
+        let sum = self.crc.sum();
+        if self.file.limit() > 0 || *segment.checksum.get_or_init(|| sum) != sum {
+            return Err(format!("recording {name} changed while it was replayed"));
+        }
+        Ok(())
+    }
+}
+
 /// Where a recording's lines are.
 #[derive(Clone, Debug)]
 pub(crate) enum Lines {
-    Files(Vec<PathBuf>),
+    Files(Vec<Arc<Segment>>),
     Text(&'static str),
 }
 impl Lines {
@@ -797,10 +867,12 @@ impl Lines {
         };
         Frames {
             files: files.into_iter(),
+            segment: None,
             reader: text.map(|t| Box::new(t.as_bytes()) as Box<dyn BufRead>),
             line: vec![],
             decoder: Decoder::default(),
             skipped: 0,
+            incomplete_files: vec![],
             error: None,
         }
     }
@@ -808,24 +880,68 @@ impl Lines {
 
 /// Streams a recording's frames from disk, so a tape of any length replays in little memory.
 pub(crate) struct Frames {
-    files: std::vec::IntoIter<PathBuf>,
+    files: std::vec::IntoIter<Arc<Segment>>,
+    /// The file being read, to check once its lines end.
+    segment: Option<(Arc<Segment>, Rc<RefCell<Noted>>)>,
     reader: Option<Box<dyn BufRead>>,
     line: Vec<u8>,
     decoder: Decoder,
     /// Lines that could not be read, such as one cut off by a crash.
     pub(crate) skipped: usize,
+    /// The names of files with such lines, without their end, or empty.
+    pub(crate) incomplete_files: Vec<String>,
     /// Why the frames ended early, if they did.
     pub(crate) error: Option<String>,
 }
 impl Frames {
-    fn open(&mut self, path: PathBuf) -> std::io::Result<()> {
-        let mut file = BufReader::new(File::open(path)?);
+    fn open(&mut self, segment: Arc<Segment>) -> std::io::Result<()> {
+        let empty = segment.bytes == 0;
+        let noted = Rc::new(RefCell::new(Noted {
+            file: (Box::new(File::open(&segment.path)?) as Box<dyn Read>).take(segment.bytes),
+            crc: Crc::new(),
+            failed: None,
+        }));
+        self.segment = Some((segment, noted.clone()));
+        let mut file = BufReader::new(SharedNoted(noted));
         self.reader = Some(if file.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
             Box::new(BufReader::new(MultiGzDecoder::new(file)))
         } else {
             Box::new(file)
         });
+        if empty {
+            self.incomplete();
+        }
         Ok(())
+    }
+    fn fail(&mut self, error: String) {
+        self.error = Some(error);
+        self.files = vec![].into_iter();
+    }
+    /// Checks the file the frames are in, once they are no longer wanted, and says why they cannot
+    /// be trusted, if so. A file not opened yet gave none of them.
+    pub(crate) fn finish(&mut self) -> Option<String> {
+        self.reader = None;
+        if let Some((segment, noted)) = self.segment.take()
+            && let Err(error) = noted.borrow_mut().check(&segment)
+        {
+            self.fail(error);
+        }
+        self.error.clone()
+    }
+    /// Names the file being read, once.
+    fn incomplete(&mut self) {
+        let Some((segment, _)) = &self.segment else {
+            return;
+        };
+        let name = segment.path.file_name().unwrap_or_default();
+        let name = name.to_string_lossy();
+        if self.incomplete_files.last().is_none_or(|l| *l != name) {
+            self.incomplete_files.push(name.into_owned());
+        }
+    }
+    fn skip(&mut self) {
+        self.skipped += 1;
+        self.incomplete();
     }
 }
 impl Iterator for Frames {
@@ -833,12 +949,14 @@ impl Iterator for Frames {
     fn next(&mut self) -> Option<Frame> {
         loop {
             let Some(reader) = &mut self.reader else {
-                let path = self.files.next()?;
+                if self.finish().is_some() {
+                    return None;
+                }
+                let segment = self.files.next()?;
                 self.decoder = Decoder::default();
-                let name = path.display().to_string();
-                if let Err(e) = self.open(path) {
-                    self.error = Some(format!("cannot open recording {name}: {e}"));
-                    self.files = vec![].into_iter();
+                let name = segment.path.display().to_string();
+                if let Err(e) = self.open(segment) {
+                    self.fail(format!("cannot open recording {name}: {e}"));
                     return None;
                 }
                 continue;
@@ -852,7 +970,7 @@ impl Iterator for Frames {
                 }
                 Ok(_) if self.line.len() as u64 == MAX_LINE_BYTES => {
                     self.reader = None;
-                    self.skipped += 1;
+                    self.skip();
                     continue;
                 }
                 Ok(_) => {}
@@ -860,9 +978,10 @@ impl Iterator for Frames {
                 Err(e) => {
                     self.reader = None;
                     if e.kind() != ErrorKind::UnexpectedEof {
-                        self.skipped += 1;
+                        self.skip();
                         continue;
                     }
+                    self.incomplete();
                 }
             }
             let line = self.line.trim_ascii();
@@ -871,7 +990,7 @@ impl Iterator for Frames {
             }
             match self.decoder.read(line) {
                 Ok(frame) => return Some(frame),
-                Err(_) => self.skipped += 1,
+                Err(_) => self.skip(),
             }
         }
     }
@@ -882,7 +1001,10 @@ mod tests {
     use super::*;
     use crate::{
         paper::FrameMarket,
-        replay::{RecorderConfig, TickRecorder, load_recording, prune_recordings, unix_now_ms},
+        replay::{
+            RecorderConfig, RecordingInfo, TickRecorder, open_recording, prune_recordings,
+            unix_now_ms,
+        },
     };
     use metten_engine::strategy::{Side, Source};
     use std::{fs, io::Write, path::Path, time::Duration};
@@ -1161,6 +1283,10 @@ mod tests {
             .for_each(|f| recorder.record(&f.clone().into()));
         assert_eq!(recorder.flush_and_stop().frames_dropped, 0);
     }
+    fn load_recording(path: &Path) -> Result<(Vec<Frame>, RecordingInfo), String> {
+        let tape = open_recording(path)?;
+        Ok((tape.lines.frames().collect(), tape.info(usize::MAX)?))
+    }
     fn segments(dir: &Path) -> Vec<PathBuf> {
         let mut files: Vec<_> = fs::read_dir(dir)
             .unwrap()
@@ -1248,6 +1374,29 @@ mod tests {
         assert!(alone == expected);
     }
 
+    /// A delta gives every seed the time of its read, so a seed with another time needs a key line.
+    #[test]
+    fn a_frame_no_delta_can_express_still_reads_back_exactly() {
+        let mut brti = value(Source::Brti, "index_value", 49_225_000_000, "1".into());
+        let mut encoder = Encoder::default();
+        let mut decoder = Decoder::default();
+        for (n, seed_age) in [0, 0, 5, 0].into_iter().enumerate() {
+            let now = OPEN + n as i64 * 100;
+            brti.identity = n.to_string().into();
+            let frame = Frame {
+                read_utc: now,
+                now_utc: now,
+                changes: vec![(now, BRTI, vec![brti.clone()])],
+                seeds: vec![(now - seed_age, BRTI, vec![brti.clone()])],
+                confirmations: vec![(now, BRTI)],
+                ..Default::default()
+            };
+            let line = encoder.line(&frame).unwrap();
+            assert_eq!(line.starts_with(DELTA_PREFIX), n == 1 || n == 3, "read {n}");
+            assert_eq!(whole(&decoder.read(line).unwrap()), whole(&frame));
+        }
+    }
+
     #[test]
     fn a_segment_cut_off_anywhere_reads_up_to_its_last_complete_line() {
         let mut frames = feed(Default::default(), 21, 1);
@@ -1304,7 +1453,7 @@ mod tests {
             writer.write_all(&vec![b' '; 1 << 20]).unwrap();
         }
         writer.finish().unwrap();
-        let mut frames = Lines::Files(vec![path]).frames();
+        let mut frames = Lines::Files(vec![Segment::note(path).unwrap().into()]).frames();
         assert!(frames.next().is_none());
         assert_eq!(frames.skipped, 1);
         assert!(frames.line.capacity() <= 2 * MAX_LINE_BYTES as usize);
@@ -1326,6 +1475,162 @@ mod tests {
         };
         assert!(decoder.clone().read(&line(100)).is_ok());
         assert!(decoder.read(&line(101)).is_err());
+    }
+
+    /// The dashboard replays the folder the recorder is still writing to.
+    #[test]
+    fn every_pass_reads_a_recording_as_it_was_when_opened() {
+        let frames = steady(3_000, 10);
+        let packed = record(&frames, 1 << 20);
+        let packed = fs::read(&segments(packed.path())[0]).unwrap();
+        let mut encoder = Encoder::default();
+        let mut plain = vec![];
+        for frame in &frames {
+            plain.extend_from_slice(encoder.line(frame).unwrap());
+        }
+        let half = plain[..plain.len() / 2].iter().rposition(|b| *b == b'\n');
+        for (name, bytes, noted) in [
+            ("frames-1.jsonl", &plain, half.unwrap() + 1),
+            ("frames-1.jsonl.gz", &packed, packed.len() / 2),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(name);
+            fs::write(&path, &bytes[..noted]).unwrap();
+            let grow = |to: usize| {
+                let length = fs::metadata(&path).unwrap().len() as usize;
+                let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+                file.write_all(&bytes[length..to]).unwrap();
+            };
+            let tape = open_recording(dir.path()).unwrap();
+            let before = tape.info(usize::MAX).unwrap();
+            assert!((1_000..2_900).contains(&before.frames_loaded), "{name}");
+
+            // Between passes, then during one, and with a new segment in the folder.
+            grow(noted + 100);
+            assert_eq!(tape.lines.frames().count(), before.frames_loaded, "{name}");
+            let mut pass = tape.lines.frames();
+            assert!(pass.next().is_some());
+            grow(bytes.len());
+            fs::write(dir.path().join(format!("frames-2{}", &name[8..])), bytes).unwrap();
+            assert_eq!(pass.by_ref().count() + 1, before.frames_loaded, "{name}");
+            assert_eq!(pass.error, None, "{name}");
+            let after = tape.info(usize::MAX).unwrap();
+            assert_eq!(after.files_read, 1);
+            assert_eq!(after.frames_loaded, before.frames_loaded, "{name}");
+            let reopened = open_recording(dir.path()).unwrap();
+            assert_eq!(reopened.info(usize::MAX).unwrap().frames_loaded, 6_000);
+        }
+    }
+
+    #[test]
+    fn damaged_cut_and_empty_files_are_named() {
+        let dir = record(&steady(900, 10), 1 << 20);
+        let whole = fs::read(&segments(dir.path())[0]).unwrap();
+        fs::remove_file(&segments(dir.path())[0]).unwrap();
+        let mut damaged = whole.clone();
+        for byte in &mut damaged[whole.len() / 2..][..40] {
+            *byte ^= 0x55;
+        }
+        let line = Encoder::default().line(&steady(1, 10)[0]).unwrap().to_vec();
+        for (name, bytes) in [
+            ("frames-1.jsonl.gz", &whole[..]),
+            ("frames-2.jsonl.gz", &whole[..whole.len() / 2]),
+            ("frames-3.jsonl.gz", &damaged[..]),
+            ("frames-4.jsonl.gz", &[][..]),
+            ("frames-5.jsonl", &line[..]),
+            ("frames-6.jsonl", &line[..line.len() / 2]),
+            ("frames-7.jsonl.gz", &whole[..]),
+        ] {
+            fs::write(dir.path().join(name), bytes).unwrap();
+        }
+        let info = load_recording(dir.path()).unwrap().1;
+        assert_eq!(
+            info.incomplete_files,
+            [
+                "frames-2.jsonl.gz",
+                "frames-3.jsonl.gz",
+                "frames-4.jsonl.gz",
+                "frames-6.jsonl"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_recording_that_shrinks_vanishes_or_changes_fails_the_pass() {
+        let recorded = record(&steady(3_000, 10), 1 << 20);
+        let path = segments(recorded.path()).remove(0);
+        let bytes = fs::read(&path).unwrap();
+        let mut changed = bytes.clone();
+        changed[bytes.len() / 2] ^= 1;
+        for (name, now) in [
+            ("shorter", Some(&bytes[..bytes.len() - 20])),
+            ("empty", Some(&[][..])),
+            ("changed", Some(&changed[..])),
+            ("gone", None),
+        ] {
+            fs::write(&path, &bytes).unwrap();
+            let tape = open_recording(recorded.path()).unwrap();
+            assert_eq!(tape.info(usize::MAX).unwrap().frames_loaded, 3_000);
+            match now {
+                Some(now) => fs::write(&path, now).unwrap(),
+                None => fs::remove_file(&path).unwrap(),
+            }
+            let mut pass = tape.lines.frames();
+            pass.by_ref().for_each(drop);
+            let error = pass.error.expect(name);
+            assert!(error.contains("frames-"), "{name}: {error}");
+            assert!(tape.info(usize::MAX).is_err(), "{name}");
+        }
+    }
+
+    /// A disk that refuses one read and works again after it.
+    struct FailsOnce(bool, Box<dyn Read>);
+    impl Read for FailsOnce {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if !std::mem::replace(&mut self.0, true) {
+                return Err(std::io::Error::other("disk fault"));
+            }
+            self.1.read(buffer)
+        }
+    }
+
+    /// Damage is in the file for every pass to see; a failed read is one pass's alone.
+    #[test]
+    fn a_failed_disk_read_fails_the_pass_and_names_the_file() {
+        let frames = feed(Default::default(), 31, 1);
+        let packed = record(&frames, 1 << 20);
+        let packed = fs::read(&segments(packed.path())[0]).unwrap();
+        let mut encoder = Encoder::default();
+        let mut plain = vec![];
+        for frame in &frames {
+            plain.extend_from_slice(encoder.line(frame).unwrap());
+        }
+        for (name, bytes) in [("frames-1.jsonl", plain), ("frames-1.jsonl.gz", packed)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(name);
+            fs::write(&path, bytes).unwrap();
+            let tape = open_recording(dir.path()).unwrap();
+            for summed_up in [false, true] {
+                if summed_up {
+                    tape.info(usize::MAX).unwrap();
+                }
+                let mut pass = tape.lines.frames();
+                assert!(pass.next().is_some());
+                {
+                    let (_, noted) = pass.segment.as_ref().unwrap();
+                    let mut noted = noted.borrow_mut();
+                    assert!(noted.file.limit() > 0, "{name} fits in the read buffer");
+                    let disk = noted.file.get_mut();
+                    let works = std::mem::replace(disk, Box::new(std::io::empty()));
+                    *disk = Box::new(FailsOnce(false, works));
+                }
+                let read = 1 + pass.by_ref().count();
+                assert!(read < frames.len(), "{name}: {read}");
+                let error = pass.error.expect(name);
+                assert!(error.contains(name), "{error}");
+                assert!(error.contains("disk fault"), "{error}");
+            }
+        }
     }
 
     /// Reads `gap` ms apart on one healthy book, each only confirming it.

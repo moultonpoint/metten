@@ -1579,7 +1579,8 @@ mod tests {
             1_700_000_002_000,
             &[("35", "65"), ("34", "66"), ("33", "67")],
         );
-        let (summary, _) = replay_observed_frames(&engine, version_id, settings, &frames).unwrap();
+        let (summary, _) =
+            replay_observed_frames(&engine, version_id, settings, frames.clone()).unwrap();
 
         // Two later eligible quotes must not send another order.
         assert_eq!(server.state.recorded_posts.lock().unwrap().len(), 1);
@@ -1673,7 +1674,8 @@ mod tests {
             ..Default::default()
         });
 
-        let (summary, _) = replay_observed_frames(&engine, version_id, settings, &frames).unwrap();
+        let (summary, _) =
+            replay_observed_frames(&engine, version_id, settings, frames.clone()).unwrap();
         let run_id: i64 = summary.run_id.parse().unwrap();
 
         // Verify distinct client_order_ids were sent and the last only requested the 1 remaining contract!
@@ -1718,7 +1720,8 @@ mod tests {
         // The quote triggers an order: the server executes 2 fills and drops the TCP connection!
         let frames = quote_frames(ticker, open_utc, &[("35", "65")]);
 
-        let (summary, _) = replay_observed_frames(&engine1, version_id, settings, &frames).unwrap();
+        let (summary, _) =
+            replay_observed_frames(&engine1, version_id, settings, frames.clone()).unwrap();
         let run_id: i64 = summary.run_id.parse().unwrap();
 
         // Must stay dispatched/unresolved (NOT zero!) immediately after the lost reply, with 1 POST!

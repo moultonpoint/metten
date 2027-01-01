@@ -19,7 +19,7 @@ use crate::{
     paper::{self, Frame, FrameMarket, FrameValue},
     provider_credential::{EnvFileSource, FileEnvStore},
     providers::{Environment, transport::Transport},
-    replay::{RecorderConfig, TickRecorder, load_recording},
+    replay::{RecorderConfig, TickRecorder, open_recording},
 };
 use futures_util::{SinkExt, StreamExt};
 use metten_engine::{
@@ -839,7 +839,8 @@ fn frames_waiting_to_be_recorded_leave_a_paper_run_its_feed() {
 
     let stats = recorder.flush_and_stop();
     assert_eq!(stats.frames_dropped, 0);
-    let (tape, _) = load_recording(&workspace.join("recordings")).unwrap();
+    let tape = open_recording(&workspace.join("recordings")).unwrap();
+    let tape: Vec<Frame> = tape.lines.frames().collect();
     assert_eq!(tape.len(), waiting.lock().unwrap().len());
     // Closing the session ends the streams, which the frames after these may say.
     let first = tape.iter().take(FRAMES).position(lost);
@@ -1011,8 +1012,9 @@ fn records(slug: &str, json: &str, frames: &[Frame]) -> (String, [String; 3]) {
     let Ok(Request::Start { settings, .. }) = decode_request(&start) else {
         panic!("settings");
     };
-    let (summary, replayed) = paper::replay_observed_frames(&engine, 1, settings, frames)
-        .unwrap_or_else(|e| panic!("{slug}: {}", e.code));
+    let (summary, replayed) =
+        paper::replay_observed_frames(&engine, 1, settings, frames.iter().cloned())
+            .unwrap_or_else(|e| panic!("{slug}: {}", e.code));
     let crashed = dir.path().join("crashed.sqlite");
     for part in ["", "-wal"] {
         let file = |name: &Path| format!("{}{part}", name.display());
@@ -1079,7 +1081,9 @@ fn same_updates_leave_the_same_records() {
 #[ignore = "needs a recorded tape in METTEN_BENCH_TAPE"]
 fn tape_records() {
     let path = std::env::var_os("METTEN_BENCH_TAPE").expect("METTEN_BENCH_TAPE");
-    let (frames, info) = load_recording(Path::new(&path)).unwrap();
+    let tape = open_recording(Path::new(&path)).unwrap();
+    let info = tape.info(usize::MAX).unwrap();
+    let frames: Vec<Frame> = tape.lines.frames().collect();
     println!("{} files, {} ms", info.files_read, info.span_ms);
     let all = frames.len();
     for line in digests(&frames, &[all / 3, all]) {

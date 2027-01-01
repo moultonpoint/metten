@@ -860,6 +860,17 @@ pub(crate) enum Lines {
     Text(&'static str),
 }
 impl Lines {
+    /// Each file's name and its size when the recording was opened, in reading order.
+    pub(crate) fn files(&self) -> impl Iterator<Item = (String, u64)> {
+        let files = match self {
+            Self::Files(files) => files.as_slice(),
+            Self::Text(_) => &[],
+        };
+        files.iter().map(|segment| {
+            let name = segment.path.file_name().unwrap_or_default();
+            (name.to_string_lossy().into_owned(), segment.bytes)
+        })
+    }
     pub(crate) fn frames(&self) -> Frames {
         let (files, text) = match self {
             Self::Files(files) => (files.clone(), None),

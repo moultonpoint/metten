@@ -1018,6 +1018,87 @@ pub struct ReplayReport {
     pub strategies: Vec<ReplayStrategyReport>,
 }
 
+/// One market a strategy took part in. Money is in whole `10^-8` USD.
+#[derive(Clone, Debug, Serialize)]
+pub struct MarketRow {
+    /// As in this strategy's `ReplayStrategyReport`.
+    pub strategy_file: String,
+    pub ticker: String,
+    pub open_utc_ms: i64,
+    /// The side bought, if any: a strategy buys only one in a market.
+    pub side: Option<String>,
+    pub contracts_bought: i64,
+    /// Sold before settlement.
+    pub contracts_sold: i64,
+    /// Paid for the contracts bought, without the fee.
+    pub cost_usd_1e8: i64,
+    /// Received for the contracts sold, before the fee.
+    pub sale_proceeds_usd_1e8: i64,
+    /// Every fee of the market: buying and selling.
+    pub fee_usd_1e8: i64,
+    /// What the market adds to `settled_net_usd`. Absent if nothing was sold or settled.
+    pub realized_net_usd_1e8: Option<i64>,
+    /// `yes`, `no`, or `unknown` if nothing bought was settled.
+    pub winning_side: String,
+}
+
+impl MarketRow {
+    /// Refuses a figure it cannot read, because a zero in its place would look like a result.
+    fn new(strategy_file: &str, market: &MarketReceipt) -> Result<Self, String> {
+        let ticker = &market.source_market_id;
+        let number = |text: &str| {
+            (text.parse::<i64>()).map_err(|_| format!("market {ticker} has an unreadable figure"))
+        };
+        let amount = |text: &Option<String>| text.as_deref().map_or(Ok(0), number);
+        let bought = amount(&market.filled_quantity)?;
+        let (sold, proceeds, sale_fee, sale_net) = match &market.exit {
+            Some(exit) => (
+                number(&exit.filled_quantity)?,
+                number(&exit.proceeds)?,
+                number(&exit.fee)?,
+                number(&exit.net)?,
+            ),
+            None => (0, 0, 0, 0),
+        };
+        let realized = sold > 0 || market.settled_net.is_some();
+        Ok(Self {
+            strategy_file: strategy_file.to_owned(),
+            ticker: ticker.clone(),
+            open_utc_ms: number(&market.open_utc_ms)?,
+            side: market.side.clone().filter(|_| bought > 0),
+            contracts_bought: bought,
+            contracts_sold: sold,
+            cost_usd_1e8: amount(&market.cost)?,
+            sale_proceeds_usd_1e8: proceeds,
+            fee_usd_1e8: amount(&market.fee)? + sale_fee,
+            realized_net_usd_1e8: realized
+                .then(|| amount(&market.settled_net).map(|net| net + sale_net))
+                .transpose()?,
+            winning_side: (market.winning_side.clone()).unwrap_or_else(|| "unknown".into()),
+        })
+    }
+}
+
+/// A recorded file, as far as the replay read it.
+#[derive(Clone, Debug, Serialize)]
+pub struct RecordingFile {
+    pub name: String,
+    pub bytes: u64,
+}
+
+/// A `ReplayReport` with each market's row and what a reader needs to refuse a bad replay.
+#[derive(Clone, Debug, Serialize)]
+pub struct MarketsReport {
+    pub metten_version: &'static str,
+    /// False if any strategy has an `error`; it then has no rows.
+    pub all_strategies_replayed: bool,
+    pub recording_files: Vec<RecordingFile>,
+    #[serde(flatten)]
+    pub report: ReplayReport,
+    /// In the order of `strategies`, each strategy's oldest market first.
+    pub markets: Vec<MarketRow>,
+}
+
 /// Replays one validated `format: 2` strategy JSON string in-memory (zero temp files or fsync)
 /// over a recording read from its start, returning both the summary report and full market receipts.
 pub fn replay_strategy_json(
@@ -1190,11 +1271,16 @@ fn failed(
     )
 }
 
+/// One strategy's report, its rank, and its rows if `with_rows`.
+type Replayed = ((i64, i64), ReplayStrategyReport, Vec<MarketRow>);
+
 fn replay_one(
     entry: &StrategyEntry,
     settings_json: &Value,
     recording: &Recording,
-) -> ((i64, i64), ReplayStrategyReport) {
+    with_rows: bool,
+) -> Replayed {
+    let started = Instant::now();
     let file = entry.path.display().to_string();
     let (key, outcome) = match fs::read_to_string(&entry.path) {
         Ok(text) => replay_strategy_json(
@@ -1207,10 +1293,23 @@ fn replay_one(
         ),
         Err(err) => {
             let error = format!("strategy unreadable: {err}");
-            failed(&entry.slug, &entry.name, &file, Instant::now(), error)
+            failed(&entry.slug, &entry.name, &file, started, error)
         }
     };
-    (key, outcome.report)
+    if !with_rows {
+        return (key, outcome.report, Vec::new());
+    }
+    // The markets come newest first.
+    let rows = (outcome.markets.iter().rev())
+        .map(|market| MarketRow::new(&file, market))
+        .collect::<Result<_, _>>();
+    match rows {
+        Ok(rows) => (key, outcome.report, rows),
+        Err(error) => {
+            let (key, outcome) = failed(&entry.slug, &entry.name, &file, started, error);
+            (key, outcome.report, Vec::new())
+        }
+    }
 }
 
 /// Deterministically replays one strategy JSON file OR a whole directory of strategy JSON files
@@ -1220,6 +1319,40 @@ pub fn replay_path(
     settings_path: &Path,
     recording_path: &Path,
 ) -> Result<ReplayReport, String> {
+    replay_all(strategy_or_dir, settings_path, recording_path, false).map(|all| all.report)
+}
+
+/// `replay_path` with a row for each market. A strategy in the directory that `replay_path` would
+/// skip with a warning is an error here, so that none is missing unnoticed.
+pub fn replay_markets(
+    strategy_or_dir: &Path,
+    settings_path: &Path,
+    recording_path: &Path,
+) -> Result<MarketsReport, String> {
+    replay_all(strategy_or_dir, settings_path, recording_path, true)
+}
+
+/// Every strategy in `dir`, or why one of them cannot run.
+fn discover_all(dir: &Path, settings_path: &Path) -> Result<Vec<StrategyEntry>, String> {
+    let (entries, mut skipped) =
+        ledger::discover_strategies_with_warnings(dir, Some(settings_path))?;
+    skipped.extend(entries.iter().filter_map(|entry| {
+        let why = entry.series.run_refusal()?;
+        Some(format!("skipped {}: {why}", entry.path.display()))
+    }));
+    if skipped.is_empty() {
+        Ok(entries)
+    } else {
+        Err(skipped.join("; "))
+    }
+}
+
+fn replay_all(
+    strategy_or_dir: &Path,
+    settings_path: &Path,
+    recording_path: &Path,
+    with_rows: bool,
+) -> Result<MarketsReport, String> {
     let total_started = Instant::now();
     let settings_json: Value = fs::read(settings_path)
         .ok()
@@ -1232,7 +1365,11 @@ pub fn replay_path(
         })?;
 
     let entries = if strategy_or_dir.is_dir() {
-        arena::discover_strategies(strategy_or_dir, settings_path)?
+        if with_rows {
+            discover_all(strategy_or_dir, settings_path)?
+        } else {
+            arena::discover_strategies(strategy_or_dir, settings_path)?
+        }
     } else if strategy_or_dir.is_file() {
         vec![ledger::load_strategy_entry(strategy_or_dir)?]
     } else {
@@ -1247,7 +1384,7 @@ pub fn replay_path(
         let info = scope.spawn(|| tape.info(usize::MAX));
         let handles: Vec<_> = entries
             .iter()
-            .map(|entry| scope.spawn(|| replay_one(entry, &settings_json, &tape)))
+            .map(|entry| scope.spawn(|| replay_one(entry, &settings_json, &tape, with_rows)))
             .collect();
         let ranked: Vec<_> = handles
             .into_iter()
@@ -1263,13 +1400,27 @@ pub fn replay_path(
             .then_with(|| a.1.slug.cmp(&b.1.slug))
     });
 
-    Ok(ReplayReport {
-        origin: "deterministic_replay",
-        disclaimer: REPLAY_DISCLAIMER,
-        recording,
-        strategy_count: ranked.len(),
-        total_elapsed_ms: total_started.elapsed().as_millis() as u64,
-        strategies: ranked.into_iter().map(|(_, r)| r).collect(),
+    let mut strategies = Vec::with_capacity(ranked.len());
+    let mut markets = Vec::new();
+    for (_, strategy, rows) in ranked {
+        strategies.push(strategy);
+        markets.extend(rows);
+    }
+    Ok(MarketsReport {
+        metten_version: env!("CARGO_PKG_VERSION"),
+        all_strategies_replayed: strategies.iter().all(|s| s.error.is_none()),
+        recording_files: (tape.lines.files())
+            .map(|(name, bytes)| RecordingFile { name, bytes })
+            .collect(),
+        report: ReplayReport {
+            origin: "deterministic_replay",
+            disclaimer: REPLAY_DISCLAIMER,
+            recording,
+            strategy_count: strategies.len(),
+            total_elapsed_ms: total_started.elapsed().as_millis() as u64,
+            strategies,
+        },
+        markets,
     })
 }
 

@@ -323,7 +323,13 @@ fn a_run_that_ends_early_has_rows_only_up_to_its_end() {
     assert_eq!(report["strategies"][0]["control_state"], "stopped");
     assert_eq!(report["strategies"][0]["markets_traded"], 1);
     let rows = report["markets"].as_array().unwrap();
-    assert_eq!((rows.len(), &rows[0]["ticker"]), (1, &json!(ticker(0))));
+    // The run ended as the second market opened: that one was seen, the third never.
+    assert_eq!(
+        (rows.iter())
+            .map(|row| json!([row["ticker"], row["contracts_bought"]]))
+            .collect::<Vec<_>>(),
+        [json!([ticker(0), 3]), json!([ticker(1), 0])]
+    );
 }
 
 #[test]

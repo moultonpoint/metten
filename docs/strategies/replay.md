@@ -52,7 +52,7 @@ A contract held to settlement pays 100000000 if `winning_side` is `side`, and ot
 
 - **Both sides:** this cannot happen. A strategy buys only one side of a market, so there is one row for each strategy and market.
 - **Nothing bought:** each market that counts in `markets_seen` has a row. Without a purchase its contracts and money are 0.
-- **Still open when the recording or the run ends:** `winning_side` is `unknown` and the unsold contracts are in no result. If some were sold, `realized_net_usd_1e8` covers only those, with their share of the cost and fee. If a run stops early, for example at its profit target, a later result in the recording still settles what it holds. Markets after the stop have no row.
+- **Still open when the recording or the run ends:** `winning_side` is `unknown` and the unsold contracts are in no result. If some were sold, `realized_net_usd_1e8` covers only those, with their share of the cost and fee. If a run stops early, for example at its profit target, a later result in the recording still settles what it holds. The market it was watching when it stopped can have a row with nothing bought; later markets have none.
 - **`unknown` is not only "no result recorded":** the replay keeps a winner only for contracts it settles. A market with nothing bought, or with everything sold early, always says `unknown`.
 
 For each strategy the rows add up to its totals: the number of rows to `markets_seen`, `contracts_bought` to `filled_contracts`, `fee_usd_1e8` to `total_fees_usd`, and `realized_net_usd_1e8` to `settled_net_usd`.

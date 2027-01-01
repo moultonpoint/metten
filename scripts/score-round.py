@@ -40,8 +40,8 @@ SETTINGS (JSON; paths are taken from the settings file's folder; these numbers a
    "stop": {"failed_days_of_one_idea": 3, "days_left_out": 5}}
 `good_days` of a look counts the tuning days too. The last look has no "drop". Of each series' listed quarter
 hours of a day, `covered_percent` must be covered: no hole touches them. A hole is more than a minute without a
-recorded file; a quarter hour in which the series had no market is no part of it. A silence inside a file is not seen
-here: there the day check's result alone counts.
+recorded file; a quarter hour in which the series had no market is no part of it. Not seen here: a silence inside a file,
+gaps of up to a minute however many they are, and a series that was not recorded. There the day check's result alone counts.
 
 LISTS for `check`, plain text, one item a line, # for a comment:
   --markets         TICKER OPENING_TIME yes|no|unknown   every market listed that day, and its saved final result
@@ -52,14 +52,15 @@ reads every line of the recording. Every number here is invented:
   {"format": "day_result_1", "day": "2030-01-01T00:00:00Z",
    "verdict": "good",                      anything else is refused, for the day and for each series
    "final": true,                          false while anything can still change: provisional, and refused
-   "series": {"KXBTC15M": {"verdict": "good", "listed": 96, "covered": 95, "lost": [
-                {"market": "KXBTC15M-30JAN010015-15", "opens": "2030-01-01T05:00:00Z"}]},
-              "KXETH15M": {"verdict": "good", "listed": 96, "covered": 96, "lost": []}},
+   "series": {"KXBTC15M": {"verdict": "good", "covered": 1, "markets": [
+                {"market": "KXBTC15M-30JAN010015-15", "opens": "2030-01-01T05:00:00Z", "lost": true},
+                {"market": "KXBTC15M-30JAN010030-30", "opens": "2030-01-01T05:15:00Z", "lost": false}]}},
    "recorded": [{"name": "frames-1.jsonl.gz", "bytes": 1234, "sha256": "..."}],
    "neighbours": [],                       files of other days that it also read, in the same form; for information
    "reading": "...", "day_check_sha256": "..."}   its setting and its checksum; for information
-The lost markets count for no idea. They are read from here and nowhere else. `covered` and the lost ones must add up
-to `listed`, which must be the number of markets in --markets. `recorded` must be the files of --recording-list.
+`markets` holds every listed quarter hour of the series, and must be the same as in --markets: not one more, not one
+fewer. The lost ones count for no idea. They are read from here and nowhere else, and `covered` must be the number of
+the others. `recorded` must be the files of --recording-list.
 A file that crosses the day's edge belongs to both days; any other file of a neighbouring day to neither list.
 """
 import argparse
@@ -151,9 +152,10 @@ def read_result(path, day, files):
         sound = (said.keys() == {"format", "day", "verdict", "final", "series", "recorded", "neighbours", "reading",
                                  "day_check_sha256"} and said["format"] == "day_result_1"
                  and len({name for name, *_ in recorded}) == len(said["recorded"])
-                 and all(coin.keys() == {"verdict", "listed", "covered", "lost"}
-                         and all(market.keys() == {"market", "opens"} for market in coin["lost"])
-                         and len({market["market"] for market in coin["lost"]}) == len(coin["lost"])
+                 and all(coin.keys() == {"verdict", "covered", "markets"}
+                         and all(market.keys() == {"market", "opens", "lost"} and type(market["lost"]) is bool
+                                 for market in coin["markets"])
+                         and len({market["market"] for market in coin["markets"]}) == len(coin["markets"])
                          for coin in said["series"].values()))
     except (KeyError, TypeError, AttributeError):
         sound = False
@@ -673,16 +675,17 @@ def check(round_, args):
     for name in sorted(series):
         if name not in judged:
             raise Refused(f"{args.result} does not say that the day is good for {name}")
-        coin, count = judged[name], sum(other == name for other, _ in opens)
-        if type(coin["covered"]) is not int or coin["covered"] + len(coin["lost"]) != coin["listed"]:
+        coin = judged[name]
+        listed_here = {(ticker, market["open"]) for ticker, market in markets.items() if ticker.split("-")[0] == name}
+        listed_there = {(market["market"], parse_time(market["opens"])) for market in coin["markets"]}
+        for only, where in ((listed_there - listed_here, args.result), (listed_here - listed_there, args.markets)):
+            if only:
+                raise Refused(f"{name}: only {where} lists a market at {', '.join(stamp(at) for at in sorted(at for _, at in only))}")
+        lost = [market["market"] for market in coin["markets"] if market["lost"]]
+        if type(coin["covered"]) is not int or coin["covered"] + len(lost) != len(coin["markets"]):
             raise Refused(f"{args.result}: the covered and lost quarter hours of {name} do not add up to the listed ones")
-        if coin["listed"] != count:
-            raise Refused(f"{args.result} lists {coin['listed']} markets of {name}, and {args.markets} {count}")
-        for lost in coin["lost"]:
-            ticker, market = lost["market"], markets.get(lost["market"])
-            if not market or ticker.split("-")[0] != name or market["open"] != parse_time(lost["opens"]):
-                raise Refused(f"{args.result}: {ticker} is not in the list of markets, or opened at another time")
-            market["lost"] = True
+        for ticker in lost:
+            markets[ticker]["lost"] = True
     data = json.dumps({"day": day, "markets": markets, "recorded": recorded,
                        "checksums": {name: sha for sha, _, name in files}}, sort_keys=True).encode()
     said = {"day": day, "end": stamp(begin + DAY_MS), "sha256": hashlib.sha256(data).hexdigest(),

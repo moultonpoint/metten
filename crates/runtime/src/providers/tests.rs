@@ -6434,8 +6434,14 @@ async fn an_outage_after_a_refusal_is_told_apart() {
         seen(&observe, |f| f.open[0]).await;
         tokio::time::sleep(Duration::from_secs(5)).await;
         exchange.set(|t| t.down = true);
-        seen(&observe, |f| f.outage.is_some()).await;
-        assert_eq!(observe(None).unwrap().outage, Some(outage), "{refused:?}");
+        // Checked on the reading `seen` accepted: one read after it may be deferred and hold nothing.
+        let told = std::cell::Cell::new(None);
+        seen(&observe, |f| {
+            told.set(f.outage);
+            f.outage.is_some()
+        })
+        .await;
+        assert_eq!(told.get(), Some(outage), "{refused:?}");
         tokio::task::spawn_blocking(move || feed.shutdown().unwrap())
             .await
             .unwrap();

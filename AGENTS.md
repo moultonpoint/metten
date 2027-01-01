@@ -18,6 +18,17 @@ Metten is an open-source, container-first Rust trading engine and runtime for su
 - Speak to the owner in plain English. Own routine engineering details; ask only about consequential scope, cost, or risk decisions.
 - Preserve the root `README.md` as the GitHub project page (never create `.github/README.md`).
 
+## Problems outside your scope
+
+This applies to every agent: workers, reviewers, loops and subagents. When you find a problem that is not part of your task:
+
+1. **Create a GitHub issue immediately.** Do not wait until your task is done, and do not leave it only in a chat, note, review or PR text. Search first; if an issue already covers it, add what is new there as a comment.
+2. **Put in as much detail as you can:** what is wrong, where (file, line, commit), how to reproduce it, the evidence, the effect on trades, saved data or uptime, how often it happens, whether the running bot has it, and a possible fix. Say what you proved and what you only suspect. Follow the [issue tracker workflow](docs/agents/issue-tracker.md).
+3. **Tell the loop leader** right away: the issue number, one line on what it is, and how serious it is. If you cannot message the loop leader, tell the agent that gave you the task, who passes it on at once.
+4. **Go on with your own task.** Do not fix the problem or widen your change. Stop only if it is an absolute blocker: your task cannot be finished correctly or safely without it. Then say so to the loop leader.
+
+Never put secrets, account data or private runtime records in an issue. Report a security vulnerability privately, as [SECURITY.md](SECURITY.md) says, and tell the loop leader that you did.
+
 ## References
 
 - [Code map](docs/agents/code-map.md)

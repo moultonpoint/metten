@@ -49,9 +49,22 @@ The harness orders tapes by recorded time and holds out the newest 30%. `KEEP` r
 - at least 30 settled holdout trades;
 - a real holdout, on tapes that do not look synthetic. Detection relies on market open times off the quarter hour, so it cannot catch every synthetic tape.
 
+The scoreboard also names every damaged or cut-off tape, the longest hole between two tapes and the holdout's recorded hours. A cut at the end of the newest tape is normal. Read these lines before you trust a verdict: what follows the damage was not used.
+
 Ranking puts `KEEP` first, then sorts by tuning net. Do not re-rank by holdout net: choosing the best holdout result turns the holdout into a second tuning set.
 
 Thirty trades is a floor against obvious noise, not statistical proof. The more finalists are graded, the likelier one passes by luck, so report how many candidates were tried.
+
+### Score a round by days
+
+`scripts/score-round.py` is for a round planned by dates, with its own pass marks and several looks at the holdout. It scores each trade after the fee and one cent, and counts trades of the same opening time as one result. Its settings file holds the round's numbers and stays private, like its rounds file and its sealed folder. `python3 scripts/score-round.py --help` explains the files and exit codes; the order is:
+
+1. `freeze`, once, before the first replay: the program, the strategy files and the settings.
+2. For each day, `check` with its lists, or `check --bad REASON`. Then `metten replay --markets-file`, then `seal`. If `seal` ends with 3, delete the replay unread and replay the day once more.
+3. `tuning`, when the tuning days are sealed. It names the ideas that go on. Seal later days with only those.
+4. `look N`, when N good days are sealed and a look is planned there.
+
+Run `seal` from the folder in which the replay ran, or give the replay full paths: it finds the strategy files by the names in the replay, and knows them by their checksum. A seal keeps results from being shown by accident and shows a later change. It is not a lock: do not open a sealed file, a replay's file or its `.partial` before the look.
 
 ## 4. Promote to the paper arena only
 

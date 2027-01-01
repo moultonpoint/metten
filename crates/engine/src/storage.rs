@@ -3283,6 +3283,28 @@ mod paper_transaction_tests {
     use super::*;
     use crate::{paper::*, strategy::*};
 
+    /// Issue #192: the log names SQLite's reason and code without the statement, and not again for
+    /// a minute, however often and among whatever other reasons it returns.
+    #[test]
+    fn a_storage_reason_is_logged_once_a_minute_without_its_statement() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE t(n CHECK(n<5))").unwrap();
+        let refused = db.execute("INSERT INTO t VALUES(?1)", [7_654_321]);
+        let broken = db.execute("SELECT 'a name' FROM missing", []);
+        let [refused, broken] = [refused, broken].map(|e| storage_reason(&e.unwrap_err()));
+        assert_eq!(refused, "CHECK constraint failed: n<5 (SQLite code 275)");
+        assert_eq!(broken, "no such table: missing (SQLite code 1)");
+
+        let (mut logged, from) = (Vec::new(), Instant::now());
+        let mut first = |reason: &str, at: u64| {
+            first_within(&mut logged, reason, from + Duration::from_secs(at))
+        };
+        assert!(first("full", 0) && first("locked", 1));
+        assert!(!(2..60).any(|at| first("full", at) || first("locked", at - 1)));
+        assert!(first("full", 60) && !first("locked", 60));
+        assert!(logged.len() == 2);
+    }
+
     #[test]
     fn dropping_the_recorder_releases_the_lock_even_with_a_duplicate_descriptor() {
         let dir = tempfile::tempdir().unwrap();

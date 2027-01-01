@@ -2515,6 +2515,52 @@ mod tests {
             }
         }
     }
+    /// Issue #192: a feed loss that stops a run while its stop cannot be saved. The run is shown as
+    /// stopped by that loss, and the next settlement check saves it so.
+    #[test]
+    fn a_revoked_run_whose_stop_cannot_be_saved_is_stopped_and_saved_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paper.sqlite");
+        let engine = Arc::new(Engine::open(&path).unwrap());
+        let first = engine.paper_start(learning_paper_start(&engine)).unwrap();
+        let context = first.context.unwrap();
+        let (entered, waiting) = mpsc::channel();
+        let (resume, proceed) = mpsc::channel();
+        engine.shared.lock().unwrap().paper_publication_barrier = Some((entered, proceed));
+        let worker = engine.clone();
+        let pending = thread::spawn(move || {
+            worker.paper_input(Input {
+                context,
+                ordinal: 1,
+                virtual_ms: 0,
+                payload: Payload::Advance,
+            })
+        });
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TRIGGER fail BEFORE UPDATE OF control_state ON paper_runs BEGIN SELECT RAISE(ABORT,'controlled write failure'); END").unwrap();
+        let loss = kalshi_loss(context, 2, 0);
+        assert_eq!(engine.paper_input(loss).unwrap_err().code, "busy");
+        resume.send(()).unwrap();
+        assert_eq!(pending.join().unwrap().unwrap_err().code, "storage");
+        let run = context.run_id;
+        let shown = || {
+            let run = engine.paper_latest().unwrap().unwrap();
+            (run.control_state, run.error_code)
+        };
+        let ended = ("stopped".into(), Some("unavailable_evidence".into()));
+        assert_eq!(shown(), ended);
+        let check = || engine.paper_check_settlement(run);
+        assert_eq!(check().unwrap_err().code, "storage");
+        assert_eq!(shown(), ended);
+        db.execute_batch("DROP TRIGGER fail").unwrap();
+        check().unwrap();
+        assert_eq!(shown(), ended);
+        let saved: String = db
+            .query_row("SELECT control_state FROM paper_runs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(saved, "stopped");
+    }
     #[test]
     fn queue_full_revocation_survives_same_go_retry_and_only_fresh_go_restarts() {
         use paper::*;

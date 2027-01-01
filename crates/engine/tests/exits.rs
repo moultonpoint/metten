@@ -11,6 +11,9 @@ use std::sync::{Arc, Mutex};
 #[path = "support/paper.rs"]
 mod fixture;
 use fixture::{Driver, scenario};
+#[path = "support/faults.rs"]
+mod faults;
+use faults::Faults;
 
 fn price(s: &str) -> Decimal {
     Decimal::parse(s).unwrap()
@@ -885,6 +888,226 @@ fn a_contradictory_sale_report_blocks_the_run() {
         (summary.control_state.as_str(), summary.cash.as_str()),
         ("unresolved", "9583200000")
     );
+}
+
+/// An input of `driver` that stops its run on an error.
+fn unusable(driver: &Driver, at: u64, number: u64) -> Input {
+    let mut payload = quote_input(driver, at, 0, "bid", "38", 10 * ONE, Some(number));
+    if let Payload::SourceBook { envelope, .. } = &mut payload
+        && let src::SourceEvent::Update { coverage, .. } = &mut envelope.event
+    {
+        coverage.push(rules::CoverageFact {
+            binding_id: 99_999,
+            start_ms: 1,
+            end_ms: 2,
+        });
+    }
+    next(driver, at, payload)
+}
+fn next(driver: &Driver, virtual_ms: u64, payload: Payload) -> Input {
+    Input {
+        context: driver.context,
+        ordinal: driver.ordinal + 1,
+        virtual_ms,
+        payload,
+    }
+}
+
+/// Issue #193: each save that reads before it writes meets another connection's short write lock
+/// and waits for it. SQLite refuses such a save at once, whatever its patience, unless it asked for
+/// the lock before its first read.
+#[test]
+fn a_short_lock_fails_no_save_that_reads_first() {
+    Faults::ready();
+    let (_dir, path) = workspace();
+    let engine = Engine::open(&path).unwrap();
+    let faults = Faults::on(&path);
+    let refused = std::cell::RefCell::new(Vec::new());
+    // One refused under the lock is named and tried again without it, to reach the next one.
+    let save = |name, save: &dyn Fn() -> Result<Reply, Failure>| {
+        faults.locked(save).unwrap_or_else(|error| {
+            refused.borrow_mut().push((name, error.code));
+            save().unwrap()
+        })
+    };
+    let first = start(&engine, strategy(EXITS));
+    let go = first.go_utc_ms;
+    let mut driver = Driver::from_start(&engine, first);
+    let run = driver.context.run_id;
+    buy(&mut driver, 0, 6);
+    engine
+        .paper_input(unusable(&driver, 30_000, 1))
+        .unwrap_err();
+
+    let reply = save("reopening", &|| engine.paper_reopen(run, 60_000));
+    assert_eq!(reply.summary.control_state, "active");
+    driver.context = reply.context.unwrap();
+    driver.ordinal = reply.summary.completed_ordinal.parse().unwrap();
+    driver.summary = reply.summary;
+    let close = next(&driver, open(0) + WINDOW, Payload::Advance);
+    let closed = engine.paper_input(close).unwrap().summary;
+    assert_eq!(closed.control_state, "stopped");
+
+    // 6 contracts pay $1 each.
+    let settled = save("the settlement check", &|| {
+        engine.paper_check_settlement_with(run, vec![result(0, Side::Yes)])
+    });
+    let paid = |cash: &str| cash.parse::<i64>().unwrap();
+    assert_eq!(paid(&settled.summary.cash) - paid(&closed.cash), 6 * DOLLAR);
+
+    let mut second = start(&engine, strategy(EXITS));
+    second.start_uuid.replace_range(35.., "2");
+    second.go_utc_ms = go + 2 * WINDOW as i64;
+    let reply = save("the start", &|| engine.paper_start(second.clone()));
+    assert_eq!(reply.summary.run_id, "2");
+    let mut driver = Driver {
+        engine: &engine,
+        context: reply.context.unwrap(),
+        ordinal: 0,
+        summary: reply.summary,
+    };
+
+    // The evidence of a decision: every ask so far was too high, and this one is not. A refusal
+    // here ends the run, so it comes last.
+    enter(&mut driver, 0);
+    let ask = quote_input(&driver, 11_000, 0, "ask", "40", 6 * ONE, Some(1));
+    let ask = next(&driver, 11_000, ask);
+    let evidence = || {
+        count(
+            &path,
+            "SELECT coalesce(max(evidence_id),0) FROM paper_evidence",
+        )
+    };
+    let before = evidence();
+    match faults.locked(|| engine.paper_input(ask)) {
+        Ok(reply) => assert_eq!(reply.summary.cash, "9749920000"),
+        Err(error) => refused.borrow_mut().push(("the evidence", error.code)),
+    }
+    assert_eq!(refused.into_inner(), []);
+    assert!(evidence() > before);
+}
+
+/// Issue #192: however many saves fail in a row, a run that ended on them is never reported as
+/// running. Its stop is saved by the first job that finds the disk working, and a restart settles
+/// its holding exactly once.
+#[test]
+fn a_run_whose_stop_cannot_be_saved_is_not_reported_as_running() {
+    unsaved_stop(false);
+}
+#[test]
+fn a_reopened_run_whose_stop_cannot_be_saved_is_not_reported_as_running() {
+    unsaved_stop(true);
+}
+fn unsaved_stop(reopens: bool) {
+    Faults::ready();
+    for saves in [1, 2, 3, usize::MAX] {
+        let case = format!("reopened: {reopens}, failed saves: {saves}");
+        let (_dir, path) = workspace();
+        let engine = Engine::open(&path).unwrap();
+        let faults = Faults::on(&path);
+        let mut driver = Driver::from_start(&engine, start(&engine, strategy(EXITS)));
+        let run = driver.context.run_id;
+        buy(&mut driver, 0, 6);
+        if reopens {
+            engine
+                .paper_input(unusable(&driver, 30_000, 1))
+                .unwrap_err();
+            driver = reopened(&engine, run, 60_000, "60", "38");
+        }
+        let bought = driver.summary.cash.clone();
+
+        faults.fail(saves);
+        let input = next(&driver, 90_000, Payload::Advance);
+        assert_eq!(engine.paper_input(input).unwrap_err().code, "storage");
+        let shown = |case: &str| {
+            for shown in [
+                engine.paper_latest().unwrap().unwrap(),
+                engine.paper_summary(run).unwrap(),
+            ] {
+                assert_eq!(shown.control_state, "unresolved", "{case}");
+                assert_eq!(shown.error_code.as_deref(), Some("storage"), "{case}");
+                assert!(shown.pending_holdings, "{case}");
+            }
+        };
+        shown(&case);
+        let saved = || {
+            let sql = "SELECT count(*) FROM paper_runs WHERE control_state='unresolved'";
+            count(&path, sql) == 1
+        };
+        assert_eq!(saved(), saves == 1, "{case}");
+        let check = || engine.paper_check_settlement(run).unwrap_err().code;
+        if saves == usize::MAX {
+            assert_eq!(check(), "storage", "{case}");
+            assert!(engine.stop_and_save().is_err(), "{case}");
+            shown(&case);
+            assert!(!saved(), "{case}");
+        } else {
+            // The third save fails here; then the disk works and the stop is saved.
+            if saves == 3 {
+                assert_eq!(check(), "storage", "{case}");
+            }
+            assert_eq!(check(), "unresolved", "{case}");
+            shown(&case);
+            assert!(saved(), "{case}");
+        }
+
+        // The process ends however it was left. Each later start finds one holding to settle.
+        drop(engine);
+        faults.fail(0);
+        let settled = |engine: &Engine| {
+            let results = vec![result(0, Side::Yes)];
+            let reply = engine.paper_check_settlement_with(run, results).unwrap();
+            assert_eq!(reply.summary.control_state, "stopped", "{case}");
+            assert!(!reply.summary.pending_holdings, "{case}");
+            reply.summary.cash.parse::<i64>().unwrap()
+        };
+        for _ in 0..2 {
+            let engine = Engine::open(&path).unwrap();
+            let before = bought.parse::<i64>().unwrap();
+            assert_eq!(settled(&engine), before + 6 * DOLLAR, "{case}");
+            assert_eq!(settled(&engine), before + 6 * DOLLAR, "{case}");
+        }
+        for (sql, rows) in [
+            ("SELECT count(*) FROM paper_settlements", 1),
+            ("SELECT count(*) FROM paper_attempts", 1),
+            ("SELECT count(*) FROM paper_venue_orders", 1),
+            ("SELECT count(*) FROM paper_exits", 0),
+        ] {
+            assert_eq!(count(&path, sql), rows, "{case}: {sql}");
+        }
+    }
+}
+
+/// Issue #192: a stop asked for while nothing is held ends the run, whether it can be saved or not.
+#[test]
+fn a_stop_asked_for_that_cannot_be_saved_does_not_leave_the_run_waiting() {
+    Faults::ready();
+    for saves in [1, 2, usize::MAX] {
+        let (_dir, path) = workspace();
+        let engine = Engine::open(&path).unwrap();
+        let faults = Faults::on(&path);
+        let mut driver = Driver::from_start(&engine, start(&engine, strategy(EXITS)));
+        let run = driver.context.run_id;
+        driver.input(5000, Payload::Advance);
+        assert_eq!(driver.summary.control_state, "waiting");
+        faults.fail(saves);
+        let stop = || engine.paper_control(run, Control::StopAfterMarket);
+        assert_eq!(stop().unwrap_err().code, "storage", "{saves}");
+        let shown = || engine.paper_latest().unwrap().unwrap();
+        assert_eq!(shown().control_state, "unresolved", "{saves}");
+        assert_eq!(shown().error_code.as_deref(), Some("storage"), "{saves}");
+        // Asked again, it saves the stop once the disk works.
+        faults.fail(0);
+        assert_eq!(stop().unwrap_err().code, "stale_run", "{saves}");
+        drop(engine);
+        let engine = Engine::open(&path).unwrap();
+        let run = engine.paper_summary(run).unwrap();
+        assert_eq!(
+            (run.control_state.as_str(), run.error_code.as_deref()),
+            ("stopped", Some("storage")),
+            "{saves}"
+        );
+    }
 }
 
 /// Losing the Kalshi feed leaves no bid to sell at; the exit works again on fresh quotes.

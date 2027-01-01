@@ -1,8 +1,13 @@
 mod risk;
 
 use crate::{Record, Status, WriterSettings, paper::Leg};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use std::{fs::File, path::Path, time::Duration};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use std::{
+    fs::File,
+    path::Path,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 pub(crate) struct Recorder {
     connection: Connection,
@@ -12,9 +17,21 @@ pub(crate) struct Recorder {
     /// deferred, cleared once none remains, so most inputs skip the scan for them.
     deferred: std::cell::Cell<bool>,
     journal: Option<Journal>,
+    unsaved_stop: Option<UnsavedStop>,
     reads: Reads,
     #[cfg(test)]
     pub(crate) fail_next_paper_latest: std::cell::Cell<bool>,
+}
+
+/// How a run ended when that could not be saved (issue #192). Its row still says that it runs, so
+/// summaries say this instead until `paper_save_stop` has written it.
+struct UnsavedStop {
+    run: i64,
+    state: String,
+    error: Option<String>,
+}
+fn ended(state: &str) -> bool {
+    matches!(state, "stopped" | "unresolved")
 }
 
 type Unconfirmed = Vec<(i64, Leg, i64, String)>;
@@ -244,7 +261,11 @@ impl Recorder {
 
     pub(crate) fn open(path: &Path) -> Result<(Self, WriterSettings), String> {
         let lock = WorkspaceLock::acquire(path)?;
-        let connection = Connection::open(path).map_err(|e| e.to_string())?;
+        let mut connection = Connection::open(path).map_err(|e| e.to_string())?;
+        // Every save takes the write lock before its first read. One that reads first and only then
+        // asks for the lock is refused at once when another connection holds it, as a reader
+        // repairing the log's index does for a moment: the patience below does not apply (#193).
+        connection.set_transaction_behavior(TransactionBehavior::Immediate);
         connection
             .busy_timeout(Duration::from_millis(250))
             .map_err(|e| e.to_string())?;
@@ -298,6 +319,7 @@ impl Recorder {
                 ephemeral: false,
                 deferred: std::cell::Cell::new(true),
                 journal: None,
+                unsaved_stop: None,
                 reads: Reads::default(),
                 #[cfg(test)]
                 fail_next_paper_latest: std::cell::Cell::new(false),
@@ -353,6 +375,7 @@ impl Recorder {
                 ephemeral: true,
                 deferred: std::cell::Cell::new(true),
                 journal: None,
+                unsaved_stop: None,
                 reads: Reads::default(),
                 #[cfg(test)]
                 fail_next_paper_latest: std::cell::Cell::new(false),
@@ -391,6 +414,7 @@ impl Recorder {
             ephemeral: false,
             deferred: std::cell::Cell::new(false),
             journal: None,
+            unsaved_stop: None,
             reads: Reads::default(),
             #[cfg(test)]
             fail_next_paper_latest: std::cell::Cell::new(false),
@@ -624,7 +648,7 @@ impl Recorder {
         &mut self,
         rules: &crate::ValidatedStrategy,
     ) -> Result<crate::StrategySummary, crate::StrategyFailure> {
-        let failed = |_| crate::StrategyFailure::new("storage");
+        let failed = strategy_storage;
         let tx = self.connection.transaction().map_err(failed)?;
         tx.execute("INSERT INTO strategy_versions(json,format_revision,meaning_id,explanation,display_name) VALUES (?1,2,'metten_rules_2',?2,?3)", params![rules.json(), rules.explanation(), rules.name()]).map_err(failed)?;
         let id = tx.last_insert_rowid();
@@ -651,7 +675,7 @@ impl Recorder {
         before: Option<i64>,
     ) -> Result<crate::StrategyResponse, crate::StrategyFailure> {
         use crate::{StrategyFailure, StrategyResponse};
-        let failed = |_| StrategyFailure::new("storage");
+        let failed = strategy_storage;
         let mut statement = self.connection.prepare("SELECT id, CASE WHEN length(CAST(recorded_at AS BLOB)) <= 40 THEN recorded_at ELSE 'Unknown recording time' END, format_revision, CASE WHEN length(CAST(meaning_id AS BLOB)) <= 128 THEN meaning_id END, CASE WHEN length(CAST(display_name AS BLOB)) <= 480 THEN display_name END, explanation IS NOT NULL FROM strategy_versions WHERE (?1 IS NULL OR id < ?1) ORDER BY id DESC LIMIT 51").map_err(failed)?;
         let mut rows = statement.query([before]).map_err(failed)?;
         let mut versions = Vec::new();
@@ -694,7 +718,7 @@ impl Recorder {
         id: i64,
     ) -> Result<crate::StrategyResponse, crate::StrategyFailure> {
         use crate::{StrategyDetail, StrategyFailure, StrategyResponse, VersionStatus};
-        let failed = |_| StrategyFailure::new("storage");
+        let failed = strategy_storage;
         let mut statement = self.connection.prepare("SELECT id, CASE WHEN length(CAST(recorded_at AS BLOB)) <= 40 THEN recorded_at ELSE 'Unknown recording time' END, format_revision, CASE WHEN length(CAST(meaning_id AS BLOB)) <= 128 THEN meaning_id END, CASE WHEN length(CAST(display_name AS BLOB)) <= 480 THEN display_name END, explanation IS NOT NULL, CASE WHEN length(CAST(json AS BLOB)) <= 1048576 THEN json END, CASE WHEN length(CAST(explanation AS BLOB)) <= 1048576 THEN explanation END FROM strategy_versions WHERE id=?1").map_err(failed)?;
         let mut rows = statement.query([id]).map_err(failed)?;
         let row = rows
@@ -1159,7 +1183,7 @@ impl PaperVenue {
                 (quantity, charge.cost.abs(), charge.fee)
             }
         };
-        self.connection.execute("INSERT INTO paper_venue_orders(client_order_id,source_market_id,source_contract_id,side,quantity,price,available_millionths,filled_quantity,cost,fee,action) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",params![order.client_order_id,order.source_market_id,order.source_contract_id,side_text(order.side),order.quantity as i64,order.price.millionths() as i64,i64::try_from(order.available_millionths).ok()?,filled as i64,cost,fee,action]).ok()?;
+        self.connection.execute("INSERT INTO paper_venue_orders(client_order_id,source_market_id,source_contract_id,side,quantity,price,available_millionths,filled_quantity,cost,fee,action) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",params![order.client_order_id,order.source_market_id,order.source_contract_id,side_text(order.side),order.quantity as i64,order.price.millionths() as i64,i64::try_from(order.available_millionths).ok()?,filled as i64,cost,fee,action]).map_err(paper_storage).ok()?;
         Some(fill)
     }
 }
@@ -1310,7 +1334,50 @@ impl Recorder {
                 summary.virtual_frontier_ms = j.frontier.to_string();
             }
         }
+        self.paper_show_unsaved_stop(&mut summary);
         Ok(summary)
+    }
+
+    /// Makes `summary` say how its run ended if its row cannot; whether that was needed.
+    pub(crate) fn paper_show_unsaved_stop(&self, summary: &mut crate::paper::RunSummary) -> bool {
+        let Some(stop) = (self.unsaved_stop.as_ref())
+            .filter(|stop| summary.run_id == stop.run.to_string())
+            .filter(|_| !ended(&summary.control_state))
+        else {
+            return false;
+        };
+        summary.control_state = stop.state.clone();
+        summary.current_risk_block = None;
+        if stop.error.is_some() {
+            summary.error_code = stop.error.clone();
+        }
+        true
+    }
+
+    /// Keeps that `run` has ended although saving it failed, unless how it ended is known already.
+    pub(crate) fn paper_stop_unsaved(&mut self, run: i64) {
+        if self.unsaved_stop.as_ref().is_none_or(|s| s.run != run) {
+            self.unsaved_stop = Some(UnsavedStop {
+                run,
+                state: "unresolved".into(),
+                error: Some("storage".into()),
+            });
+        }
+    }
+
+    /// Saves the stop that could not be saved before, if there is one.
+    pub(crate) fn paper_save_stop(&mut self) -> Result<(), crate::paper::Failure> {
+        let Some(stop) = &self.unsaved_stop else {
+            return Ok(());
+        };
+        let (run, state, error) = (stop.run, stop.state.clone(), stop.error.clone());
+        // It was saved after all, and only reading it back failed.
+        if ended(&self.input_row(run)?.state) {
+            self.unsaved_stop = None;
+            return Ok(());
+        }
+        self.paper_control(run, &state, true, error.as_deref())
+            .map(|_| ())
     }
 
     /// The latest interrupted or unconfirmed attempt of a run (or one market): what is being
@@ -1691,6 +1758,24 @@ impl Recorder {
         stop_after: bool,
         error: Option<&str>,
     ) -> Result<crate::paper::RunSummary, crate::paper::Failure> {
+        let written = self.paper_write_control(run, state, stop_after, error);
+        if ended(state) {
+            self.unsaved_stop = written.is_err().then(|| UnsavedStop {
+                run,
+                state: state.into(),
+                error: error.map(str::to_owned),
+            });
+        }
+        written
+    }
+
+    fn paper_write_control(
+        &mut self,
+        run: i64,
+        state: &str,
+        stop_after: bool,
+        error: Option<&str>,
+    ) -> Result<crate::paper::RunSummary, crate::paper::Failure> {
         if !["waiting", "active", "paused", "stopped", "unresolved"].contains(&state) {
             return Err(crate::paper::Failure::new("invalid_request"));
         }
@@ -1712,7 +1797,7 @@ impl Recorder {
         if let Some(j) = self.journal.as_mut().filter(|j| j.run == run) {
             // The next completion writes its state; a stopped run's row is the record.
             j.state.clear();
-            if ["stopped", "unresolved"].contains(&summary.control_state.as_str()) {
+            if ended(&summary.control_state) {
                 self.journal = None;
             }
         }
@@ -1743,6 +1828,7 @@ impl Recorder {
     }
 
     pub(crate) fn paper_stop_all(&mut self) -> Result<(), crate::paper::Failure> {
+        self.paper_save_stop()?;
         // Kept until written: a failed Quit can be retried.
         if let Some(j) = &self.journal {
             write_journal(&self.connection, j)?;
@@ -1879,8 +1965,46 @@ fn write_journal(db: &Connection, j: &Journal) -> Result<(), crate::paper::Failu
     Ok(())
 }
 
-fn paper_storage(_: rusqlite::Error) -> crate::paper::Failure {
+/// A paper save or read that SQLite refused. Callers see only the code, so its reason goes here.
+fn paper_storage(error: rusqlite::Error) -> crate::paper::Failure {
+    log_storage_error(&error);
     crate::paper::Failure::new("storage")
+}
+fn strategy_storage(error: rusqlite::Error) -> crate::StrategyFailure {
+    log_storage_error(&error);
+    crate::StrategyFailure::new("storage")
+}
+
+/// How long the same reason is not repeated in the log, in this process.
+const SAME_ERROR: Duration = Duration::from_secs(60);
+/// The reasons logged within `SAME_ERROR`, and when.
+static LOGGED: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+
+fn log_storage_error(error: &rusqlite::Error) {
+    let reason = storage_reason(error);
+    let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+    if first_within(&mut logged, &reason, Instant::now()) {
+        eprintln!("storage error: {reason}");
+    }
+}
+/// SQLite's own words and code. Never the statement; values are bound, so neither names one.
+fn storage_reason(error: &rusqlite::Error) -> String {
+    use rusqlite::Error::{SqlInputError, SqliteFailure};
+    let (code, message) = match error {
+        SqliteFailure(code, message) => (code, message.clone()),
+        SqlInputError { error, msg, .. } => (error, Some(msg.clone())),
+        other => return other.to_string(),
+    };
+    let message = message.unwrap_or_else(|| code.to_string());
+    format!("{message} (SQLite code {})", code.extended_code)
+}
+fn first_within(logged: &mut Vec<(String, Instant)>, reason: &str, now: Instant) -> bool {
+    logged.retain(|(_, at)| now.duration_since(*at) < SAME_ERROR);
+    let first = logged.iter().all(|(old, _)| old != reason);
+    if first {
+        logged.push((reason.to_owned(), now));
+    }
+    first
 }
 
 fn settlement_conflict(
@@ -3158,6 +3282,28 @@ impl Recorder {
 mod paper_transaction_tests {
     use super::*;
     use crate::{paper::*, strategy::*};
+
+    /// Issue #192: the log names SQLite's reason and code without the statement, and not again for
+    /// a minute, however often and among whatever other reasons it returns.
+    #[test]
+    fn a_storage_reason_is_logged_once_a_minute_without_its_statement() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE t(n CHECK(n<5))").unwrap();
+        let refused = db.execute("INSERT INTO t VALUES(?1)", [7_654_321]);
+        let broken = db.execute("SELECT 'a name' FROM missing", []);
+        let [refused, broken] = [refused, broken].map(|e| storage_reason(&e.unwrap_err()));
+        assert_eq!(refused, "CHECK constraint failed: n<5 (SQLite code 275)");
+        assert_eq!(broken, "no such table: missing (SQLite code 1)");
+
+        let (mut logged, from) = (Vec::new(), Instant::now());
+        let mut first = |reason: &str, at: u64| {
+            first_within(&mut logged, reason, from + Duration::from_secs(at))
+        };
+        assert!(first("full", 0) && first("locked", 1));
+        assert!(!(2..60).any(|at| first("full", at) || first("locked", at - 1)));
+        assert!(first("full", 60) && !first("locked", 60));
+        assert!(logged.len() == 2);
+    }
 
     #[test]
     fn dropping_the_recorder_releases_the_lock_even_with_a_duplicate_descriptor() {

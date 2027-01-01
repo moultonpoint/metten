@@ -104,6 +104,12 @@ impl NativePaper {
         }
         true
     }
+    /// What ended the playback of `run`, if an error did.
+    fn playback_error(&self, run: &str) -> Option<&'static str> {
+        (self.playback.as_ref())
+            .filter(|p| p.run_id.to_string() == run)
+            .and_then(|p| *p.error.lock().unwrap())
+    }
     /// A restart or an engine error can leave a stopped run holding contracts in a market that is
     /// still open. When its strategy has exits, that run plays again until the market closes or
     /// they are sold, and never buys. `None` when there is nothing to watch, or not yet.
@@ -448,7 +454,15 @@ pub fn dispatch(
             {
                 return Err(Failure::new("run_active"));
             }
+            // A stop that could not be saved is saved now, or its error ends this check at once.
+            engine.paper_save_stop()?;
             let run = engine.paper_summary(run_id)?;
+            // Its thread has ended, so a run that has not watches nothing: never wait for it.
+            if !matches!(run.control_state.as_str(), "stopped" | "unresolved")
+                && let Some(code) = state.playback_error(&run.run_id)
+            {
+                return Err(Failure::new(code));
+            }
             if let Some(reply) = state.reopen(&engine, &run)? {
                 return Ok(reply_value(reply));
             }
@@ -529,14 +543,7 @@ pub fn dispatch(
             if let Some(playback) = state.playback.as_mut() {
                 playback.join_if_finished();
             }
-            let error = state
-                .playback
-                .as_ref()
-                .filter(|p| {
-                    run.as_ref()
-                        .is_some_and(|r| r.run_id == p.run_id.to_string())
-                })
-                .and_then(|p| *p.error.lock().unwrap());
+            let error = (run.as_ref()).and_then(|run| state.playback_error(&run.run_id));
             let origin = origin(run.as_ref().map(|r| r.scenario_revision.as_str()));
             json!({"kind":"snapshot","run":run,"qualification":qualification,"effective_paused":paused,"stop_after_market":stop_after,"effective_generation":generation.to_string(),"playback_error":error,"origin":origin})
         }
@@ -2328,11 +2335,31 @@ pub(crate) fn remove_stop(workspace: &std::path::Path) -> Result<(), String> {
 /// Leaves the stop file, as touching it does, so a stop asked for in another way outlives this
 /// process too.
 pub(crate) fn save_stop(workspace: &std::path::Path) {
-    if let Err(e) = crate::backup::write_synced(&workspace.join(STOP_FILE), b"")
-        .and_then(|()| crate::backup::sync_dir(workspace))
-    {
+    if let Err(e) = write_stop(workspace) {
         eprintln!("stopping, but a restart may undo it: {e}");
     }
+}
+fn write_stop(workspace: &std::path::Path) -> Result<(), String> {
+    crate::backup::write_synced(&workspace.join(STOP_FILE), b"")
+        .and_then(|()| crate::backup::sync_dir(workspace))
+}
+/// How long a program that was asked to stop keeps trying to save that before it ends. Docker
+/// gives the whole stop 21 minutes (`stop_grace_period`).
+pub(crate) const KEEP_STOP_LIMIT: Duration = Duration::from_secs(5);
+/// The last act on a stop that was asked for, before the program may end with an error and Docker
+/// start it again: saves the stop file once more, trying for `limit` (issue #226).
+pub(crate) fn keep_stop(workspace: &std::path::Path, limit: Duration) -> Result<(), String> {
+    let until = Instant::now() + limit;
+    while let Err(e) = write_stop(workspace) {
+        if Instant::now() >= until {
+            return Err(format!(
+                "STOP NOT SAVED, tried for {} seconds: a restart may undo this stop and trade again, and Docker restarts Metten after an error. If it comes back, stop it again: {e}",
+                limit.as_secs()
+            ));
+        }
+        std::thread::sleep(RUN_POLL);
+    }
+    Ok(())
 }
 /// The command's last act before it ends without an error: from here on the next start trades.
 pub fn finished(workspace: &std::path::Path) -> Result<(), String> {
@@ -2422,7 +2449,7 @@ pub fn paper_run_with_stop(
         // It came before the old stop file went.
         save_stop(workspace);
     }
-    run_or_finish(
+    let result = run_or_finish(
         workspace,
         engine,
         files,
@@ -2431,7 +2458,14 @@ pub fn paper_run_with_stop(
         connect,
         refused,
         paper,
-    )
+    );
+    if result.is_err()
+        && stop_signal.load(Ordering::SeqCst)
+        && let Err(e) = keep_stop(workspace, KEEP_STOP_LIMIT)
+    {
+        eprintln!("{e}");
+    }
+    result
 }
 
 /// `paper_run_with_stop` after `begin`. `finishing` a stop, it settles the last run's holding and
@@ -3206,6 +3240,9 @@ fn check(
     )
 }
 
+#[cfg(test)]
+#[path = "../../engine/tests/support/faults.rs"]
+pub(crate) mod faults;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -6369,7 +6406,7 @@ pub(crate) mod tests {
     }
     /// Sources `BEHIND` the real clock like `moving`, with Kalshi listing the current and next
     /// market as time moves and YES at 35 in each; every wanted result is out, won by `winner`.
-    fn rolling(winner: strategy::Side) -> Observe {
+    pub(crate) fn rolling(winner: strategy::Side) -> Observe {
         let mut sources = Sources::new();
         sources.list(&[0, 1], None, 0);
         let state = Mutex::new((sources, 0_u64, 0));
@@ -6936,6 +6973,42 @@ pub(crate) mod tests {
         assert!(!requests.iter().any(|r| r == "Start"));
         assert!(workspace.0.join(STOP_FILE).exists());
     }
+    /// Issue #226: a stop whose file cannot be written for a moment is saved before the command
+    /// ends with an error. If it never can be, the wait is short and the log says what follows.
+    #[test]
+    fn a_stop_file_that_cannot_be_written_is_tried_again_for_a_moment() {
+        let workspace = Workspace::new();
+        let file = workspace.0.join(STOP_FILE);
+        // Nothing can be created through a link that leads nowhere.
+        let block = || std::os::unix::fs::symlink("missing/file", &file).unwrap();
+        block();
+        let error = keep_stop(&workspace.0, Duration::from_millis(300)).unwrap_err();
+        assert!(error.contains("a restart may undo this stop"), "{error}");
+
+        std::fs::remove_file(&file).unwrap();
+        let signal = AtomicBool::new(false);
+        let (result, _) = process(
+            &workspace.0,
+            &signal,
+            moving(u64::MAX),
+            &|| None,
+            |_, reply| {
+                if !holds(&reply) {
+                    return reply;
+                }
+                block();
+                signal.store(true, Ordering::SeqCst);
+                let blocked = file.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(600));
+                    std::fs::remove_file(blocked).unwrap();
+                });
+                Err(Failure::new("storage"))
+            },
+        );
+        assert_eq!(result.unwrap_err(), "paper run 1: storage");
+        assert_eq!(begin(&workspace.0), Ok(true));
+    }
     /// A holding the last run's wait left pending blocks every new start, so the next command
     /// asks for it first: settled, the new run starts; still pending, nothing starts.
     #[test]
@@ -7496,6 +7569,203 @@ pub(crate) mod tests {
             ms(&first["go_utc_ms"]) + ms(&first["last_evaluated_through_ms"]),
             ms(&market["close_utc_ms"])
         );
+    }
+    /// `observe`, calling `then` once, before the first read that finds run 1 holding a contract:
+    /// as it was first started, or `reopened` after it had stopped.
+    fn once_held(
+        engine: &Arc<Engine>,
+        reopened: bool,
+        observe: Observe,
+        then: impl Fn() + Send + Sync + 'static,
+    ) -> Observe {
+        let engine = Arc::downgrade(engine);
+        let (stopped, called) = (AtomicBool::new(false), AtomicBool::new(false));
+        Arc::new(move |wanted| {
+            if let Some(engine) = engine.upgrade()
+                && let Ok(Some(run)) = engine.paper_latest()
+                && run.pending_holdings
+            {
+                match run.control_state.as_str() {
+                    "stopped" => stopped.store(true, Ordering::SeqCst),
+                    "active"
+                        if thread::current().name() == Some("metten-paper-playback")
+                            && stopped.load(Ordering::SeqCst) == reopened
+                            && !called.swap(true, Ordering::SeqCst) =>
+                    {
+                        then()
+                    }
+                    _ => (),
+                }
+            }
+            observe(wanted)
+        })
+    }
+    /// A holding of run 1 is paid once, by the first of two later starts, and never traded again.
+    fn settles_once(workspace: &std::path::Path) {
+        for run in ["2", "3"] {
+            let first = trades_again(workspace, run);
+            assert_eq!(
+                (first.control_state.as_str(), first.cash.as_str()),
+                ("stopped", "10063400000")
+            );
+        }
+        let db = rusqlite::Connection::open(workspace.join("session.sqlite")).unwrap();
+        for table in ["paper_settlements", "paper_attempts"] {
+            let sql = format!("SELECT count(*) FROM {table} WHERE run_id=1");
+            let rows: i64 = db.query_row(&sql, [], |r| r.get(0)).unwrap();
+            assert_eq!(rows, 1, "{table}");
+        }
+    }
+    /// Issue #192: one, two or all saves failing from a moment on end the command at once with the
+    /// storage error, whether the run that holds a contract was reopened or not, and the run is
+    /// not reported as running. The next start settles the holding once.
+    #[test]
+    fn a_run_whose_saves_fail_ends_at_once_and_settles_once_after_a_restart() {
+        failed_saves(false);
+    }
+    #[test]
+    fn a_reopened_run_whose_saves_fail_ends_at_once_and_settles_once_after_a_restart() {
+        failed_saves(true);
+    }
+    fn failed_saves(reopened: bool) {
+        faults::Faults::ready();
+        for saves in [1, 2, usize::MAX] {
+            let case = format!("reopened: {reopened}, failed saves: {saves}");
+            let workspace = Workspace::new();
+            let rolling = rolling(strategy::Side::Yes);
+            let (engine, observe) = losing(&workspace.0, reopened.into(), true, rolling);
+            let path = workspace.0.join("session.sqlite");
+            let armed = Arc::new(Mutex::new(None));
+            let arm = (faults::Faults::on(&path), armed.clone());
+            let observe = once_held(engine.as_ref().unwrap(), reopened, observe, move || {
+                *arm.1.lock().unwrap() = Some(Instant::now());
+                arm.0.fail(saves);
+            });
+            let text = with_a_stop_loss().replace("\"-3\"", "\"-30\"");
+            let (outcome, _, _) = headless(
+                &engine,
+                &workspace.0,
+                [&text, RUN_SETTINGS],
+                observe,
+                |_| Ok(()),
+                None,
+                0,
+                |_| false,
+            );
+            let took = armed.lock().unwrap().unwrap().elapsed();
+            let error = outcome.unwrap_err();
+            // A saved stop is found `unresolved` by the next check, an unsaved one is not.
+            let named = error.contains("storage") || (reopened && error.contains("unresolved"));
+            assert!(named, "{case}: {error}");
+            assert!(took < GO_SETTLE_LIMIT / 3, "{case}: {took:?}");
+            let engine = engine.unwrap();
+            for run in [
+                engine.paper_latest().unwrap().unwrap(),
+                engine.paper_summary(1).unwrap(),
+            ] {
+                assert_eq!(run.control_state, "unresolved", "{case}");
+                assert_eq!(run.error_code.as_deref(), Some("storage"), "{case}");
+            }
+            assert_eq!(
+                engine.stop_and_save().is_err(),
+                saves == usize::MAX,
+                "{case}"
+            );
+            drop(engine);
+            faults::Faults::on(&path).fail(0);
+            settles_once(&workspace.0);
+        }
+    }
+    /// A reopened run whose thread died without closing it is not one that is still watching its
+    /// holding: the command ends at once with what ended the thread.
+    #[test]
+    fn a_reopened_run_whose_thread_died_is_not_waited_for() {
+        let workspace = Workspace::new();
+        let (engine, observe) = losing(&workspace.0, 1, true, rolling(strategy::Side::Yes));
+        let observe = once_held(engine.as_ref().unwrap(), true, observe, || {
+            panic!("forced: the playback thread dies")
+        });
+        let text = with_a_stop_loss().replace("\"-3\"", "\"-30\"");
+        let from = Instant::now();
+        let (outcome, _, _) = headless(
+            &engine,
+            &workspace.0,
+            [&text, RUN_SETTINGS],
+            observe,
+            |_| Ok(()),
+            None,
+            0,
+            |_| false,
+        );
+        assert_eq!(outcome.unwrap_err(), "paper run 1: unconfirmed");
+        assert!(from.elapsed() < GO_SETTLE_LIMIT);
+        engine.unwrap().stop_and_save().unwrap();
+        settles_once(&workspace.0);
+    }
+    /// Issue #192, the second path: the stop of an ordinary run that holds nothing cannot be saved.
+    /// The command ends with the storage error instead of waiting for a run that has ended.
+    #[test]
+    fn a_stop_that_cannot_be_saved_ends_the_command() {
+        faults::Faults::ready();
+        for saves in [1, 2, usize::MAX] {
+            let workspace = Workspace::new();
+            let engine = Engine::open(workspace.0.join("session.sqlite")).map(Arc::new);
+            let faults = faults::Faults::on(&workspace.0.join("session.sqlite"));
+            let files = ["strategy.json", "settings.json"].map(|name| workspace.0.join(name));
+            std::fs::write(&files[0], yes_at_most_50()).unwrap();
+            std::fs::write(&files[1], RUN_SETTINGS).unwrap();
+            let mut state = NativePaper {
+                observe: Some(after(0, kalshi_frame())),
+                ..NativePaper::default()
+            };
+            let (from, mut asked) = (Instant::now(), false);
+            let result = paper_run(
+                &workspace.0,
+                &engine,
+                &files,
+                &mut |_, _| Ok(()),
+                &|| None,
+                &mut |request| {
+                    if from.elapsed() > Duration::from_secs(10) {
+                        return Err(Failure::new("the command did not end"));
+                    }
+                    let reply = dispatch(engine.clone().unwrap(), &mut state, request);
+                    if !asked
+                        && reply
+                            .as_ref()
+                            .is_ok_and(|r| r["run"]["control_state"] == "waiting")
+                    {
+                        asked = true;
+                        faults.fail(saves);
+                        std::fs::write(workspace.0.join(STOP_FILE), "").unwrap();
+                    }
+                    reply
+                },
+            );
+            state.stop(Instant::now() + Duration::from_secs(5));
+            assert!(asked);
+            let error = result.unwrap_err();
+            assert!(
+                error.starts_with("paper run 1 ended \"unresolved\": \"storage\""),
+                "{saves}: {error}"
+            );
+        }
+    }
+    /// The cause of a storage error reaches the log in the database's own words, once however many
+    /// saves it fails.
+    #[test]
+    fn the_log_names_the_databases_reason_once() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("paper::tests::a_stop_that_cannot_be_saved_ends_the_command")
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{child:?}");
+        let log = String::from_utf8(child.stderr).unwrap();
+        let named: Vec<_> = (log.lines())
+            .filter(|line| line.contains("disk I/O error"))
+            .collect();
+        assert_eq!(named, ["storage error: disk I/O error (SQLite code 10)"]);
     }
     /// A reopened run's first read is deferred, and Kalshi's book is lost before the second: the bid
     /// queued before that gap never sells its holding.

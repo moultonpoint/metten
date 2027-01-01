@@ -76,7 +76,7 @@ cargo run --release --locked -p metten -- replay examples examples/paper-setting
 
 ## Back up, restore and export
 
-These commands read `METTEN_WORKSPACE` and print JSON. `storage`, `export` and `backup` are safe while Metten is running; `restore` refuses until it is stopped:
+These commands read `METTEN_WORKSPACE` and print JSON. `storage`, `export` and `backup` only read, so they are safe while Metten is running: at most, one of its saves waits a moment for the reader; `restore` refuses until it is stopped:
 
 ```sh
 docker compose exec metten metten storage                       # database, WAL, recording, backup and free bytes

@@ -730,6 +730,12 @@ impl Owner {
         let include_bindings = matches!(&job, Job::Start(..) | Job::Reopen(..) | Job::Context(_));
         // These address a stopped run, so their failure has no run to close.
         let on_stopped_run = matches!(&job, Job::CheckSettlement(..) | Job::Reopen(..));
+        let reopening = matches!(&job, Job::Reopen(..));
+        // A stop that could not be saved is saved first: until then the workspace says that the
+        // run goes on (issue #192).
+        if !matches!(&job, Job::Input(..) | Job::Context(_)) {
+            lock(store)?.paper_save_stop()?;
+        }
         let mut created_context = false;
         // Only the run this job addresses may be closed by its failure. Before a Go's run id is
         // known it addresses only an open run with the same Go id; once the id is known, it
@@ -985,9 +991,27 @@ impl Owner {
                 );
             }
         }
+        // Reopened in the workspace, but its caller learns only the error and so watches nothing.
+        if result.is_err()
+            && reopening
+            && created_context
+            && let Some(run) = self.run.as_mut()
+        {
+            run.open = false;
+            let _ = lock(store)?.paper_control(run.id, "stopped", true, None);
+        }
         result
     }
     pub(crate) fn revoke_input(&mut self, recorder: &mut Recorder) -> Result<(), Failure> {
+        let revoked = self.save_revocation(recorder);
+        if revoked.is_err()
+            && let Some(run) = &self.run
+        {
+            recorder.paper_stop_unsaved(run.id);
+        }
+        revoked
+    }
+    fn save_revocation(&mut self, recorder: &mut Recorder) -> Result<(), Failure> {
         if let Some(run) = self.run.as_mut() {
             run.open = false;
             let saved = recorder.paper_summary(run.id)?;
@@ -1019,6 +1043,15 @@ impl Owner {
         store: &Mutex<Recorder>,
         venue: &mut dyn Venue,
     ) -> Result<(), Failure> {
+        let stopped = self.save_stop(store, venue);
+        if stopped.is_err()
+            && let Some(run) = &self.run
+        {
+            lock(store)?.paper_stop_unsaved(run.id);
+        }
+        stopped
+    }
+    fn save_stop(&mut self, store: &Mutex<Recorder>, venue: &mut dyn Venue) -> Result<(), Failure> {
         if let Some(run) = self.run.as_mut() {
             run.open = false;
         }

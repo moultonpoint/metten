@@ -1360,7 +1360,7 @@ async fn handle_request(
         "/api/control/stop" => {
             control_response(&state, &req, "stop_after_market", |ctrl| {
                 ctrl.stop_all();
-                Ok(())
+                ctrl.stop_saved()
             })
             .await
         }
@@ -1953,6 +1953,22 @@ mod tests {
                 .unwrap();
             assert_eq!(stop_resp.status(), 200);
             assert!(stop_signal.load(Ordering::SeqCst));
+
+            // Issue #226: not "ok" while its stop file cannot be written, here through a link that
+            // leads nowhere.
+            let stop_file = dir.join(crate::paper::STOP_FILE);
+            fs::remove_file(&stop_file).unwrap();
+            std::os::unix::fs::symlink("missing/file", &stop_file).unwrap();
+            let unsaved = client
+                .post(format!("{base}/api/control/stop"))
+                .header("content-type", "application/json")
+                .body("{}")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(unsaved.status(), 409);
+            assert!(unsaved.text().await.unwrap().contains("may undo it"));
+            fs::remove_file(&stop_file).unwrap();
 
             // With no run open, a pause still holds and Resume stays available to lift it.
             let run_id = engine.paper_latest().unwrap().unwrap().run_id;

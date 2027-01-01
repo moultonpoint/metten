@@ -2459,7 +2459,8 @@ pub fn paper_run_with_stop(
         refused,
         paper,
     );
-    if stop_signal.load(Ordering::SeqCst)
+    if result.is_err()
+        && stop_signal.load(Ordering::SeqCst)
         && let Err(e) = keep_stop(workspace, KEEP_STOP_LIMIT)
     {
         eprintln!("{e}");

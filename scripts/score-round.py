@@ -7,7 +7,8 @@ which holds every number of the round. It prints no result before the tuning sco
   freeze     before the first replay: note the program, the strategy files and the settings
   check      fix a day's lists before its replay, and check its recording against them. The lists never change
              after the first check. The recording must pass before the day can be sealed or scored; copy it again
-             and repeat the check if it does not. Another day's recording is refused before anything is noted
+             and repeat the check if it does not. A recording of another day is refused before anything is noted,
+             and so is one that misses a listed quarter hour which is not on the lost list
   seal       store a day's replay unseen. Prints only "done" or an error, and removes the replay's files
   failed     count a failure that `seal` cannot see: a replay that gave no file, or, with --recording, a
              recording that does not pass its check however often it is copied. It looks at the recording again
@@ -34,9 +35,11 @@ SETTINGS (JSON; paths are taken from the settings file's folder; these numbers a
    "first_day": "2030-01-01T00:00:00Z",
    "tuning": {"good_days": 2, "windows_per_trade": 4, "finalists": 1},
    "looks": [{"good_days": 5, "pass": 9.5, "drop": -9}, {"good_days": 8, "pass": 7.5}],
-   "pass_windows": 3, "hand_check_over_cents": 50,
+   "pass_windows": 3, "hand_check_over_cents": 50, "covered_percent": 80,
    "stop": {"failed_days_of_one_idea": 3, "days_left_out": 5}}
-`good_days` of a look counts the tuning days too. The last look has no "drop".
+`good_days` of a look counts the tuning days too. The last look has no "drop". Of each series' listed quarter
+hours of a day, `covered_percent` must be covered: no hole touches them. A hole is more than a minute without a
+recorded file; a quarter hour in which the series had no market is no part of it. A silence inside a file is not seen.
 
 LISTS for `check`, plain text, one item a line, # for a comment:
   --markets         TICKER OPENING_TIME yes|no|unknown   every market listed that day, and its saved final result
@@ -70,7 +73,7 @@ DISCLAIMER = ("Replay of recorded paper data. A pass means worth a paper trial. 
 NUMBER = (int, Fraction)
 SETTINGS = {"round": str, "rounds_file": str, "folder": str, "replay_settings": str, "ideas": dict, "first_day": str,
             "tuning": {"good_days": int, "windows_per_trade": NUMBER, "finalists": int}, "looks": list,
-            "pass_windows": int, "hand_check_over_cents": NUMBER,
+            "pass_windows": int, "hand_check_over_cents": NUMBER, "covered_percent": NUMBER,
             "stop": {"failed_days_of_one_idea": int, "days_left_out": int}}
 
 
@@ -216,6 +219,8 @@ def read_settings(path):
     shaped(settings, SETTINGS, "the file")
     if re.search(r"\s", settings["round"]):
         raise Refused("settings: round must be one word")
+    if settings["covered_percent"] > 100:
+        raise Refused("settings: covered_percent cannot be above 100")
     days = settings["tuning"]["good_days"]
     for look in settings["looks"]:
         last = look is settings["looks"][-1]
@@ -516,7 +521,7 @@ def faults_of(reports, recorded, which, must, may, files):
             elif idea in must and not seen[idea, series]:
                 faults.append(f"strategy file of {idea} {series} is missing from the results")
                 ideas.add(idea)
-    if len(faults) > alone:  # a fault of the set, which no single part shows
+    if len(faults) > alone and not guilty:  # a fault of the set, which no single part shows
         guilty = {report["sha256"] for report in reports}
     return list(dict.fromkeys(faults)), ideas, guilty
 
@@ -625,10 +630,10 @@ def check(round_, args):
             "lost_sha256": digest(args.lost), "recording_sha256": digest(args.recording_list)}
     if known and known != said:
         raise Refused(f"{day} was checked with other lists or noted as bad, and that is never changed")
-    faults, strange, holes, hours = check_recording(args.recording, files, begin)
+    faults, strange, holes, hours = check_recording(args.recording, files, begin, markets, round_.settings["covered_percent"])
     if strange and not known:
-        raise Refused(f"{day}: this is not the day's recording: {'; '.join(strange)}. Nothing is noted: "
-                      "give the right list and folder")
+        raise Refused(f"{day}: this recording does not fit the day and its lists: {'; '.join(strange)}. Nothing is noted: "
+                      "give the right lists and folder")
     faults = strange + faults
     if not known:
         write_whole(round_.folder / f"{day.replace(':', '')}.day", data)
@@ -649,15 +654,44 @@ def check(round_, args):
     print("done")
 
 
-def check_recording(folder, files, begin):
-    """What is wrong with a day's recorded files, what shows that they are another day's, the holes, the hours."""
+def touched(opens, since, to):
+    """The listed quarter hours that a hole touches. The time without a listed market is no part of the hole."""
+    found, run = set(), []
+    for at in range(since // WINDOW_MS * WINDOW_MS, to + WINDOW_MS, WINDOW_MS):
+        if at in opens and at < to:
+            run.append(at)
+        elif run:
+            if min(to, run[-1] + WINDOW_MS) - max(since, run[0]) > MINUTE_MS:
+                found.update(run)
+            run = []
+    return found
+
+
+def coverage(markets, holes, percent):
+    """Which series have too few covered quarter hours, and what shows that the lists are of another recording."""
+    few, unlisted, by_series = [], [], defaultdict(dict)
+    for ticker, market in markets.items():
+        by_series[ticker.split("-")[0]][market["open"]] = market["lost"]
+    for name, opens in sorted(by_series.items()):
+        missing = set().union(*(touched(opens, since, to) for since, to in holes))
+        unknown = sorted(at for at in missing if not opens[at])
+        if unknown:
+            unlisted.append(f"{name}: not covered and not on the lost list: {', '.join(map(stamp, unknown))}")
+        covered = len(opens) - len(missing)
+        if covered * 100 < percent * len(opens):
+            few.append(f"{name}: {covered} of {len(opens)} listed quarter hours are covered, fewer than covered_percent asks")
+    return few, unlisted
+
+
+def check_recording(folder, files, begin, markets, percent):
+    """What is wrong with a day's recorded files, what shows that they or the lists are wrong, the holes, the hours."""
     scan = runpy.run_path(str(Path(__file__).with_name("strategy-loop-eval.py")))["scan_tape"]
     try:
         there = {path.name for path in folder.iterdir() if path.name.lower().endswith((".jsonl", ".jsonl.gz"))}
     except OSError as error:
         raise Refused(f"cannot read the recording {folder}: {error.strerror}") from None
-    faults = [f"{name} is not in the day's list" for name in sorted(there - {name for *_, name in files})]
-    close, read, strange, holes = begin + DAY_MS, 0, [], []
+    extra = [f"{name} is not in the day's list" for name in sorted(there - {name for *_, name in files})]
+    close, read, faults, overlaps, strange, holes, spans = begin + DAY_MS, 0, [], [], [], [], []
     end, before, recorded = None, "the day's start", 0
     for sha, size, name in sorted(files, key=lambda file: file[2]):
         path = folder / name
@@ -681,19 +715,25 @@ def check_recording(folder, files, begin):
         if last < begin or first >= close:
             strange.append(f"{name} lies outside the day")
         if end is not None and first + MINUTE_MS < end:
-            faults.append(f"{name} starts before the end of {before}")
+            overlaps.append(f"{name} starts before the end of {before}")
         covered = begin if end is None else max(begin, end)
         if first - covered > MINUTE_MS:
+            spans.append((covered, min(first, close)))
             holes.append(f"Hole of {(first - covered) / MINUTE_MS:.1f} minutes between {before} and {name}")
         recorded += max(0, min(last, close) - max(first, begin))
         end, before = last if end is None else max(end, last), name
     covered = begin if end is None else max(begin, end)
     if close - covered > MINUTE_MS:
+        spans.append((covered, close))
         holes.append(f"Hole of {(close - covered) / MINUTE_MS:.1f} minutes between {before} and the day's end")
     # A file that cannot be read may hold the day: that is damage, not a mix-up.
     if not recorded and not strange and read == len(files):
         strange.append("no recorded time inside the day")
-    return faults, strange, holes, f"{recorded / 3_600_000:.1f}"
+    few = []
+    # A hole that a bad copy leaves says nothing about the lists.
+    if not faults and not strange:
+        few, strange = coverage(markets, spans, percent)
+    return extra + faults + overlaps + few, strange, holes, f"{recorded / 3_600_000:.1f}"
 
 
 def sealed_path(round_, day):
@@ -740,7 +780,8 @@ def failed(round_, args):
             raise Refused(f"{day}: its recording has passed its check")
         lists = round_.day_lists(day)
         files = [(lists["checksums"][name], size, name) for name, size in lists["recorded"].items()]
-        faults, strange, _, _ = check_recording(args.recording, files, parse_time(day))
+        faults, strange, _, _ = check_recording(args.recording, files, parse_time(day), lists["markets"],
+                                                round_.settings["covered_percent"])
         faults = strange + faults
         if not faults:
             raise Refused(f"{day}: nothing is wrong with this recording. Use check")

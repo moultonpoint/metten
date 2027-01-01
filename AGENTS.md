@@ -22,7 +22,7 @@ Metten is an open-source, container-first Rust trading engine and runtime for su
 
 This applies to every agent: workers, reviewers, loops and subagents. A problem is something wrong or risky, not a style wish or an idea.
 
-**Issues here are public.** Never put secrets, account data or private runtime records (including log lines and recordings from a real run) in an issue, comment, pull request or security report; describe them in your own words. If a problem is, or might be, a security weakness, do not open or comment on an issue: report it privately as [SECURITY.md](SECURITY.md) says, and tell the loop leader privately.
+**Issues here are public.** Never put secrets, account data or private runtime records (including log lines and recordings from a real run) in an issue, comment, pull request or security report; describe them in your own words. If a problem is, or might be, a security weakness, do not write about it in an issue, comment, review or pull request: report it privately as [SECURITY.md](SECURITY.md) says, and tell the loop leader privately. If you cannot use the private form, give it privately to whoever gave you the task.
 
 **If it may endanger money, saved data or the running bot now, raise the alarm first**, then file. Tell the loop leader, or else whoever gave you the task (agent or person). Do not touch the bot without authority.
 
@@ -33,7 +33,7 @@ When you find a problem that is not part of your task:
 3. **Tell the loop leader** (the "lead" in the issue tracker workflow) right away: the issue number, one line on what it is, and how serious it is. If you cannot message the loop leader, tell whoever gave you the task (agent or person); an agent passes it on at once.
 4. **Go on with your own task.** Do not fix the problem or widen your change. Stop only if it is an absolute blocker: your task cannot be finished correctly or safely until the problem is fixed. Then say so to the loop leader.
 
-In a review, faults the PR causes or worsens belong in the review; faults already on main get an issue.
+In a review, faults the PR causes or worsens belong in the review; faults already on main get an issue. Possible security weaknesses stay private in both cases.
 
 ## References
 

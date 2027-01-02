@@ -1399,7 +1399,9 @@ class RoundScoring(unittest.TestCase):
         for reading in ("invented", "invented;", "", "blue-heron", "invented; grey-heron", "invented; blue-heron-2", "invented; old blue-heron",
                         "invented; blue", "invented; Blue-heron", "invented; blue-heron; more", "blue-heron; invented", None, ["; blue-heron"]):
             self.not_judged("does not carry the mark of the settings.*'; blue-heron'", lambda said: said.update(reading=reading))
-        self.works(*self.checking(0))
+        words = self.checking(0)
+        self.change_result(0, lambda said: said.update(reading="invented;blue-heron"))  # a space or none
+        self.works(*words)
 
     # No day gets stuck
 
@@ -1487,6 +1489,109 @@ class RoundScoring(unittest.TestCase):
         self.refused("does not say that the day is good", *words)
         self.works("check", day(0), "--bad", "too many lost")
 
+    def after_damage(self, damage, change, why, whole_passes=True):
+        """The day is refused for `damage`. After that, and after one counted fault, lists of the files as `change` leaves
+        them are refused, and both ways out stay open: the fault of the original counts twice, or a whole copy passes."""
+        for counted in (False, True):
+            for way in ("left out", "whole copy")[:1 + whole_passes]:
+                with self.subTest(counted=counted, way=way):
+                    self.setUp()
+                    path = self.root / "tapes-0/frames-1.jsonl.gz"
+                    self.freeze()
+                    self.tapes(0)
+                    whole = path.read_bytes()
+                    path.write_bytes(damaged := damage(whole))
+                    self.list_tapes(0)
+                    words = ["failed", day(0), "--recording", self.root / "tapes-0"]
+                    self.refused("The day is not noted", *self.checking(0))
+                    if counted:
+                        self.refused("once more", *words, code=3)
+                    change(path, damaged)
+                    self.list_tapes(0)
+                    before = self.ledger.read_text()
+                    self.refused(f"frames-1.jsonl.gz was found damaged.*{why}.*Nothing is noted.*--bad", *self.checking(0))
+                    self.assertEqual(self.ledger.read_text(), before)
+                    self.assertEqual(list((self.root / "sealed").iterdir()), [])
+                    path.write_bytes(whole if way == "whole copy" else damaged)
+                    self.list_tapes(0)
+                    if way == "whole copy":
+                        self.works(*self.checking(0))
+                        self.works(*self.sealing(0))
+                        continue
+                    for code in (4,) if counted else (3, 4):
+                        self.refused("The day is not noted", *self.checking(0))
+                        self.refused("frames-1.jsonl.gz", *words, code=code)
+
+    def text_of(self, data):
+        return zlib.decompressobj(31).decompress(data)
+
+    def test_a_damaged_file_cannot_be_dropped_from_the_lists(self):
+        self.after_damage(lambda whole: whole[:-8], lambda path, _: path.unlink(), "not in the recording list")
+
+    def test_a_damaged_file_cannot_be_shortened(self):
+        """Neither by what follows the damage nor by the damaged line alone."""
+        damage = b'{"v": 1, "now_utc": damaged, "filler": "0123456789abcdefghijklmnopqrstuvwxyz"}\n'
+
+        def garble(whole):
+            first, second = self.text_of(whole).splitlines(True)
+            return gzip.compress(first + damage + second, mtime=0)
+        self.after_damage(lambda whole: whole[:-8], lambda path, damaged: path.write_bytes(
+            gzip.compress(self.text_of(damaged).splitlines(True)[0], mtime=0)), "smaller")
+        self.after_damage(garble, lambda path, damaged: path.write_bytes(
+            gzip.compress(self.text_of(damaged).replace(damage, b""), mtime=0)), "smaller", whole_passes=False)
+
+    def test_a_cut_file_cannot_be_packed_anew(self):
+        """The repaired file is larger than the cut one, so its size alone does not show it."""
+        self.after_damage(lambda whole: whole[:-8], lambda path, damaged: path.write_bytes(
+            gzip.compress(self.text_of(damaged), compresslevel=0, mtime=0)), "does not begin with")
+
+    def test_every_file_found_damaged_is_remembered(self):
+        """Also one that an earlier check named, and a copy that is not the listed one settles nothing."""
+        self.freeze()
+        self.tapes(0)
+        paths = [self.root / f"tapes-0/frames-{part}.jsonl.gz" for part in (0, 1)]
+        whole = [path.read_bytes() for path in paths]
+        for path, data in zip(paths, whole):
+            path.write_bytes(data[:-8])
+            self.list_tapes(0)
+            self.refused("The day is not noted", *self.checking(0))
+            path.write_bytes(data)
+        paths[0].unlink()
+        self.list_tapes(0)
+        self.refused("frames-0.jsonl.gz was found damaged", *self.checking(0))
+        paths[0].write_bytes(whole[0])
+        self.list_tapes(0)
+        words = self.checking(0)
+        paths[0].write_bytes(whole[0][:-1] + b"x")
+        self.refused("frames-0.jsonl.gz was found damaged.*not in the folder as it is listed", *words)
+        paths[0].write_bytes(whole[0])
+        self.works(*words)
+
+    def test_a_file_found_damaged_hides_no_later_fault(self):
+        """A smaller copy that is damaged too still counts, and so does a fault after the day is noted."""
+        for noted in (False, True):
+            with self.subTest(noted=noted):
+                self.setUp()
+                path = self.root / "tapes-0/frames-1.jsonl.gz"
+                self.freeze()
+                self.tapes(0)
+                whole = path.read_bytes()
+                path.write_bytes(whole[:-8])
+                self.list_tapes(0)
+                self.refused("The day is not noted", *self.checking(0))
+                path.write_bytes(whole if noted else whole[:-12])
+                self.list_tapes(0)
+                words, why = self.checking(0), "is cut off.*The day is not noted"
+                if noted:
+                    self.works(*words)
+                    path.unlink()
+                    why = "frames-1.jsonl.gz is missing.*Nothing is counted"
+                for code in (3, 4):
+                    status, _, errors = self.run_command(*words)
+                    self.assertEqual(status, 1)
+                    self.assertRegex(errors, why)
+                    self.refused("frames-1.jsonl.gz", "failed", day(0), "--recording", self.root / "tapes-0", code=code)
+
     def test_a_changed_input_file_is_named_and_the_day_goes_on(self):
         for name in ("markets-0.txt", "result-0.json", "tapes-0.txt"):
             for way in ("put back", "the recording alone"):
@@ -1558,9 +1663,49 @@ class RoundScoring(unittest.TestCase):
         self.refused("already looked at.*--bad", *self.checking(2))
         self.works("check", day(2), "--bad", "looked at elsewhere")
 
+    def test_a_passed_day_whose_replay_failed_is_not_stuck_after_another_rounds_look(self):
+        """Two replays that give no file must be countable: the second needs a new check."""
+        self.freeze()
+        self.works(*self.checking(0))
+        self.refused("once more", "failed", day(0), code=3)
+        self.looked_at(0)
+        self.refused("already counted.*check", "failed", day(0))
+        self.works(*self.checking(0))
+        self.refused("left out for every idea", "failed", day(0), code=4)
+
+    def test_an_unreadable_listed_file_is_refused_before_the_day_is_noted(self):
+        self.freeze()
+        words, read = self.checking(0), SCORER["digest"]
+
+        def refuses(path):
+            if Path(path).name == "frames-1.jsonl.gz":
+                raise SCORER["Refused"]("a read error")
+            return read(path)
+        with mock.patch.dict(SCORER["check"].__globals__, digest=refuses):
+            self.refused("frames-1.jsonl.gz cannot be read. The day is not noted", *words)
+            self.assertEqual(self.notes("day"), [])
+            self.refused("frames-1.jsonl.gz cannot be read.*once more", "failed", day(0), "--recording", self.root / "tapes-0", code=3)
+        self.works(*words)
+
+    def altered(self, path, cut, inputs):
+        """What someone may make of a cut file instead of copying it again, with lists that fit."""
+        found, before = {}, path.read_bytes()
+        text = self.text_of(cut)
+        for name, data in (("dropped", None), ("shortened", gzip.compress(text.splitlines(True)[0], mtime=0)),
+                           ("packed anew", gzip.compress(text, compresslevel=0, mtime=0))):
+            path.unlink(missing_ok=True) if data is None else path.write_bytes(data)
+            self.list_tapes(0)
+            self.checking(0)
+            found[name] = data, {name: (self.root / name).read_text() for name in inputs}
+        path.write_bytes(before)
+        self.list_tapes(0)
+        self.checking(0)
+        return found
+
     def test_from_every_state_a_day_can_still_be_settled(self):
-        """Walks through every state that the commands can reach with good, cut, spoiled and missing copies, and with
-        first and changed lists. From each, and without any other file, the day can be sealed, left out or noted as bad."""
+        """Walks through every state that the commands can reach with good, cut, spoiled and missing copies, with a cut
+        file that was dropped, shortened or packed anew, and with first and changed lists. From each, and without any
+        other file, the day can be sealed, left out or noted as bad."""
         self.freeze()
         folder, second = self.tapes(0), self.root / "tapes-0/frames-1.jsonl.gz"
         whole, inputs = second.read_bytes(), ("markets-0.txt", "result-0.json", "tapes-0.txt")
@@ -1571,8 +1716,10 @@ class RoundScoring(unittest.TestCase):
         self.list_tapes(0)
         words = self.checking(0)
         lists = {name: (self.root / name).read_text() for name in inputs}
+        altered = self.altered(second, unfinished[0], inputs)
         worlds = {"good": (whole, lists), "cut, listed like that": unfinished, "cut": (unfinished[0], lists),
                   "spoiled": (whole[:-1] + b"x", lists), "missing": (None, lists), "finished": (whole, unfinished[1]),
+                  **altered,
                   **{f"other {name}": (whole, lists | {name: lists[name] + "\n"}) for name in inputs}}
         recording = ["--recording", folder]
         broken = lambda report: report["recording"].update(skipped_corrupt_lines=1)
@@ -1591,6 +1738,7 @@ class RoundScoring(unittest.TestCase):
                 round_.load()
             at, failures = day(0), round_.failures
             return json.dumps([round_.days.get(at), round_.recordings.get(at), at in round_.sealed, len(failures),
+                               at not in round_.days and sorted(map(str, round_.damaged.get(at, []))),
                                at in round_.failed_since_check and bool(failures[-1]["replays"]), at in round_.failed_since_check])
 
         def settled(said):
@@ -1607,6 +1755,8 @@ class RoundScoring(unittest.TestCase):
             if settled(at):
                 continue
             for world, (data, texts) in worlds.items():
+                if world in altered and not json.loads(at)[4]:
+                    continue  # nothing was found damaged, or the lists are fixed
                 ways[at, world] = {}
                 for command, line in commands.items():
                     step = at, command, reads.get(command, lambda data, _: data)(data, texts)
@@ -1630,10 +1780,13 @@ class RoundScoring(unittest.TestCase):
                         self.assertEqual(was[0], now[0])  # the lists of a noted day never change, and it is never called bad
                     if now[2]:
                         self.assertEqual(was[1]["faults"], [])  # only a recording that passed is ever sealed
+                    if world in altered:
+                        self.assertTrue(now[0] is None or "bad" in now[0])  # a damaged file is never dropped or repaired
                     if after not in kept:
                         kept[after] = self.ledger.read_text(), {path.name: path.read_bytes() for path in store.iterdir()}
                         todo.append(after)
         self.assertGreater(len(kept), 15)
+        self.assertEqual(set(altered), {world for _, world in ways} & set(altered))
         for at, world in ways:
             reached, todo = {at}, [at]
             while todo:

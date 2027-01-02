@@ -12,9 +12,13 @@ which holds every number of the round. It prints no result before the tuning sco
              must pass before the day can be sealed or scored; copy it again and repeat the check if it does not. A
              recording of another day is refused before the day is noted, and so is one that misses a listed quarter
              hour which is not on the lost list. So is a listed file that is cut off, damaged or unreadable: then
-             list the finished file, or use `failed DAY --recording` if the original has that fault too. Until the day
-             is noted, such a file must stay in the list, must not get smaller, and if only its end was cut off, must
-             begin with the same bytes. A damaged line that was edited without making the file smaller is not seen
+             list the finished file, or use `failed DAY --recording` if the original has that fault too. From the first
+             check that reports the damage until the day is noted, such a file must stay in the list. If it was only
+             cut off at its end, the finished file is taken if it begins with the same bytes. With any other damage it
+             stays as it was listed, by name, size and checksum: no other copy is taken, not even a whole one, and the
+             day can only be counted with `failed DAY --recording` or noted with --bad. So make the list from the
+             original's checksums: if only the copy is damaged and the list was made from it, a good day is lost. A
+             file that could not be read passes once it can be read and is the listed one
   seal       store a day's replay unseen. Prints only "done" or an error, and removes the replay's files
   failed     count a failure that `seal` cannot see: a replay that gave no file, or, with --recording, a
              recording that does not pass its check however often it is copied. It looks at the recording again
@@ -709,19 +713,21 @@ def files_of(lists):
     return [[lists["checksums"][name], size, name] for name, size in lists["recorded"].items()]
 
 
-def not_replaced(folder, files, damaged):
-    """Which files found damaged are not there as a whole copy of the same file, as far as sizes and a cut file's bytes
-    show it. An unfinished copy is the beginning of the finished file, so its bytes must come back."""
+def not_kept(folder, files, damaged, unreadable):
+    """Which files found damaged are not in the list and the folder as they must be. A file that was only cut off may be
+    finished: it is the beginning of the finished file. Any other stays as it was listed."""
     listed, found = {name: (sha, int(size)) for sha, size, name in files}, {}
-    for sha, size, name, cut in damaged:
+    for sha, size, name, kind in damaged:
         path = folder / name
         if name not in listed:
             found[name] = "it is not in the recording list"
-        elif listed[name][1] < size:
-            found[name] = f"the listed file is smaller than the damaged one, which had {size} bytes"
+        elif kind != "cut" and listed[name] != (sha, size):
+            found[name] = "the list gives it another size or checksum"
+        elif name in unreadable:
+            continue  # as it is listed, as far as can be seen, and written down as damage again
         elif not path.is_file() or digest(path) != listed[name][0]:
             found[name] = "it is not in the folder as it is listed"
-        elif cut and digest(path, size) != sha:
+        elif kind == "cut" and digest(path, size) != sha:
             found[name] = "the listed file does not begin with the bytes of the one that was cut off"
     return [f"{name} was found damaged, and now {why}" for name, why in found.items()]
 
@@ -765,12 +771,13 @@ def check(round_, args):
     markets, files = stored["markets"], files_of(stored)
     faults, strange, broken, holes, hours = check_recording(args.recording, files, begin, markets,
                                                             round_.settings["covered_percent"])
-    lacking = [] if known or broken else not_replaced(args.recording, files, round_.damaged[day])
+    unreadable = {name for *_, name, kind in broken if kind == "unreadable"}
+    lacking = [] if known else not_kept(args.recording, files, round_.damaged[day], unreadable)
     if lacking:
-        raise Refused(f"{day}: {'; '.join(lacking)}. Nothing is noted. Give a whole copy of the same file, with a new list "
-                      "and result: a damaged file is never left out or repaired. If the original has the fault, put the "
-                      "damaged file, its list and its result back, repeat this check and use failed --recording. If "
-                      "neither can be done, use --bad")
+        raise Refused(f"{day}: {'; '.join(lacking)}. Nothing is noted. A damaged file is never left out, repaired or "
+                      "replaced, not even by a copy that is whole; only one that was cut off may be given finished. Put the "
+                      "file back as it was listed, with that list and result, repeat this check and use failed "
+                      "--recording. If that cannot be done, use --bad")
     if strange and not known:
         raise Refused(f"{day}: this recording does not fit the day and its lists: {'; '.join(strange)}. Nothing is noted: "
                       "give the right lists and folder")
@@ -779,7 +786,7 @@ def check(round_, args):
         checked["faults"].append("the day was already looked at in another round")
     if broken and not known:
         # Only the fault is written down: the files, so that `failed` can count it, and the damaged ones, so that
-        # they cannot be dropped or repaired afterwards.
+        # they cannot be dropped, repaired or replaced afterwards.
         checked.update(files=files, damaged=broken)
     else:
         if data:
@@ -795,10 +802,15 @@ def check(round_, args):
     if day not in round_.sealed and (round_.recordings.get(day) != checked or day in round_.failed_since_check):
         round_.note("recording", checked)
     if broken and not known:
+        names = {kind: ", ".join(name for *_, name, its in broken if its == kind) for kind in ("cut", "damaged", "unreadable")}
+        ways = {"cut": "If {} was not finished when it was copied, copy it again, make the list and the result from the "
+                       "finished file and repeat this check. If the original has the fault too, use failed --recording",
+                "damaged": "{} now stays as it is listed: no other copy is taken, not even a whole one. Use failed "
+                           "--recording, or --bad",
+                "unreadable": "{} now stays as it is listed: once that same file can be read, repeat this check. If it "
+                              "never can, use failed --recording"}
         raise Refused(f"{day}: the recording is not as it should be: {'; '.join(checked['faults'])}. The day is not noted and "
-                      "its lists are not fixed. If a file was not finished when it was copied, copy it again, make the list "
-                      "and the result from the finished file and repeat this check. If the original has the fault too, use "
-                      "failed --recording")
+                      f"its lists are not fixed. {'. '.join(ways[kind].format(names[kind]) for kind in ways if names[kind])}")
     if checked["faults"]:
         raise Refused(f"{day}: the recording is not as it should be: {'; '.join(checked['faults'])}. Nothing is counted, "
                       "and the day cannot be sealed: copy it again and repeat this check. If every copy has the fault, "
@@ -837,7 +849,8 @@ def coverage(markets, holes, percent):
 
 def check_recording(folder, files, begin, markets, percent):
     """What is wrong with a day's recorded files, what shows that they or the lists are wrong, which files are
-    damaged although they are the listed ones (and whether only the end is cut off), the holes and the hours."""
+    damaged although they are the listed ones ("cut" off at the end only, "damaged" or "unreadable"), the holes and
+    the hours."""
     tapes = runpy.run_path(str(Path(__file__).with_name("strategy-loop-eval.py")))
     scan, CUT = tapes["scan_tape"], tapes["CUT"]
     try:
@@ -861,12 +874,13 @@ def check_recording(folder, files, begin, markets, percent):
             first, last, _, damage = scan(path)
         except (OSError, Refused):
             if len(faults) == known:
-                broken.append([sha, int(size), name, False])
+                broken.append([sha, int(size), name, "unreadable"])
             faults.append(f"{name} cannot be read")
             continue
         if damage or first is None:
             if listed_one:
-                broken.append([sha, int(size), name, damage == CUT and first is not None])
+                # A file that was copied before anything was written to it is empty.
+                broken.append([sha, int(size), name, "cut" if damage == CUT or int(size) == 0 else "damaged"])
             faults.append(f"{name} {damage or 'has no readable frames'}")
         if first is None:
             continue

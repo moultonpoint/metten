@@ -7,13 +7,17 @@ which holds every number of the round. It prints no result before the tuning sco
   freeze     before the first replay: note the program, the strategy files and the settings
   check      fix a day's lists before its replay, and check its recording against them. A day counts as good only
              with the final, good result of a day check for that day and that recording. The lists never change
-             after the first check. The recording must pass before the day can be sealed or scored; copy it again
-             and repeat the check if it does not. A recording of another day is refused before anything is noted,
-             and so is one that misses a listed quarter hour which is not on the lost list
+             after the first check: keep the lists and the result unchanged, byte for byte. If one of them is lost or
+             changed, `check DAY --recording FOLDER` alone goes on with what the first check stored. The recording
+             must pass before the day can be sealed or scored; copy it again and repeat the check if it does not. A
+             recording of another day is refused before the day is noted, and so is one that misses a listed quarter
+             hour which is not on the lost list. So is a listed file that is cut off, damaged or unreadable: then
+             list the finished file, or use `failed DAY --recording` if the original has that fault too
   seal       store a day's replay unseen. Prints only "done" or an error, and removes the replay's files
   failed     count a failure that `seal` cannot see: a replay that gave no file, or, with --recording, a
              recording that does not pass its check however often it is copied. It looks at the recording again
-             and counts only a fault it finds. After it, use check again before the day's next replay:
+             and counts only a fault it finds. This also works for a day that `check` refused to note because of
+             a damaged file. After it, use check again before the day's next replay:
              without that, a second failure is refused as the same one
   compare    does another program give the same trades? Prints only "same" or "different"
   tuning     score the tuning days and name the ideas that go on
@@ -37,6 +41,7 @@ SETTINGS (JSON; paths are taken from the settings file's folder; these numbers a
    "tuning": {"good_days": 2, "windows_per_trade": 4, "finalists": 1},
    "looks": [{"good_days": 5, "pass": 9.5, "drop": -9}, {"good_days": 8, "pass": 7.5}],
    "pass_windows": 3, "hand_check_over_cents": 50, "covered_percent": 80,
+   "result_mark": "blue-heron",            every day's result must carry it, see RESULT
    "stop": {"failed_days_of_one_idea": 3, "days_left_out": 5}}
 `good_days` of a look counts the tuning days too. The last look has no "drop". Of each series' listed quarter
 hours of a day, `covered_percent` must be covered: no hole touches them. A hole is more than a minute without a
@@ -45,7 +50,8 @@ gaps of up to a minute however many they are, and a series that was not recorded
 
 LISTS for `check`, plain text, one item a line, # for a comment:
   --markets         TICKER OPENING_TIME yes|no|unknown   every market listed that day, and its saved final result
-  --recording-list  SHA256 BYTES NAME                    the recorded files of that day
+  --recording-list  SHA256 BYTES NAME                    the recorded files of that day, finished ones only: a file
+                                                         that is still being written changes its size and checksum
 
 RESULT of the day check for `check`, --result, JSON with exactly these names. That check is a program of your own, which
 reads every line of the recording. Every number here is invented:
@@ -57,7 +63,8 @@ reads every line of the recording. Every number here is invented:
                 {"market": "KXBTC15M-30JAN010030-30", "opens": "2030-01-01T05:15:00Z", "lost": false}]}},
    "recorded": [{"name": "frames-1.jsonl.gz", "bytes": 1234, "sha256": "..."}],
    "neighbours": [],                       files of other days that it also read, in the same form; for information
-   "reading": "...", "day_check_sha256": "..."}   its setting and its checksum; for information
+   "reading": "demo; blue-heron",          all that follows the first semicolon must be `result_mark` of the settings
+   "day_check_sha256": "..."}              its checksum; for information
 `markets` holds every listed quarter hour of the series, and must be the same as in --markets: not one more, not one
 fewer. The lost ones count for no idea. They are read from here and nowhere else, and `covered` must be the number of
 the others. `recorded` must be the files of --recording-list.
@@ -90,7 +97,7 @@ DISCLAIMER = ("Replay of recorded paper data. A pass means worth a paper trial. 
 NUMBER = (int, Fraction)
 SETTINGS = {"round": str, "rounds_file": str, "folder": str, "replay_settings": str, "ideas": dict, "first_day": str,
             "tuning": {"good_days": int, "windows_per_trade": NUMBER, "finalists": int}, "looks": list,
-            "pass_windows": int, "hand_check_over_cents": NUMBER, "covered_percent": NUMBER,
+            "pass_windows": int, "hand_check_over_cents": NUMBER, "covered_percent": NUMBER, "result_mark": str,
             "stop": {"failed_days_of_one_idea": int, "days_left_out": int}}
 
 
@@ -138,7 +145,7 @@ def listed(path, form, what):
     return rows
 
 
-def read_result(path, day, files):
+def read_result(path, day, files, mark):
     """The checksum of a day check's result and its series, if it says that this day and recording are good."""
     try:
         data = path.read_bytes()
@@ -163,6 +170,8 @@ def read_result(path, day, files):
         raise Refused(f"{path} is not in the form that --help shows")
     if said["day"] != day:
         raise Refused(f"{path} is of another day than {day}")
+    if not isinstance(said["reading"], str) or said["reading"].partition(";")[2].strip() != mark:
+        raise Refused(f"{path} does not carry the mark of the settings: its reading must end with '; {mark}'")
     if said["verdict"] != "good" or any(coin["verdict"] != "good" for coin in said["series"].values()):
         raise Refused(f"{path} does not say that the day is good")
     if said["final"] is not True:
@@ -272,6 +281,8 @@ def read_settings(path):
         raise Refused("settings: round must be one word")
     if settings["covered_percent"] > 100:
         raise Refused("settings: covered_percent cannot be above 100")
+    if settings["result_mark"] != settings["result_mark"].strip():
+        raise Refused("settings: result_mark has a wrong value: no space before or after it")
     days = settings["tuning"]["good_days"]
     for look in settings["looks"]:
         last = look is settings["looks"][-1]
@@ -424,9 +435,9 @@ class Round:
         found, at, left_out = [], self.first_day, self.left_out()
         while len(found) < count:
             day = stamp(at)
-            if day not in self.days:
+            if day not in self.days and day not in left_out:
                 raise Refused(f"only {len(found)} of {count} good days so far: {day} was not checked")
-            if "bad" not in self.days[day] and day not in left_out:
+            if day not in left_out and "bad" not in self.days[day]:
                 found.append(day)
             at += DAY_MS
         return found
@@ -437,17 +448,25 @@ class Round:
             raise Refused(f"{day} is not the start of a day of this round")
         return stamp(at)
 
-    def day_to_replay(self, day):
+    def day_to_replay(self, day, damaged=False):
+        """The day, if it still waits for its replay. `damaged`: or if a damaged file kept it from being noted."""
         day = self.check_day(day)
-        if day not in self.days:
+        if day in self.left_out():
+            raise Refused(f"{day} is left out, and stays out")
+        if day not in self.days and not (damaged and day in self.recordings):
             raise Refused(f"{day} was not checked before its replay")
-        if "bad" in self.days[day]:
+        if "bad" in self.days.get(day, {}):
             raise Refused(f"{day} is a bad day")
         if day in self.sealed:
             raise Refused(f"{day} is already sealed. Delete the new replay unread")
-        if day in self.left_out():
-            raise Refused(f"{day} is left out, and stays out")
         return day
+
+    def passed(self, day):
+        return day in self.recordings and not self.recordings[day]["faults"]
+
+    def seen_elsewhere(self, day):
+        begin = parse_time(day)
+        return any(begin < other + DAY_MS and other < begin + DAY_MS for other in self.looked_elsewhere)
 
     def recording_passed(self, day):
         """Refuse a day whose recording did not pass its latest check before the seal."""
@@ -464,10 +483,11 @@ class Round:
     def wanted(self, day):
         """The ideas a day's replay must hold, and those it may hold."""
         earlier = [stamp(at) for at in range(self.first_day, parse_time(day), DAY_MS)]
+        left_out = self.left_out()
         for before in earlier:
-            if before not in self.days:
+            if before not in self.days and before not in left_out:
                 raise Refused(f"{before} comes before {day} and was not checked")
-        good = [before for before in earlier if "bad" not in self.days[before] and before not in self.left_out()]
+        good = [before for before in earlier if before not in left_out and "bad" not in self.days[before]]
         if len(good) < self.settings["tuning"]["good_days"]:
             return set(self.settings["ideas"]), set(self.settings["ideas"])
         if not self.tuning:
@@ -637,25 +657,9 @@ def freeze(round_, args):
     print("done")
 
 
-def check(round_, args):
-    round_.ready()
-    day = round_.check_day(args.day)
+def read_lists(round_, args, day):
+    """A day's lists, read from its files for the first time or again, as they are stored, and the day's note."""
     begin = parse_time(day)
-    if any(begin < other + DAY_MS and other < begin + DAY_MS for other in round_.looked_elsewhere):
-        raise Refused(f"{day} was already looked at in another round")
-    known = round_.days.get(day)
-    lists = (args.markets, args.result, args.recording_list, args.recording)
-    if args.bad:
-        if any(lists):
-            raise Refused("a bad day needs no lists")
-        if known and "bad" not in known:
-            raise Refused(f"{day} is noted as a good day, and that is never changed")
-        if not known:
-            round_.note("day", {"day": day, "bad": args.bad})
-        print(f"{day}: bad day, left out whole")
-        return
-    if not all(lists):
-        raise Refused("a good day needs --markets, --result, --recording-list and --recording")
     series = {name for files in round_.settings["ideas"].values() for name in files}
     markets, opens = {}, set()
     for ticker, opened, winner in listed(args.markets, r"(\S+)\s+(\S+)\s+(yes|no|unknown)", "TICKER OPENING_TIME yes|no|unknown"):
@@ -671,7 +675,7 @@ def check(round_, args):
     recorded = {name: int(size) for _, size, name in files}
     if not files or len(recorded) != len(files):
         raise Refused(f"{args.recording_list} is empty or names a file twice")
-    result_sha, judged = read_result(args.result, day, files)
+    result_sha, judged = read_result(args.result, day, files, round_.settings["result_mark"])
     for name in sorted(series):
         if name not in judged:
             raise Refused(f"{args.result} does not say that the day is good for {name}")
@@ -689,28 +693,83 @@ def check(round_, args):
     data = json.dumps({"day": day, "markets": markets, "recorded": recorded,
                        "checksums": {name: sha for sha, _, name in files}}, sort_keys=True).encode()
     said = {"day": day, "end": stamp(begin + DAY_MS), "sha256": hashlib.sha256(data).hexdigest(),
-            "result_sha256": result_sha, "recording_sha256": digest(args.recording_list)}
-    if known and known != said:
-        raise Refused(f"{day} was checked with other lists or noted as bad, and that is never changed")
-    faults, strange, holes, hours = check_recording(args.recording, files, begin, markets, round_.settings["covered_percent"])
+            "result_sha256": result_sha, "recording_sha256": digest(args.recording_list),
+            "markets_sha256": digest(args.markets)}
+    return data, said
+
+
+def files_of(lists):
+    return [[lists["checksums"][name], size, name] for name, size in lists["recorded"].items()]
+
+
+def check(round_, args):
+    round_.ready()
+    day = round_.check_day(args.day)
+    begin, known = parse_time(day), round_.days.get(day)
+    # A day that was looked at elsewhere never becomes good here. One that had passed before is left as it is.
+    seen = round_.seen_elsewhere(day)
+    if seen and not args.bad and (not known or round_.passed(day) and day not in round_.failed_since_check):
+        raise Refused(f"{day} was already looked at in another round" + ("" if known else ". Note it with --bad"))
+    lists = (args.markets, args.result, args.recording_list)
+    if args.bad:
+        if any(lists) or args.recording:
+            raise Refused("a bad day needs no lists")
+        if known and "bad" not in known:
+            raise Refused(f"{day} is noted as a good day, and that is never changed")
+        if not known:
+            round_.note("day", {"day": day, "bad": args.bad})
+        print(f"{day}: bad day, left out whole")
+        return
+    if not args.recording or not all(lists) and (any(lists) or not known):
+        raise Refused("a good day needs --markets, --result, --recording-list and --recording. After its first check, "
+                      "--recording alone will do")
+    if known and "bad" in known:
+        raise Refused(f"{day} is noted as bad, and that is never changed")
+    data = None
+    if all(lists):
+        if known:
+            changed = [str(path) for path, name in zip(lists, ("markets_sha256", "result_sha256", "recording_sha256"))
+                       if digest(path) != known[name]]
+            if changed:
+                raise Refused(f"{day} was checked with other lists, and that is never changed. Changed since its first "
+                              f"check: {', '.join(changed)}. Put the same file back, byte for byte, or repeat the check "
+                              "with --recording alone: it goes on with what the first check stored")
+        data, said = read_lists(round_, args, day)
+        if known and known != said:
+            raise Refused(f"{day} was checked with other lists, and that is never changed")
+    stored = json.loads(data) if data else round_.day_lists(day)
+    markets, files = stored["markets"], files_of(stored)
+    faults, strange, broken, holes, hours = check_recording(args.recording, files, begin, markets,
+                                                            round_.settings["covered_percent"])
     if strange and not known:
         raise Refused(f"{day}: this recording does not fit the day and its lists: {'; '.join(strange)}. Nothing is noted: "
                       "give the right lists and folder")
-    faults = strange + faults
-    if not known:
-        write_whole(round_.folder / f"{day.replace(':', '')}.day", data)
-        round_.note("day", said)
-    for name in sorted(series):
-        mine = [market for ticker, market in markets.items() if ticker.split("-")[0] == name]
-        print(f"{day}: {name} {len(mine)} markets listed, {sum(market['lost'] for market in mine)} lost")
-    for hole in holes:
-        print(hole)
+    checked = {"day": day, "faults": strange + faults, "hours": hours}
+    if seen and not round_.passed(day):
+        checked["faults"].append("the day was already looked at in another round")
+    if broken and not known:
+        # Only the fault is written down, with the files it was found in, so that `failed` can count it.
+        checked["files"] = files
+    else:
+        if data:
+            write_whole(round_.folder / f"{day.replace(':', '')}.day", data)
+        if not known:
+            round_.note("day", said)
+        for name in sorted({ticker.split("-")[0] for ticker in markets}):
+            mine = [market for ticker, market in markets.items() if ticker.split("-")[0] == name]
+            print(f"{day}: {name} {len(mine)} markets listed, {sum(market['lost'] for market in mine)} lost")
+        for hole in holes:
+            print(hole)
     # A sealed day keeps the check it was sealed with.
-    checked = {"day": day, "faults": faults, "hours": hours}
     if day not in round_.sealed and (round_.recordings.get(day) != checked or day in round_.failed_since_check):
         round_.note("recording", checked)
-    if faults:
-        raise Refused(f"{day}: the recording is not as it should be: {'; '.join(faults)}. Nothing is counted, "
+    if broken and not known:
+        raise Refused(f"{day}: the recording is not as it should be: {'; '.join(checked['faults'])}. The day is not noted and "
+                      "its lists are not fixed. If a file was not finished when it was copied, copy it again, make the list "
+                      "and the result from the finished file and repeat this check. If the original has the fault too, use "
+                      "failed --recording")
+    if checked["faults"]:
+        raise Refused(f"{day}: the recording is not as it should be: {'; '.join(checked['faults'])}. Nothing is counted, "
                       "and the day cannot be sealed: copy it again and repeat this check. If every copy has the fault, "
                       "use failed --recording")
     print("done")
@@ -746,17 +805,18 @@ def coverage(markets, holes, percent):
 
 
 def check_recording(folder, files, begin, markets, percent):
-    """What is wrong with a day's recorded files, what shows that they or the lists are wrong, the holes, the hours."""
+    """What is wrong with a day's recorded files, what shows that they or the lists are wrong, which files are
+    damaged although they are the listed ones, the holes and the hours."""
     scan = runpy.run_path(str(Path(__file__).with_name("strategy-loop-eval.py")))["scan_tape"]
     try:
         there = {path.name for path in folder.iterdir() if path.name.lower().endswith((".jsonl", ".jsonl.gz"))}
     except OSError as error:
         raise Refused(f"cannot read the recording {folder}: {error.strerror}") from None
     extra = [f"{name} is not in the day's list" for name in sorted(there - {name for *_, name in files})]
-    close, read, faults, overlaps, strange, holes, spans = begin + DAY_MS, 0, [], [], [], [], []
+    close, read, faults, overlaps, strange, broken, holes, spans = begin + DAY_MS, 0, [], [], [], [], [], []
     end, before, recorded = None, "the day's start", 0
     for sha, size, name in sorted(files, key=lambda file: file[2]):
-        path = folder / name
+        path, known = folder / name, len(faults)
         if name not in there or not path.is_file():
             faults.append(f"{name} is missing")
             continue
@@ -765,11 +825,16 @@ def check_recording(folder, files, begin, markets, percent):
                 faults.append(f"{name} has another size than in the day's list")
             elif digest(path) != sha:
                 faults.append(f"{name} has another checksum than in the day's list")
+            listed_one = len(faults) == known
             first, last, _, damage = scan(path)
         except (OSError, Refused):
+            if len(faults) == known:
+                broken.append(name)
             faults.append(f"{name} cannot be read")
             continue
         if damage or first is None:
+            if listed_one:
+                broken.append(name)
             faults.append(f"{name} {damage or 'has no readable frames'}")
         if first is None:
             continue
@@ -795,7 +860,7 @@ def check_recording(folder, files, begin, markets, percent):
     # A hole that a bad copy leaves says nothing about the lists.
     if not faults and not strange:
         few, strange = coverage(markets, spans, percent)
-    return extra + faults + overlaps + few, strange, holes, f"{recorded / 3_600_000:.1f}"
+    return extra + faults + overlaps + few, strange, broken, holes, f"{recorded / 3_600_000:.1f}"
 
 
 def sealed_path(round_, day):
@@ -835,16 +900,22 @@ def seal(round_, args):
 
 def failed(round_, args):
     round_.ready()
-    day = round_.day_to_replay(args.day)
+    day = round_.day_to_replay(args.day, damaged=bool(args.recording))
     round_.wanted(day)
     if args.recording:
-        if round_.recordings.get(day, {}).get("faults") == []:
+        if round_.passed(day):
             raise Refused(f"{day}: its recording has passed its check")
-        lists = round_.day_lists(day)
-        files = [(lists["checksums"][name], size, name) for name, size in lists["recorded"].items()]
-        faults, strange, _, _ = check_recording(args.recording, files, parse_time(day), lists["markets"],
-                                                round_.settings["covered_percent"])
+        noted = day in round_.days
+        lists = round_.day_lists(day) if noted else None
+        faults, strange, broken, _, _ = check_recording(
+            args.recording, files_of(lists) if noted else round_.recordings[day]["files"], parse_time(day),
+            lists["markets"] if noted else {}, round_.settings["covered_percent"])
+        if not noted and not broken:
+            raise Refused(f"{day}: no file is still as its latest check found it, damaged. Nothing is counted: use check, "
+                          "with lists of this recording")
         faults = strange + faults
+        if noted and round_.seen_elsewhere(day):
+            faults.append("the day was already looked at in another round")
         if not faults:
             raise Refused(f"{day}: nothing is wrong with this recording. Use check")
         round_.fail(day, "the recording does not pass its check: " + "; ".join(faults), [], [],

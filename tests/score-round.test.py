@@ -116,7 +116,7 @@ class RoundScoring(unittest.TestCase):
             "round": "demo", "rounds_file": "rounds.tsv", "folder": "sealed", "replay_settings": "paper.json",
             "ideas": self.ideas, "first_day": day(0), "tuning": {"good_days": 2, "windows_per_trade": 2, "finalists": 2},
             "looks": [{"good_days": 4, "pass": 50, "drop": -0.25}, {"good_days": 5, "pass": 1.5}],
-            "pass_windows": 4, "hand_check_over_cents": 90, "covered_percent": 75, "stop": {"failed_days_of_one_idea": 3, "days_left_out": 2}}
+            "pass_windows": 4, "hand_check_over_cents": 90, "covered_percent": 75, "result_mark": "blue-heron", "stop": {"failed_days_of_one_idea": 3, "days_left_out": 2}}
         self.save_settings()
         self.replays = 0
 
@@ -189,7 +189,7 @@ class RoundScoring(unittest.TestCase):
                     map(str.split, (self.root / f"tapes-{number}.txt").read_text().splitlines())]
         (self.root / f"result-{number}.json").write_text(json.dumps({
             "format": "day_result_1", "day": day(number), "verdict": "good", "final": True, "series": series, "recorded": recorded,
-            "neighbours": [{"name": "frames-next.jsonl.gz", "bytes": 5, "sha256": "d" * 64}], "reading": "invented",
+            "neighbours": [{"name": "frames-next.jsonl.gz", "bytes": 5, "sha256": "d" * 64}], "reading": "invented; blue-heron",
             "day_check_sha256": "e" * 64}))
 
     def change_result(self, number, change):
@@ -1394,6 +1394,254 @@ class RoundScoring(unittest.TestCase):
         self.assertIn("71 of 96", errors)
         self.assertNotIn("lost list", errors)
 
+    def test_a_result_without_the_mark_of_the_settings_is_refused(self):
+        self.freeze()
+        for reading in ("invented", "invented;", "", "blue-heron", "invented; grey-heron", "invented; blue-heron-2", "invented; old blue-heron",
+                        "invented; blue", "invented; Blue-heron", "invented; blue-heron; more", "blue-heron; invented", None, ["; blue-heron"]):
+            self.not_judged("does not carry the mark of the settings.*'; blue-heron'", lambda said: said.update(reading=reading))
+        self.works(*self.checking(0))
+
+    # No day gets stuck
+
+    def cut(self, number, keep=-8):
+        """The day's last file as it was while it was still being written, listed like that. Returns how to finish it."""
+        path = self.tapes(number) / "frames-1.jsonl.gz"
+        whole = path.read_bytes()
+        path.write_bytes(whole[:keep])
+        self.list_tapes(number)
+
+        def finish():
+            path.write_bytes(whole)
+            self.list_tapes(number)
+        return finish
+
+    def test_a_list_of_an_unfinished_file_is_not_fixed(self):
+        self.freeze()
+        finish = self.cut(0)
+        self.refused("frames-1.jsonl.gz is cut off at its end. The day is not noted", *self.checking(0))
+        self.assertEqual(self.notes("day"), [])
+        self.assertEqual(list((self.root / "sealed").iterdir()), [])
+        self.refused("was not checked before its replay", *self.sealing(0))
+        self.refused("was not checked before its replay", "failed", day(0))
+        finish()
+        self.refused("no file is still as its latest check found it", "failed", day(0), "--recording", self.root / "tapes-0")
+        self.works(*self.checking(0))
+        self.works(*self.sealing(0))
+        self.assertEqual(self.notes("failed"), [])
+
+    def test_every_damage_of_a_listed_file_is_refused_before_the_day_is_noted(self):
+        self.freeze()
+        line = json.dumps({"v": 1, "now_utc": START}) + "\n"
+        for data in (b"", b"no gzip", gzip.compress(b""), gzip.compress(b"damaged\n"), gzip.compress((line + "damaged\n" + line).encode())):
+            (self.tapes(0) / "frames-1.jsonl.gz").write_bytes(data)
+            self.list_tapes(0)
+            self.refused("frames-1.jsonl.gz .*The day is not noted", *self.checking(0))
+            self.assertEqual(self.notes("day"), [])
+        self.tapes(0)
+        self.works(*self.checking(0))
+
+    def test_a_lasting_damage_of_the_original_still_costs_the_day(self):
+        """The round goes on past a day that was never noted: later days are sealed, tuned and looked at."""
+        self.freeze()
+        self.cut(0)
+        words = ["failed", day(0), "--recording", self.root / "tapes-0"]
+        self.refused("was not checked", *words)
+        self.refused("The day is not noted", *self.checking(0))
+        self.refused("frames-1.jsonl.gz is cut off at its end.*once more", *words, code=3)
+        self.refused("already counted.*check", *words)
+        self.whole_day_waits(1)
+        self.refused("The day is not noted", *self.checking(0))
+        self.refused("left out for every idea", *words, code=4)
+        self.assertEqual((len(self.notes("failed")), self.notes("day")[0]["day"]), (2, day(1)))
+        self.refused("left out, and stays out", *words)
+        self.works(*self.sealing(1))
+        self.whole_day(2)
+        out = self.works("tuning")
+        self.assertIn("Days: 2, 2030-01-02T00:00:00Z to", out)
+        self.assertIn("Left out: 2030-01-01T00:00:00Z: the recording does not pass its check: frames-1.jsonl.gz is cut off", out)
+        for number in (3, 4):
+            self.whole_day(number, ideas=["one", "two"])
+        self.works("look", 4)
+
+    def whole_day_waits(self, number):
+        self.works(*self.checking(number))
+        self.refused("2030-01-01T00:00:00Z comes before .* and was not checked", *self.sealing(number))
+
+    def test_damage_counted_once_does_not_cost_the_day_if_the_next_copy_is_whole(self):
+        self.freeze()
+        finish = self.cut(0)
+        self.refused("The day is not noted", *self.checking(0))
+        self.refused("once more", "failed", day(0), "--recording", self.root / "tapes-0", code=3)
+        finish()
+        self.works(*self.checking(0))
+        self.works(*self.sealing(0))
+
+    def test_a_damaged_day_that_its_own_check_then_calls_bad_can_be_noted_as_bad(self):
+        self.freeze()
+        finish = self.cut(0)
+        self.refused("The day is not noted", *self.checking(0))
+        self.refused("once more", "failed", day(0), "--recording", self.root / "tapes-0", code=3)
+        finish()
+        words = self.checking(0)
+        self.change_result(0, self.bad(A))
+        self.refused("does not say that the day is good", *words)
+        self.works("check", day(0), "--bad", "too many lost")
+
+    def test_a_changed_input_file_is_named_and_the_day_goes_on(self):
+        for name in ("markets-0.txt", "result-0.json", "tapes-0.txt"):
+            for way in ("put back", "the recording alone"):
+                with self.subTest(name=name, way=way):
+                    self.setUp()
+                    self.freeze()
+                    mend = self.spoil(0)
+                    words = self.checking(0, lost=self.names(1))
+                    self.assertEqual(self.run_command(*words)[0], 1)
+                    path = self.root / name
+                    whole = path.read_text()
+                    path.write_text(whole + "\n")
+                    mend()
+                    errors = self.refused("was checked with other lists.*never changed.*byte for byte.*--recording alone", *words)
+                    self.assertEqual([other for other in ("markets-0.txt", "result-0.json", "tapes-0.txt") if other in errors], [name])
+                    if way == "put back":
+                        path.write_text(whole)
+                    else:
+                        words = ["check", day(0), "--recording", self.root / "tapes-0"]
+                    self.assertIn(f"{day(0)}: {A} 4 markets listed, 1 lost\n", self.works(*words))
+                    self.assertEqual(len(self.notes("day")), 1)
+                    self.works(*self.sealing(0))
+
+    def test_the_recording_alone_is_checked_as_strictly(self):
+        self.freeze()
+        words = ["check", day(0), "--recording", self.tapes(0)]
+        self.refused("a good day needs --markets", *words)
+        self.works(*self.checking(0))
+        self.refused("a good day needs --markets", *self.checking(0)[:4], *words[2:])
+        mend = self.spoil(0)
+        self.assertEqual(self.run_command(*words)[0], 1)
+        self.not_sealed(0, "another checksum")
+        mend()
+        # A new, good result with other lost markets changes nothing of what the first check stored.
+        self.checking(0, lost=self.names(2))
+        self.assertIn("4 markets listed, 0 lost", self.works(*words))
+        self.works("check", day(1), "--bad", "too many lost")
+        self.refused("noted as bad", "check", day(1), "--recording", self.root / "tapes-0")
+
+    def test_a_damaged_store_of_the_lists_is_mended_by_the_same_lists(self):
+        self.freeze()
+        self.works(*self.checking(0))
+        store = next((self.root / "sealed").glob("*.day"))
+        store.write_text("damaged")
+        self.refused("lists of .* were changed", *self.sealing(0))
+        self.refused("lists of .* were changed", "check", day(0), "--recording", self.root / "tapes-0")
+        self.works(*self.checking(0))
+        self.works(*self.sealing(0))
+
+    def looked_at(self, *days):
+        with self.ledger.open("a") as file:
+            file.write("now\tscore-round\tother\tlook\t" + json.dumps({"days": [*map(day, days)]}) + "\n")
+
+    def test_a_day_looked_at_in_another_round_is_never_taken_and_never_stuck(self):
+        self.freeze()
+        mend = self.spoil(0)
+        self.check_finds("another checksum")  # noted, not passed
+        self.works(*self.checking(1))  # noted and passed
+        self.looked_at(0, 1, 2)
+        mend()
+        words = ["failed", day(0), "--recording", self.root / "tapes-0"]
+        for code in (3, 4):
+            self.check_finds("already looked at in another round")
+            self.not_sealed(0, "already looked at") if code == 3 else None
+            self.refused("already looked at in another round", *words, code=code)
+        self.refused("already looked at", *self.checking(1))
+        self.refused("never changed", "check", day(1), "--bad", "x")
+        self.works(*self.sealing(1))
+        self.refused("already looked at.*--bad", *self.checking(2))
+        self.works("check", day(2), "--bad", "looked at elsewhere")
+
+    def test_from_every_state_a_day_can_still_be_settled(self):
+        """Walks through every state that the commands can reach with good, cut, spoiled and missing copies, and with
+        first and changed lists. From each, and without any other file, the day can be sealed, left out or noted as bad."""
+        self.freeze()
+        folder, second = self.tapes(0), self.root / "tapes-0/frames-1.jsonl.gz"
+        whole, inputs = second.read_bytes(), ("markets-0.txt", "result-0.json", "tapes-0.txt")
+        self.cut(0)
+        self.checking(0)
+        unfinished = second.read_bytes(), {name: (self.root / name).read_text() for name in inputs}
+        second.write_bytes(whole)
+        self.list_tapes(0)
+        words = self.checking(0)
+        lists = {name: (self.root / name).read_text() for name in inputs}
+        worlds = {"good": (whole, lists), "cut, listed like that": unfinished, "cut": (unfinished[0], lists),
+                  "spoiled": (whole[:-1] + b"x", lists), "missing": (None, lists), "finished": (whole, unfinished[1]),
+                  **{f"other {name}": (whole, lists | {name: lists[name] + "\n"}) for name in inputs}}
+        recording = ["--recording", folder]
+        broken = lambda report: report["recording"].update(skipped_corrupt_lines=1)
+        # Only `check` with the lists reads them, and two commands read no recording: the same step is not run again.
+        reads = {"check": lambda data, texts: (data, str(texts)), "failed": lambda *_: None, "bad": lambda *_: None}
+        commands = {"check": lambda: words, "recording alone": lambda: ["check", day(0), *recording],
+                    "failed": lambda: ["failed", day(0)], "failed recording": lambda: ["failed", day(0), *recording],
+                    "bad": lambda: ["check", day(0), "--bad", "x"], "seal": lambda: self.sealing(0),
+                    "seal broken": lambda: self.sealing(0, self.replay(0, change=broken))}
+        store = self.root / "sealed"
+
+        def state():
+            """What decides the next step, without times and checksums of replays."""
+            round_ = SCORER["Round"](self.settings)
+            with round_.file:
+                round_.load()
+            at, failures = day(0), round_.failures
+            return json.dumps([round_.days.get(at), round_.recordings.get(at), at in round_.sealed, len(failures),
+                               at in round_.failed_since_check and bool(failures[-1]["replays"]), at in round_.failed_since_check])
+
+        def settled(said):
+            noted, _, sealed, failures, *_ = json.loads(said)
+            return sealed or failures > 1 or "bad" in (noted or {})
+        first = state()
+        kept = {first: (self.ledger.read_text(), {})}
+        ways, done, todo = {}, {}, [first]
+        language = mock.patch.dict(os.environ, LANGUAGE="C")  # spares the search for translations at every command
+        language.start()
+        self.addCleanup(language.stop)
+        while todo:
+            at = todo.pop()
+            if settled(at):
+                continue
+            for world, (data, texts) in worlds.items():
+                ways[at, world] = {}
+                for command, line in commands.items():
+                    step = at, command, reads.get(command, lambda data, _: data)(data, texts)
+                    if step in done:
+                        ways[at, world][command] = done[step]
+                        continue
+                    ledger, files = kept[at]
+                    self.ledger.write_text(ledger)
+                    for path in store.iterdir():
+                        path.unlink()
+                    for name, held in files.items():
+                        (store / name).write_bytes(held)
+                    second.unlink(missing_ok=True) if data is None else second.write_bytes(data)
+                    for name, text in texts.items():
+                        (self.root / name).write_text(text)
+                    self.run_command(*line())
+                    after = state()
+                    ways[at, world][command] = done[step] = after
+                    was, now = json.loads(at), json.loads(after)
+                    if was[0]:
+                        self.assertEqual(was[0], now[0])  # the lists of a noted day never change, and it is never called bad
+                    if now[2]:
+                        self.assertEqual(was[1]["faults"], [])  # only a recording that passed is ever sealed
+                    if after not in kept:
+                        kept[after] = self.ledger.read_text(), {path.name: path.read_bytes() for path in store.iterdir()}
+                        todo.append(after)
+        self.assertGreater(len(kept), 15)
+        for at, world in ways:
+            reached, todo = {at}, [at]
+            while todo:
+                new = set(ways.get((todo.pop(), world), {}).values()) - reached
+                reached |= new
+                todo += new
+            self.assertTrue(any(map(settled, reached)), f"stuck with the copy '{world}' at {at}")
+
     # The settings and the real program
 
     def test_wrong_settings_are_refused(self):
@@ -1408,6 +1656,10 @@ class RoundScoring(unittest.TestCase):
                 ("needs exactly", lambda plan: plan.pop("covered_percent")),
                 ("covered_percent must be above 0", lambda plan: plan.update(covered_percent=0)),
                 ("covered_percent cannot be above 100", lambda plan: plan.update(covered_percent=100.5)),
+                ("needs exactly.*result_mark", lambda plan: plan.pop("result_mark")),
+                ("result_mark has a wrong value", lambda plan: plan.update(result_mark="")),
+                ("result_mark has a wrong value", lambda plan: plan.update(result_mark=" ")),
+                ("result_mark has a wrong value", lambda plan: plan.update(result_mark=None)),
                 ("pass_windows has a wrong value", lambda plan: plan.update(pass_windows=True)),
                 ("leaves out tight-settings.json", lambda plan: plan["ideas"]["one"].update({A: "tight-settings.json"})),
                 ("idea one needs one strategy file", lambda plan: plan["ideas"].update(one={})),
